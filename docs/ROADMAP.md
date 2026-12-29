@@ -12,15 +12,61 @@ On macOS arm64 everything passed on that day: the unit tests, all 104 live runs 
 and 2.15, debug and release), the README's programs and the examples. The unit tests, and the check the registry makes of a
 package, passed with kama's newest build too (`0.9.1331+gb668f5aa`).
 
+CI on `776cf36`, the last commit with code: Linux and all four servers passed. The macOS job never ran, as GitHub had no machine
+free, so the run says failure. It runs again with the next push: look at it then.
+
 ## Next, in the order their use suggests
 
 | | what | notes |
 |---|---|---|
-| 1 | Atomic batch publish | ADR-50, server 2.12 |
+| 1 | Atomic batch publish | ADR-50, server 2.12. Fast ingest, the other half of that ADR (server 2.14), is a protocol of its own and not part of this |
 | 2 | Priority groups and pinned consumers | ADR-42, server 2.11 |
 | 3 | KV buckets that mirror or source others | |
 | 4 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
 | 5 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+
+### The first of them: where it starts
+
+Read on 2026-12-29: ADR-50 (revision 11), orbit.go's `jetstreamext/publishbatch.go` (nats.go v1.56.0 has the stream's
+setting, `AllowAtomicPublish`, and no publisher), and `jetstream_batching.go` and `stream.go` in nats-server. Then all four servers were asked, on streams in memory with one replica.
+
+Each message carries `Nats-Batch-Id` (64 characters at most) and `Nats-Batch-Sequence` (from 1), and the last one `Nats-Batch-Commit: 1`.
+Until then nothing is in the stream. The stream needs `allow_atomic`, which `StreamConfig` has no method for yet. What the servers do:
+
+- **2.11 knows none of this and stores every message by itself**, with an ordinary acknowledgement: no error, and nothing atomic. It
+  also ignores `allow_atomic` in a configuration, and `Nats-Required-Api-Level`. Waiting for the first answer, as orbit.go does, is too
+  late: that message is stored by then. A message with a batch id, *no* sequence, and `Nats-Expected-Stream: -` tells them apart, and none
+  of the servers stores it: 10060 is 2.11, 10174 a stream without `allow_atomic`, 10175 one that can.
+- An answer to a message before the last has no bytes. The last gets the acknowledgement, with `batch`, `count`, and the sequence of
+  the last message; the others are right before it.
+- **10176 (incomplete) says that nothing was stored, but not why**, and comes for every message after the cause. The cause is told only to the
+  message it is about, if that asked for an answer: 10054 when it is too large for the stream, a 503 when no stream has its subject,
+  and 10176 from another stream that takes batches. Past 1,000 messages it is 10199, for that one and all that follow.
+- **A commit whose answer was lost cannot be asked for again**: 10176 too, whether it was stored or not. With an id on every message
+  (`Nats-Msg-Id`) the whole batch can be sent again under a new batch id: 10201 then says that it was stored. The same id twice within
+  one batch is 10201 as well, so that has to be ruled out before.
+- **On 2.12 a batch lives 10 s from its beginning**, whatever comes meanwhile; from 2.14 on, 10 s from its last message.
+- 50 batches at once for a stream. The 51st is refused with 10210, on 2.12 with 10176.
+- Expectations are checked at the commit, against the stream as it was before the batch, and one that fails refuses all of it (10071).
+  `Nats-Expected-Last-Subject-Sequence` works on each message, but not for a subject that an earlier one of the batch writes (10164).
+  `Nats-Expected-Last-Sequence` works on the first message only (10071), `Nats-Expected-Last-Msg-Id` on none (10177).
+- `Nats-Batch-Commit: eob` commits without a message of its own from 2.14 on; 2.12 answers 10200.
+- A batch belongs to the stream and not to the connection: begun on one, it was ended on another.
+- In a bucket's stream it works for puts, deletes and purges, each expecting its key's revision.
+
+Not asked yet: a cluster whose leader changes in the middle of a batch, and a commit while a server is stopped.
+
+**To be decided**, with what seems right now:
+
+- *Whether messages go out as they are added, or all at the commit.* At the commit: a batch is 1,000 messages at most, 2.12's 10 s
+  cannot run out while the caller thinks, a batch that is dropped has cost the server nothing, and what is wrong is found before anything is
+  sent.
+- *Whether to ask first if the stream can.* Yes, with the message above, once for each batch: a round trip is little for "all or nothing"
+  being true.
+- *Whether a commit without an answer is tried again.* Not by itself, as for `publish`. If every message has an id, sending the batch again could
+  say "stored already" in place of 10201.
+- *Whether a bucket gets it*: several keys changed together, each at the revision it was read at, is what the ADR was written for. The bucket
+  must be made for it, and those that exist are not.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read.
