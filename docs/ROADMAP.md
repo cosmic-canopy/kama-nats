@@ -22,6 +22,35 @@ package, passed with kama's newest build too (`0.9.1331+gb668f5aa`).
 | 5 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
 | 6 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
+### The first of them: where it starts
+
+Read on 2026-12-29: ADR-31, ADR-47, orbit.go's `jetstreamext/getbatch.go` and `natsext/requestmany.go` (nats.go itself has
+neither), and `getDirectRequest` and `getDirectMulti` in nats-server's `server/stream.go`. Then all four servers were asked.
+
+**A request with many answers** is `Client`'s: a subscription to an inbox, which the caller reads and drops when it has enough.
+ADR-47's sentinel needs no callback here. What is left is a longest wait, a wait after the last answer, a number of answers,
+`NoResponders`, and `Disconnected` when the connection was lost meanwhile. `Discovery.gather` has all but the number.
+
+**Direct gets in batches** are two requests to `$JS.API.DIRECT.GET.<stream>`: up to `batch` messages from a sequence or a time, of
+one subject or pattern (`next_by_subj`); and the last message of each of many subjects (`multi_last`). What the servers do:
+
+- The answers end with a status 204 `EOB`. Nothing found is one 404 instead, but a page past the end of `multi_last` is an `EOB`.
+- `Nats-Num-Pending` cannot be trusted. On a message, 2.11 counts the message itself and later servers do not. On the `EOB` of a
+  `multi_last` that a limit ended, 2.11 says one too few: 0 when one is left. Whoever pages until 0 loses it there.
+- `Nats-Last-Sequence` is right in all: the sequence of the message before, 0 on the first. It shows a message that was dropped.
+- There is no flow control, and the server's own limit is 64 MiB, which is a subscription's too. So we always say `max_bytes`. The
+  message that passes it is still sent, so there is always one.
+- `multi_last` takes patterns, names each subject once, and answers 413 when more than 1,024 subjects match, whatever `batch` or
+  `seq` say. More named ones can be asked for in parts; a wider pattern cannot, and is a consumer's work.
+- `up_to_seq`, with which ADR-31 pages, loses keys: one that is written between two pages has no message left before the limit when
+  the bucket keeps one revision, and is then in neither page. For keys that are named, ask again for those not yet answered.
+- `batch` needs a sequence, a time or a subject beside it (408), though ADR-31 says that 1 is the default. A negative one is taken.
+- These requests go to the stream's own subject. Someone who may only use `DIRECT.GET.<stream>.<subject>` is refused, and gets no
+  answer. A stream without `allow_direct` has nobody there: 503.
+
+**To be decided**: whether a bucket gets `getMany(keys:)` alone or also the values of a pattern, with a consumer when there are more than
+1,024; and what `setReadFromLeader` means for it, as only single gets can be sent to the leader.
+
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read.
 
