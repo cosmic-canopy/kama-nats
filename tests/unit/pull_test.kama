@@ -2,8 +2,8 @@ import { std::collections::DynamicArray, std::concurrent::Channel, std::concurre
          std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::Watch, nats::wire::Core,
          nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::Batch, nats::jetstream::Messages,
-         nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::Deliver,
-         nats::kv::Bucket, nats::kv::Watcher, nats::kv::Change, check, same, textOf };
+         nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::Deliver, nats::jetstream::StoredMessage,
+         nats::kv::Bucket, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, check, same, textOf };
 export { pullTests, fakeClient };
 
 // JetStream's readers against a server that is played: an isolate reads what the connection would send, and hands back what
@@ -115,6 +115,16 @@ type resource Fake implements Sendable {
     unsafe fn void asked(string subject, string reply, string body) {
         if (subject == "stop") { this.over = true; return; }
         if (subject == "trap") { this.json(to: give reply, body: "{\"error\":{\"code\":5000000000,\"err_code\":-5000000000,\"description\":\"no\"}}"); return; }
+        if (subject == "$JS.API.DIRECT.GET.KV_b.$KV.b.mine") {
+            // The publisher wrote the first three, the server the others.
+            Headers h = Headers.empty();
+            _ = h.add(name: "Nats-Subject", value: "$KV.b.other"); _ = h.add(name: "Nats-Sequence", value: "777"); _ = h.add(name: "Nats-Time-Stamp", value: "2001-01-01T00:00:00Z");
+            _ = h.add(name: "Nats-Stream", value: "KV_b"); _ = h.add(name: "Nats-Subject", value: "$KV.b.mine"); _ = h.add(name: "Nats-Sequence", value: "3"); _ = h.add(name: "Nats-Time-Stamp", value: "2026-12-29T00:00:00Z");
+            DynamicArray<uint8> data = DynamicArray.empty();
+            data.addAll(items: "v".bytes());
+            borrow this.core.lock().value() as c { c.deliver(sid: this.muxSid, message: Message.make(subject: give reply, reply: "", headers: give h, status: StatusLine.none(), data: give data, wireSize: 1)); }
+            return;
+        }
         if (subject.startsWith(prefix: "$JS.API.DIRECT.GET.")) { this.note(text: subject.concat(other: " ").concat(other: body)); this.json(to: give reply, body: ""); return; }
         if (subject.startsWith(prefix: "$JS.API.CONSUMER.CREATE.")) {
             this.creates = this.creates + 1;
@@ -383,6 +393,14 @@ fn int32 answers(ref DynamicArray<Isolate> running) {
     _ = js.getLastMessageDirect(stream: "S", subject: "a.b");
     DynamicArray<string> seen = noted(notes: notes, least: 0);
     failed = failed + check(ok: seen.length() == 2 && seen[0] == "$JS.API.DIRECT.GET.S {\"last_by_subj\":\"a.*\"}" && seen[1] == "$JS.API.DIRECT.GET.S.a.b ", what: "the last message of several subjects");
+    // What a publisher says of a message's place is not where it is.
+    StoredMessage forged = must::<StoredMessage>(r: js.getLastMessageDirect(stream: "KV_b", subject: "$KV.b.mine"));
+    failed = failed + check(ok: forged.subject() == "$KV.b.mine" && forged.sequence() == 3ui64, what: "a message with headers that a server adds");
+    failed = failed + check(ok: match (forged.time()) { case Some(value: t): t.asUnixSecs() > 1700000000i64; case None: false; }, what: "and its time");
+    failed = failed + check(ok: forged.headers().length() == 3 && forged.headers().nameAt(index: 1) == "Nats-Sequence" && forged.headers().valueAt(index: 1) == "777", what: "and what its publisher wrote is kept");
+    Bucket b = must::<Bucket>(r: Bucket.open(js: copy js, bucket: "b"));
+    Optional<Entry> entry = must::<Optional<Entry>>(r: b.get(key: "mine"));
+    failed = failed + check(ok: match (entry) { case Some(value: e): e.key() == "mine" && e.revision() == 3ui64; case None: false; }, what: "a key's value with such headers");
     StreamConfig sc = StreamConfig.make(name: "S");
     sc.setMetadata(name: "a\"b", value: "v\\");
     failed = failed + same(got: sc.field(name: "metadata"), want: "{\"a\\\"b\":\"v\\\\\"}", what: "a name that has to be escaped");

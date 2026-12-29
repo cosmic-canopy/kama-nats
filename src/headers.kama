@@ -15,6 +15,7 @@ type resource Headers implements Sendable, Copyable<This>(bare: give) {
     public ctor copy(ref Headers source) { this.names = copy source.names; this.values = copy source.values; }
 
     friend nats::readHeaders[put];
+    friend nats::jetstream::StoredMessage::direct[takeLast];
 
     // One more header, after the rest; a name already there keeps its values too.
     public fn Result<Unit, NatsError> add(string name, string value) {
@@ -45,6 +46,20 @@ type resource Headers implements Sendable, Copyable<This>(bare: give) {
             } else { i = i + 1; }
         }
         return gone;
+    }
+
+    // The last value of a name, taken out. What a server adds to a message comes after what its publisher wrote, who may have
+    // used the same name: only the last is the server's word.
+    fn Optional<string> takeLast(const ref string name) {
+        isize i = this.names.length() - 1;
+        while (i >= 0) {
+            if (this.names[i] == name) {
+                string n = this.names.remove(index: i);
+                return Optional::Some(value: this.values.remove(index: i));
+            }
+            i = i - 1;
+        }
+        return Optional::None;
     }
 
     fn void put(string name, string value) { this.names.add(item: give name); this.values.add(item: give value); }

@@ -85,6 +85,9 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   whole timeout, once: then the caller is told `Timeout`, and may ask again.
 - **`fetchNoWait` ends within about 2 s when the server says nothing.** A consumer with too many messages unacknowledged keeps
   such a request without a word, so after a quiet second the consumer is asked for, and then there is nothing now.
+- **Of a header that a server adds, the last of its name counts** (nats.go: the first). A direct answer is the message with the
+  server's headers after those its publisher wrote, which may have the same names: a stream's republishing writes them. A key's
+  value would else be read as another's, at another revision. The publisher's stay in `headers()`, as `getMessage` has them.
 - **Configurations keep what they do not know.** A stream's configuration read from a newer server and written back loses
   nothing, and `setField` reaches a setting this client has no name for.
 

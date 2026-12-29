@@ -216,6 +216,19 @@ fn int32 stored(ref JetStream js) {
         failed = failed + check(ok: match (m.time()) { case Some(value: t): unixNow().durationSince(earlier: t).asSecs() < 60i64; case None: false; }, what: "a stored message's time, way ${way}");
         way = way + 1;
     }
+    // Headers that a server adds, already there: a stream that republishes writes them, and so may anyone.
+    Headers forged = Headers.empty();
+    _ = forged.add(name: "Nats-Subject", value: "get.other"); _ = forged.add(name: "Nats-Sequence", value: "777"); _ = forged.add(name: "Nats-Time-Stamp", value: "2001-01-01T00:00:00Z");
+    PubAck f = must(r: js.publishWith(subject: "get.d", headers: forged, options: plain, data: "d".bytes()), what: "publish with a server's headers");
+    way = 0;
+    while (way < 2) {
+        Result<StoredMessage, NatsError> got = Result::Err(error: NatsError::Timeout);
+        if (way == 0) { got = js.getLastMessage(stream: "GET", subject: "get.d"); } else { got = js.getLastMessageDirect(stream: "GET", subject: "get.d"); }
+        StoredMessage m = must(r: give got, what: "a message with a server's headers");
+        failed = failed + check(ok: m.subject() == "get.d" && m.sequence() == f.sequence() && m.headers().length() == 3, what: "a message with a server's headers, way ${way}");
+        failed = failed + check(ok: match (m.time()) { case Some(value: t): unixNow().durationSince(earlier: t).asSecs() < 60i64; case None: false; }, what: "and its time, way ${way}");
+        way = way + 1;
+    }
     Unit u = must(r: js.deleteMessage(stream: "GET", sequence: 2ui64, erase: false), what: "deleteMessage");
     failed = failed + same(got: textOf(r: js.getMessage(stream: "GET", sequence: 2ui64)), want: "! 10037", what: "a deleted message");
     Purge some = Purge.all();
@@ -224,7 +237,7 @@ fn int32 stored(ref JetStream js) {
     Purge early = Purge.all();
     early.setBefore(sequence: 3ui64);
     failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: early), what: "purge") == 1ui64, what: "purge before a sequence");
-    failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: Purge.all()), what: "purge") == 3ui64, what: "purge of the rest");
+    failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: Purge.all()), what: "purge") == 4ui64, what: "purge of the rest");
     u = must(r: js.deleteStream(name: "GET"), what: "deleteStream");
     return failed;
 }

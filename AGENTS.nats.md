@@ -43,7 +43,7 @@ tools/test-integration.sh [group…]       # live; --server V and --mode debug|r
 tools/check-readme.sh; tools/check-examples.sh
 ```
 
-- The whole live matrix is 104 runs, and takes about 80 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
+- The whole live matrix is 104 runs, and takes about 100 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
 - **A fix comes with a test that fails without it**: undo the fix in a copy, and see the test fail.
 - The live tests download pinned nats-servers (`tools/nats.sh`) into `out/`, and each group starts its own on free ports.

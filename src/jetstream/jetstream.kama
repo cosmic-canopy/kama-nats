@@ -397,12 +397,13 @@ type resource StoredMessage implements Sendable, Copyable<This>(bare: give) {
         }
         return Result::Ok(value: StoredMessage.make(subject: f.text(name: "subject"), sequence: f.count(name: "seq"), time: f.time(name: "time"), headers: give headers, data: give data));
     }
-    // From a direct answer, which is the message itself, with where it was in headers.
+    // From a direct answer, which is the message itself, with where it was in headers after its own. A message may have such
+    // headers of its own: anyone may write them, and a stream's republishing does.
     ctor Result<StoredMessage, NatsError> direct(Message m) {
         Headers h = copy m.headers();
-        string subject = match (h.get(name: "Nats-Subject")) { case Some(value: s): give s; case None: ""; };
-        string place = match (h.get(name: "Nats-Sequence")) { case Some(value: s): give s; case None: ""; };
-        string when = match (h.get(name: "Nats-Time-Stamp")) { case Some(value: s): give s; case None: ""; };
+        string subject = match (h.takeLast(name: "Nats-Subject")) { case Some(value: s): give s; case None: ""; };
+        string place = match (h.takeLast(name: "Nats-Sequence")) { case Some(value: s): give s; case None: ""; };
+        string when = match (h.takeLast(name: "Nats-Time-Stamp")) { case Some(value: s): give s; case None: ""; };
         if (subject.length() == 0 || place.length() == 0) { return Result::Err(error: NatsError::Value(detail: "the answer is not a stream's message")); }
         uint64 seq = 0ui64;
         foreach (uint8 b in place) {
@@ -411,7 +412,7 @@ type resource StoredMessage implements Sendable, Copyable<This>(bare: give) {
         }
         Result<Timestamp, TimeError> parsed = Timestamp.parse(text: when);
         Optional<Timestamp> time = match (parsed) { case Ok(value: t): Optional::Some(value: t); case Err(error: e): Optional::None; };
-        _ = h.remove(name: "Nats-Stream"); _ = h.remove(name: "Nats-Subject"); _ = h.remove(name: "Nats-Sequence"); _ = h.remove(name: "Nats-Time-Stamp");
+        _ = h.takeLast(name: "Nats-Stream");
         return Result::Ok(value: StoredMessage.make(subject: give subject, sequence: seq, time: time, headers: give h, data: give m.intoData()));
     }
     friend JetStream::stored[read];
