@@ -1,0 +1,50 @@
+import { std::collections::DynamicArray, tls::TlsConfig, tls::TlsError, tls::Verify, nats::TlsSettings, nats::TlsVerify, nats::NatsError };
+export { prepareTls, tlsFailure };
+
+// nats::secure — TLS for a connection, from `@kama/tls` (@kama/redis's and @kama/postgres's shape). Internal.
+//
+// A TlsConfig is built for each server tried, so its files are read then and a renewed certificate is used by the next
+// connection. TLS 1.2 is the least a session may use, as nats-server's own default is.
+
+unsafe fn Result<TlsConfig, NatsError> prepareTls(const ref TlsSettings settings) {
+    Result<TlsConfig, TlsError> made = TlsConfig.client();
+    TlsConfig c = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: tlsFailure(what: "TLS cannot be set up: ", e: give e)); } };
+
+    // The roots. With nothing to check, none are loaded.
+    if (settings.verify() != TlsVerify::None) {
+        if (settings.trustFile().length() > 0) {
+            Result<Unit, TlsError> t = c.trustFile(path: settings.trustFile());
+            match (give t) {
+                case Ok(value: u): { }
+                case Err(error: e): { return Result::Err(error: tlsFailure(what: "the trusted certificates \"".concat(other: settings.trustFile()).concat(other: "\" cannot be used: "), e: give e)); }
+            };
+        } else if (settings.trustPem().length() > 0) {
+            Result<Unit, TlsError> t = c.trustPem(pem: settings.trustPem().view());
+            match (give t) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: tlsFailure(what: "the trusted certificates cannot be used: ", e: give e)); } };
+        } else {
+            Result<isize, TlsError> t = c.trustSystem();
+            match (give t) { case Ok(value: n): { } case Err(error: e): { return Result::Err(error: tlsFailure(what: "the system's trusted certificates cannot be used: ", e: give e)); } };
+        }
+    }
+
+    if (settings.certificateFile().length() > 0) {
+        Result<Unit, TlsError> id = c.identityFiles(certificate: settings.certificateFile(), key: settings.keyPath(), password: settings.keyPassword());
+        match (give id) {
+            case Ok(value: u): { }
+            case Err(error: e): { return Result::Err(error: tlsFailure(what: "the client's certificate \"".concat(other: settings.certificateFile()).concat(other: "\" or its key cannot be used: "), e: give e)); }
+        };
+    } else if (settings.certificatePem().length() > 0) {
+        Result<Unit, TlsError> id = c.identityPem(certificate: settings.certificatePem().view(), key: settings.privateKeyPem().view(), password: settings.keyPassword().bytes());
+        match (give id) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: tlsFailure(what: "the client's certificate or its key cannot be used: ", e: give e)); } };
+    }
+
+    Verify mode = match (settings.verify()) { case Full: Verify::Full; case Chain: Verify::Chain; case None: Verify::None; };
+    Result<Unit, TlsError> v = c.verify(mode: mode);
+    match (give v) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: tlsFailure(what: "TLS cannot be set up: ", e: give e)); } };
+    return Result::Ok(value: give c);
+}
+
+fn NatsError tlsFailure(const ref string what, TlsError e) {
+    string detail = what.concat(other: e.reason());
+    return NatsError::Tls(detail: give detail, cause: give e);
+}

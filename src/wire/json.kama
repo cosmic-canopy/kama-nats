@@ -1,0 +1,69 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::utf8::adoptUnchecked };
+export { JsonObject, quoted };
+
+// nats::wire — a JSON object written field by field, for what this client sends: CONNECT and JetStream's requests. They
+// leave out what is not set, which a derived serializer cannot (it writes `null`), and a server that reads strictly
+// refuses a field it does not know, so nothing is written that was not asked for.
+type resource JsonObject {
+    DynamicArray<uint8> out;
+    bool some = false;
+
+    public ctor make() { this.out = DynamicArray.empty(); this.out.add(item: 123ui8); }
+
+    fn void key(const ref string name) {
+        if (this.some) { this.out.add(item: 44ui8); }
+        this.some = true;
+        quote(out: this.out, s: name);
+        this.out.add(item: 58ui8);
+    }
+    public fn void text(const ref string name, const ref string value) { this.key(name: name); quote(out: this.out, s: value); }
+    // Only when it is not "".
+    public fn void textIf(const ref string name, const ref string value) { if (value.length() > 0) { this.text(name: name, value: value); } }
+    public fn void number(const ref string name, int64 value) { this.key(name: name); string t = "${value}"; this.out.addAll(items: t.bytes()); }
+    // Only when it is not 0.
+    public fn void numberIf(const ref string name, int64 value) { if (value != 0i64) { this.number(name: name, value: value); } }
+    public fn void flag(const ref string name, bool value) {
+        this.key(name: name);
+        if (value) { this.out.addAll(items: "true".bytes()); } else { this.out.addAll(items: "false".bytes()); }
+    }
+    // Only when it is true.
+    public fn void flagIf(const ref string name, bool value) { if (value) { this.flag(name: name, value: true); } }
+    // A value that is JSON already.
+    public fn void raw(const ref string name, const ref string json) { this.key(name: name); this.out.addAll(items: json.bytes()); }
+    public fn void texts(const ref string name, const ref DynamicArray<string> values) {
+        this.key(name: name);
+        this.out.add(item: 91ui8);
+        isize i = 0;
+        while (i < values.length()) {
+            if (i > 0) { this.out.add(item: 44ui8); }
+            quote(out: this.out, s: values[i]);
+            i = i + 1;
+        }
+        this.out.add(item: 93ui8);
+    }
+    public unsafe give fn string finish() {
+        this.out.add(item: 125ui8);
+        return adoptUnchecked(bytes: give this.out);
+    }
+}
+
+fn void quote(ref DynamicArray<uint8> out, const ref string s) {
+    string hex = "0123456789abcdef";
+    out.add(item: 34ui8);
+    foreach (uint8 c in s) {
+        if (c == 34ui8 || c == 92ui8) { out.add(item: 92ui8); out.add(item: c); }
+        else if (c < 32ui8) {
+            out.addAll(items: "\\u00".bytes());
+            out.add(item: hex[cast<isize>(c >> 4)]);
+            out.add(item: hex[cast<isize>(c & 15ui8)]);
+        } else { out.add(item: c); }
+    }
+    out.add(item: 34ui8);
+}
+
+// One JSON string, quotes and all.
+unsafe fn string quoted(const ref string s) {
+    DynamicArray<uint8> out = DynamicArray.empty();
+    quote(out: out, s: s);
+    return adoptUnchecked(bytes: give out);
+}

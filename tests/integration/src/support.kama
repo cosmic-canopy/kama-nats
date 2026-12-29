@@ -1,0 +1,189 @@
+import { core::println, core::env::env, std::collections::DynamicArray, std::fs::createDirAll, std::fs::removeDirAll, std::fs::writeText, std::io::IoError,
+         std::net::TcpListener, std::net::TcpStream, std::net::SocketAddr, std::process::Command, std::process::Process, std::process::Stdio,
+         std::process::ExitStatus, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, nats::Message, nats::NatsError };
+export { check, same, setting, certDir, ms, secs, Server, freePort, configFor, connectWith, connectTo, subscribeTo, said, heard, failureOf, awaitEvent, nextEvent, eventually, versionAtLeast };
+
+// What every live test uses: servers this program starts, stops and restarts itself, and short ways to say what a call
+// answered.
+
+fn int32 check(bool ok, string what) {
+    if (!ok) { println(s: "  FAIL ${what}"); return 1; }
+    return 0;
+}
+// Two texts that must be the same, both shown when they are not.
+fn int32 same(string got, string want, string what) {
+    if (got == want) { return 0; }
+    println(s: "  FAIL ${what}: got \"${got}\", want \"${want}\"");
+    return 1;
+}
+
+unsafe fn string setting(string name) {
+    Optional<string> v = env(name: copy name);
+    return match (give v) { case Some(value: s): give s; case None: { panic(msg: "${name} is not set: run tools/test-integration.sh"); } };
+}
+fn string certDir() { return setting(name: "NATSTEST_CERTDIR"); }
+fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
+fn Duration secs(int64 n) { return Duration.fromSecs(s: n); }
+
+// Whether the server under test is this version or later: "2.12".
+fn bool versionAtLeast(int32 minor) {
+    string v = setting(name: "NATSTEST_VERSION");
+    int32 dots = 0;
+    int32 n = 0;
+    foreach (uint8 c in v) {
+        if (c == 46ui8) { dots = dots + 1; if (dots == 2) { break; } continue; }
+        if (dots == 1) { n = n * 10 + cast<int32>(c - 48ui8); }
+    }
+    return n >= minor;
+}
+
+// A port nobody listens on now.
+unsafe fn uint16 freePort() {
+    Result<TcpListener, IoError> made = TcpListener.bind(host: "127.0.0.1", port: 0ui16);
+    TcpListener l = match (give made) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "no free port"); } };
+    Result<SocketAddr, IoError> at = l.localAddr();
+    return match (at) { case Ok(value: a): a.port; case Err(error: e): { panic(msg: "no free port"); } };
+}
+
+// Signals whose numbers are not the same everywhere.
+@compileFor(DARWIN)
+fn int32 sigUsr2() { return 31; }
+@compileFor(DARWIN)
+fn int32 sigStop() { return 17; }
+@compileFor(DARWIN)
+fn int32 sigCont() { return 19; }
+@compileFor(!DARWIN)
+fn int32 sigUsr2() { return 12; }
+@compileFor(!DARWIN)
+fn int32 sigStop() { return 19; }
+@compileFor(!DARWIN)
+fn int32 sigCont() { return 18; }
+
+// A nats-server of this program's own, on a port of its own. Dropping it kills it.
+type resource Server {
+    string dir;
+    uint16 at;
+    DynamicArray<Process> running;
+
+    // Start one with this configuration, beside its port and address.
+    public unsafe ctor start(string config) { this.at = freePort(); this.dir = ""; this.running = DynamicArray.empty(); this.prepare(config: config); this.launch(); }
+    // One on a port chosen before, for a cluster whose members name each other.
+    public unsafe ctor startAt(uint16 port, string config) { this.at = port; this.dir = ""; this.running = DynamicArray.empty(); this.prepare(config: config); this.launch(); }
+
+    unsafe fn void prepare(const ref string config) {
+        uint16 p = this.at;
+        this.dir = setting(name: "NATSTEST_DIR").concat(other: "/server-${p}");
+        _ = removeDirAll(path: this.dir);
+        _ = createDirAll(path: this.dir);
+        this.configure(config: config);
+    }
+    // Replace the configuration, for the next `launch` or `reload`.
+    public unsafe fn void configure(const ref string config) {
+        uint16 p = this.at;
+        string all = "listen: \"127.0.0.1:${p}\"\nserver_name: \"s${p}\"\n".concat(other: config).concat(other: "\n");
+        Result<isize, IoError> wrote = writeText(path: this.dir.concat(other: "/nats.conf"), text: all);
+        bool ok = match (wrote) { case Ok(value: n): true; case Err(error: e): false; };
+        if (!ok) { panic(msg: "cannot write a server's configuration"); }
+    }
+    public const fn uint16 port() { return this.at; }
+    public const fn string url() { uint16 p = this.at; return "nats://127.0.0.1:${p}"; }
+    public const fn string address() { uint16 p = this.at; return "127.0.0.1:${p}"; }
+    // Where JetStream keeps its streams, to name in a configuration.
+    public const fn const ref string home() { return this.dir; }
+
+    public unsafe fn void launch() {
+        Command c = Command.make(program: setting(name: "NATSTEST_SERVER"));
+        c.arg(a: "-c"); c.arg(a: this.dir.concat(other: "/nats.conf"));
+        c.arg(a: "-l"); c.arg(a: this.dir.concat(other: "/log"));
+        c.arg(a: "-sd"); c.arg(a: this.dir.concat(other: "/js"));
+        c.arg(a: "-P"); c.arg(a: this.dir.concat(other: "/pid"));
+        c.stdout(s: Stdio::Null); c.stderr(s: Stdio::Null); c.stdin(s: Stdio::Null);
+        Result<Process, IoError> started = c.start();
+        Process p = match (give started) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "cannot start nats-server"); } };
+        this.running.add(item: give p);
+        Instant from = monotonicNow();
+        while (from.elapsed().asMillis() < 10000i64) {
+            Result<TcpStream, IoError> up = TcpStream.connect(host: "127.0.0.1", port: this.at);
+            bool ok = match (up) { case Ok(value: s): true; case Err(error: e): false; };
+            if (ok) { return; }
+            sleep(d: ms(n: 20i64));
+        }
+        panic(msg: "nats-server did not start: see its log in out/natstest");
+    }
+    // Stop it at once, as a crash would.
+    public unsafe fn void kill() {
+        Optional<Process> p = this.running.pop();
+        match (give p) { case Some(value: x): { _ = x.kill(); _ = x.wait(); } case None: { } };
+    }
+    // Have it read its configuration again; leave in lame duck mode; stop dead, and go on.
+    public unsafe fn void reload() { this.signal(number: 1); }
+    public unsafe fn void lameDuck() { this.signal(number: sigUsr2()); }
+    public unsafe fn void freeze() { this.signal(number: sigStop()); }
+    public unsafe fn void thaw() { this.signal(number: sigCont()); }
+    unsafe fn void signal(int32 number) { if (this.running.length() > 0) { _ = this.running[0].signal(sig: number); } }
+    unsafe ~Server() { this.kill(); }
+}
+
+fn Config configFor(const ref string url) {
+    Result<Config, NatsError> parsed = Config.parse(url: url);
+    return match (give parsed) { case Ok(value: c): give c; case Err(error: e): { string w = e.message(); panic(msg: "bad url: ${w}"); } };
+}
+// A connection that must succeed.
+fn Connection connectWith(const ref Config config, string what) {
+    Result<Connection, NatsError> made = Connection.connect(config: config);
+    return match (give made) { case Ok(value: c): give c; case Err(error: e): { string w = e.message(); panic(msg: "${what}: ${w}"); } };
+}
+fn Connection connectTo(const ref string url) { Config c = configFor(url: url); return connectWith(config: c, what: "connect"); }
+fn Subscription subscribeTo(ref Client client, const ref string subject) {
+    Result<Subscription, NatsError> made = client.subscribe(subject: subject);
+    return match (give made) { case Ok(value: s): give s; case Err(error: e): { string w = e.message(); panic(msg: "subscribe: ${w}"); } };
+}
+
+// A message's text, or the error's words after "! ".
+fn string said(Result<Message, NatsError> r) {
+    return match (give r) {
+        case Ok(value: m): { Result<string, NatsError> t = m.text(); := match (give t) { case Ok(value: s): give s; case Err(error: e): "! ".concat(other: e.message()); }; }
+        case Err(error: e): "! ".concat(other: e.message());
+    };
+}
+// The same for a subscription's next message within `wait`; "-" when none came.
+fn string heard(ref Subscription sub, Duration wait) {
+    Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: wait));
+    return match (give got) {
+        case Ok(value: o): match (give o) { case Some(value: m): said(r: Result::Ok(value: give m)); case None: "-"; };
+        case Err(error: e): "! ".concat(other: e.message());
+    };
+}
+// What a connect that must fail said; "connected" when it did not fail.
+fn string failureOf(const ref Config config) {
+    Result<Connection, NatsError> made = Connection.connect(config: config);
+    return match (give made) { case Ok(value: c): "connected"; case Err(error: e): e.message(); };
+}
+
+// Read events until one of this kind comes: its words, or "-" when none did in 10 s.
+fn string awaitEvent(ref Events events, EventKind kind) {
+    return match (nextEvent(events: events, kind: kind)) { case Some(value: e): e.message(); case None: "-"; };
+}
+fn Optional<Event> nextEvent(ref Events events, EventKind kind) {
+    Instant from = monotonicNow();
+    while (from.elapsed().asMillis() < 10000i64) {
+        Result<Optional<Event>, NatsError> got = events.next(timeout: Optional::Some(value: ms(n: 200i64)));
+        match (give got) {
+            case Ok(value: o): { match (give o) { case Some(value: e): { if (e.kind() == kind) { return Optional::Some(value: give e); } } case None: { } }; }
+            case Err(error: e): { return Optional::None; }
+        };
+    }
+    return Optional::None;
+}
+// Whether a request is answered within 10 s, tried again until it is.
+fn bool eventually(ref Client client, const ref string subject) {
+    Instant from = monotonicNow();
+    while (from.elapsed().asMillis() < 10000i64) {
+        Result<Message, NatsError> r = client.requestText(subject: subject, text: "?", timeout: ms(n: 500i64));
+        bool ok = match (r) { case Ok(value: m): true; case Err(error: e): false; };
+        if (ok) { return true; }
+        sleep(d: ms(n: 20i64));
+    }
+    return false;
+}

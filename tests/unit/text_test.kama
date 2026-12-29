@@ -1,0 +1,125 @@
+import { std::collections::DynamicArray, std::time::Duration, nats::NatsError, nats::ServerError, nats::ServerErrorKind, nats::ApiError, nats::Headers, nats::StatusLine, nats::encodeHeaders, nats::readHeaders,
+         nats::checkSubject, nats::checkPattern, nats::checkQueue, nats::subjectMatches, nats::Nuid, nats::wire::Fields, nats::wire::quoted, check, same, why, textOf, joined, words, some, failing };
+export { textTests };
+
+fn int32 textTests() {
+    int32 failed = subjects();
+    failed = failed + headers();
+    failed = failed + json();
+    failed = failed + refusals();
+    failed = failed + ids();
+    return failed;
+}
+
+fn bool sendable(const ref string s) { return match (checkSubject(s: s)) { case Some(value: e): false; case None: true; }; }
+fn bool subscribable(const ref string s) { return match (checkPattern(s: s)) { case Some(value: e): false; case None: true; }; }
+
+fn int32 subjects() {
+    int32 failed = 0;
+    DynamicArray<string> good = DynamicArray.empty();
+    good.add(item: "a"); good.add(item: "a.b.c"); good.add(item: "$JS.API.INFO"); good.add(item: "a*"); good.add(item: "a.*b"); good.add(item: ">a"); good.add(item: "a.b>"); good.add(item: "é.ü"); good.add(item: "**");
+    foreach (const ref string s in good) { failed = failed + check(ok: sendable(s: s) && subscribable(s: s), what: "the subject ${s}"); }
+    DynamicArray<string> wild = DynamicArray.empty();
+    wild.add(item: "*"); wild.add(item: ">"); wild.add(item: "a.*"); wild.add(item: "*.a"); wild.add(item: "a.>"); wild.add(item: "a.*.>");
+    foreach (const ref string s in wild) { failed = failed + check(ok: !sendable(s: s) && subscribable(s: s), what: "the pattern ${s}"); }
+    DynamicArray<string> bad = DynamicArray.empty();
+    bad.add(item: ""); bad.add(item: "."); bad.add(item: ".a"); bad.add(item: "a."); bad.add(item: "a..b"); bad.add(item: "a b"); bad.add(item: "a\tb"); bad.add(item: "a\r\nPUB b 0"); bad.add(item: "a\n"); bad.add(item: " ");
+    foreach (const ref string s in bad) { failed = failed + check(ok: !sendable(s: s) && !subscribable(s: s), what: "no subject: ${s}"); }
+    failed = failed + check(ok: !subscribable(s: ">.a") && !subscribable(s: "a.>.b"), what: "> before the end");
+    failed = failed + check(ok: why(e: checkQueue(s: "q.1")) == "ok" && why(e: checkQueue(s: "")) != "ok" && why(e: checkQueue(s: "a b")) != "ok" && why(e: checkQueue(s: "a\r")) != "ok", what: "queue groups");
+
+    // pattern, subject, whether it matches.
+    DynamicArray<string> m = DynamicArray.empty();
+    m.add(item: "a.b a.b y"); m.add(item: "a.b a.c n"); m.add(item: "a.b a n"); m.add(item: "a a.b n"); m.add(item: "* a y"); m.add(item: "* a.b n"); m.add(item: "a.* a.b y"); m.add(item: "a.* a n"); m.add(item: "a.* a.b.c n");
+    m.add(item: "*.b a.b y"); m.add(item: "*.*.c a.b.c y"); m.add(item: "> a y"); m.add(item: "> a.b.c y"); m.add(item: "a.> a.b y"); m.add(item: "a.> a.b.c y"); m.add(item: "a.> a n"); m.add(item: "a.> b.a n"); m.add(item: "a.*.> a.b n"); m.add(item: "a.*.> a.b.c y");
+    m.add(item: "a.b* a.bc n"); m.add(item: "a.b* a.b* y"); m.add(item: "ab a n"); m.add(item: "a ab n");
+    foreach (const ref string line in m) {
+        DynamicArray<string> p = words(text: line, separator: " ");
+        failed = failed + check(ok: subjectMatches(pattern: p[0], subject: p[1]) == (p[2] == "y"), what: "matching ${line}");
+    }
+    return failed;
+}
+
+fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+
+fn int32 headers() {
+    int32 failed = 0;
+    Headers h = Headers.empty();
+    failed = failed + same(got: textOf(bytes: encodeHeaders(headers: h).view()), want: "", what: "no headers are no bytes");
+    _ = h.add(name: "A", value: "1"); _ = h.add(name: "B", value: ""); _ = h.add(name: "A", value: "2: x"); _ = h.add(name: "a", value: "é");
+    string wire = textOf(bytes: encodeHeaders(headers: h).view());
+    failed = failed + same(got: copy wire, want: "NATS/1.0\r\nA: 1\r\nB: \r\nA: 2: x\r\na: é\r\n\r\n", what: "headers written");
+    Headers back = Headers.empty();
+    bool read = match (readHeaders(block: wire.bytes(), into: back)) { case Ok(value: s): s.code() == 0; case Err(error: e): false; };
+    failed = failed + check(ok: read && back.length() == 4 && joined(all: back.getAll(name: "A")) == "1,2: x," && joined(all: back.getAll(name: "a")) == "é,", what: "headers read back");
+    failed = failed + check(ok: back.has(name: "B") && !back.has(name: "b"), what: "names have case");
+    _ = back.set(name: "A", value: "3");
+    failed = failed + check(ok: joined(all: back.getAll(name: "A")) == "3," && back.length() == 3, what: "set replaces every value");
+    failed = failed + check(ok: back.remove(name: "A") == 1 && back.remove(name: "A") == 0 && back.length() == 2, what: "remove counts");
+    // What would end the line early, or the block.
+    failed = failed + check(ok: outcome(r: h.add(name: "", value: "x")) != "ok" && outcome(r: h.add(name: "a:b", value: "x")) != "ok" && outcome(r: h.add(name: "a b", value: "x")) != "ok" && outcome(r: h.add(name: "a\r\nb", value: "x")) != "ok", what: "names that are refused");
+    failed = failed + check(ok: outcome(r: h.add(name: "a", value: "x\r\nb: y")) != "ok" && outcome(r: h.add(name: "a", value: "x\n")) != "ok" && outcome(r: h.set(name: "a", value: "\r")) != "ok" && h.length() == 4, what: "values that are refused");
+    return failed;
+}
+
+fn Fields fieldsOf(const ref string text) {
+    Result<Fields, NatsError> r = Fields.parse(bytes: text.bytes());
+    return match (give r) { case Ok(value: f): give f; case Err(error: e): Fields.empty(); };
+}
+
+fn int32 json() {
+    int32 failed = 0;
+    failed = failed + same(got: quoted(s: "a\"b\\c\n\t\r é"), want: "\"a\\\"b\\\\c\\u000a\\u0009\\u000d é\"", what: "a text as JSON");
+    string text = "{\"name\":\"n\",\"max\":-1,\"big\":18446744073709551615,\"on\":true,\"later\":{\"x\":[1,2.5,null],\"y\":\"z\"},\"list\":[\"a\",\"b\"],\"none\":null,\"age\":1500000000,\"at\":\"2026-01-02T03:04:05.678Z\",\"never\":\"0001-01-01T00:00:00Z\",\"many\":[{\"k\":1},{\"k\":2}]}";
+    Fields f = fieldsOf(text: text);
+    failed = failed + same(got: f.json(), want: copy text, what: "JSON kept as it came");
+    failed = failed + check(ok: f.text(name: "name") == "n" && f.number(name: "max") == -1i64 && f.count(name: "big") == 18446744073709551615ui64 && f.flag(name: "on"), what: "fields read");
+    failed = failed + check(ok: f.duration(name: "age").asMillis() == 1500i64 && joined(all: f.texts(name: "list")) == "a,b," && f.inner(name: "later").text(name: "y") == "z" && f.inners(name: "many").length() == 2, what: "fields of more than one word");
+    failed = failed + check(ok: match (f.time(name: "at")) { case Some(value: t): t.asUnixMillis() == 1767323045678i64; case None: false; }, what: "a time");
+    failed = failed + check(ok: !some(o: f.time(name: "never")), what: "a time never set");
+    // Absent, null, or of another kind: nothing.
+    failed = failed + check(ok: f.text(name: "max") == "" && f.number(name: "name") == 0i64 && !f.flag(name: "none") && f.texts(name: "none").length() == 0 && f.inner(name: "gone").json() == "{}" && f.raw(name: "gone") == "null", what: "fields that are not there");
+    f.setNumber(name: "max", value: 7i64);
+    f.setText(name: "new", value: "q\"");
+    f.unset(name: "later"); f.unset(name: "many"); f.unset(name: "at"); f.unset(name: "never"); f.unset(name: "big");
+    failed = failed + same(got: f.json(), want: "{\"name\":\"n\",\"max\":7,\"on\":true,\"list\":[\"a\",\"b\"],\"none\":null,\"age\":1500000000,\"new\":\"q\\\"\"}", what: "fields changed");
+    failed = failed + check(ok: failing(r: Fields.parse(bytes: "[1]".bytes())) && failing(r: Fields.parse(bytes: "{\"a\":".bytes())), what: "what is no JSON object");
+    return failed;
+}
+
+// What a server refuses, in its own words (nats-server's errors.go and client.go).
+fn int32 refusals() {
+    int32 failed = 0;
+    ServerError e = ServerError.parse(text: "'Permissions Violation for Subscription to \"a.>\" using queue \"q\" (sid \"12\")'");
+    failed = failed + check(ok: e.kind() == ServerErrorKind::PermissionsViolation && !e.aboutPublish() && e.subject() == "a.>" && e.queue() == "q" && e.subscriptionId() == "12", what: "a subscription refused");
+    e = ServerError.parse(text: "'Permissions Violation for Publish to \"b\"'");
+    failed = failed + check(ok: e.kind() == ServerErrorKind::PermissionsViolation && e.aboutPublish() && e.subject() == "b" && e.queue() == "" && e.kind().survivable(), what: "a publish refused");
+    e = ServerError.parse(text: "'Authorization Violation'");
+    failed = failed + check(ok: e.kind().isAuth() && !e.kind().survivable() && e.text() == "Authorization Violation", what: "a login refused");
+    e = ServerError.parse(text: "something of a later server");
+    failed = failed + check(ok: !e.kind().isAuth() && e.text() == "something of a later server", what: "words that are not known");
+    NatsError wrong = NatsError::Api(error: ApiError.make(code: 400, errorCode: 10071, description: "wrong last sequence: 5"));
+    failed = failed + check(ok: wrong.apiCode() == 10071 && wrong.isConflict() && !wrong.isNotFound(), what: "a conflict");
+    failed = failed + same(got: wrong.message(), want: "JetStream refused: wrong last sequence: 5 (400, error 10071)", what: "JetStream's words");
+    failed = failed + check(ok: NatsError::Timeout.apiCode() == 0 && !NatsError::Timeout.isConflict() && !NatsError::Timeout.isNotFound(), what: "an error that is not JetStream's");
+    return failed;
+}
+
+fn int32 ids() {
+    int32 failed = 0;
+    Nuid maker = Nuid.make();
+    DynamicArray<string> seen = DynamicArray.empty();
+    int32 i = 0;
+    bool shaped = true;
+    while (i < 2000) {
+        string id = maker.next();
+        if (id.length() != 22) { shaped = false; }
+        foreach (uint8 b in id) { if (!((b >= 48ui8 && b <= 57ui8) || (b >= 65ui8 && b <= 90ui8) || (b >= 97ui8 && b <= 122ui8))) { shaped = false; } }
+        if (i % 40 == 0) { if (seen.contains(item: id)) { shaped = false; } seen.add(item: copy id); }
+        i = i + 1;
+    }
+    failed = failed + check(ok: shaped, what: "ids of 22 characters, none twice");
+    Nuid other = Nuid.make();
+    failed = failed + check(ok: other.next() != maker.next(), what: "two makers do not agree");
+    return failed;
+}

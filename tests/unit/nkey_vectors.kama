@@ -1,0 +1,20 @@
+// Written by tools/gen-nkey-vectors.py: keys and signatures by OpenSSL. Do not edit.
+// These seeds are public, and guard nothing.
+import { std::collections::DynamicArray };
+export { nkeyVectors };
+
+// kind, seed, public key, nonce, signature: five to a vector.
+fn DynamicArray<string> nkeyVectors() {
+    DynamicArray<string> v = DynamicArray.empty();
+    v.add(item: "User"); v.add(item: "SUABG23D5BPTEQM2UVJ6LM6BZLA6SIDHT2DDSSB4ODBQSEQ2TEDADVADUE"); v.add(item: "UDX2M5QC2C5DUAXYCVO6NKC3PRDFF7RRBBLHKQDX2SZHF5MHVLTMMR37"); v.add(item: "fkevFY6dtU_F5JA"); v.add(item: "LOQkDtMRYQhmaWeAI1ke8FBvmCDJhKFdmoZIdCuseZNdgKS5sK80Q1VExWedwrq9uXMPrECtzg5P_5U-ENLCCA");
+    v.add(item: "Account"); v.add(item: "SAAGAUSEO7YXBWKST5N4DWF5APTI5DELYQP4ACKN2DIQPQJCKEIQ5U7G24"); v.add(item: "ACSPT27WNZIR4DCEH2UJRXYLBGXG4IKXE3TFO3SFSLVBUI3OT7YIJEDL"); v.add(item: "ZU4sh9eCDL6xtbU"); v.add(item: "u3styZWUAKhO3HOQmMCg4QVX9k4_Mbpr0UKDAHrSGM1ad1_iagzAwO2J1Jf5mmyyPAobgTzPb9JBzg51bVz9Bg");
+    v.add(item: "Operator"); v.add(item: "SOAIGGJC5E45XAY5O4YABBRFQMK7GGN5YAU6E3ZWCL35HGYY7N4M4VAMBU"); v.add(item: "OCSTR2XOPIGQDPNISTV43LZQK6MXSQJ7CZ2C53CJ4HRZZXQ6ETSLYIMC"); v.add(item: "6InTC4VCHozIMNE"); v.add(item: "tcnS6jnEtxlgJbZr5b3femlolmc7AbEtiSIRyJLFGTGTa4GMu2vFvNtsGLlYsI7J7v31k56V-VClcy2u-EHBBA");
+    v.add(item: "Server"); v.add(item: "SNALXF4DVLUBKFDPHHHLTRXSEN6XKFLKZPV3PWGVZ3QKCAY6W3DPQWESWY"); v.add(item: "NCTK7JKXDF6K5545KQRT7VKNFE6VLCPR3WXZ7T5W3RGQPO2DXM2NYOQR"); v.add(item: "gBElE20ypih85Cs"); v.add(item: "haM_iFgXn_nR6VWm3hzFegmamJxARjsAbFBjY_8bXbVCWty0LklfPfrWwzcG6OE9F0jQQq2KAaE8mn7VQtHPDA");
+    v.add(item: "Cluster"); v.add(item: "SCABGZWXYCBQPHGRT62NN6FSLVAJ6CRBCQQ6JLRFMLL6TII7VUNDPDIVE4"); v.add(item: "CAHWDRRLOGFNTA5OB32I32WWF3UTC4M44EVWMR66SCQC6WCD62VAUEJM"); v.add(item: "9UKd66tVmrM70wg"); v.add(item: "W7g7CEoQfdREHqVAKtkIt7Hc3Ro9fdYMEtHGm31w7ruYIsYqU-uk7as8jJphYQidv9g7A3NcvVp60oWkVhtqBQ");
+    v.add(item: "User"); v.add(item: "SUAPZX2WXJQK5IBLCEYKP67PC7WJC6DIWAZPNGOJHBLV6Z6ATW2K5PEBBM"); v.add(item: "UAZMHPHM5543QUIZXJTQKIV3QVCIBHK2DZLQII4M6JJOZBRHNYUMVW7X"); v.add(item: "hCJ2M93QlcpivO4"); v.add(item: "cbJJfeONR5Sy2ov7N9akaixN2ISnsA9JUD_W5A_mD5eOG2_ovJ3lUCI013sDOUidZr-oESXgWCJlHfA1GEVPAg");
+    v.add(item: "Account"); v.add(item: "SAAOX2ZEWJPUJAE4UQ4L52EQIWGT4T2OMVQEJN2W2YUSPJAQD472UT4CO4"); v.add(item: "ADM7P3YTWATF3Z3EDCQDK56ZSERJRNKNI4DFC2SJ5EZND22GMQN4NJK7"); v.add(item: "GkjMd_QroKd3C7E"); v.add(item: "4BUK-4rnIoTFfRFLLVb5dQroT2GeD_AL80yDV3-c-wuOvX06DJNNxWHxvkyuKB8xpsBcqivKAHcYBOyojECtCA");
+    v.add(item: "Operator"); v.add(item: "SOAPX4TV2DGPUA272JUNHGRXICSFOA2447MQTRRXUEDCJ6QS32P3ZJWBKU"); v.add(item: "OCI6WHROW7B5BCQHYGXRW3HHVR2JYMOICLBCWO2CK4QOUZXHURVXK2B3"); v.add(item: "WWcv88jZBlMXzaU"); v.add(item: "UXEwabvbElsgubaIfK9C65kDeyzxmma1NYZsW0lh_x-bEo8R_yyMYota0luT7osxdVKGvxpz-9mQY-SxrBDZAg");
+    v.add(item: "Server"); v.add(item: "SNAFP7VXI2ML2WQETJEOPBFNGZ2JPONYVKM3XOIQS7ROXAPAL4O4GF5YOU"); v.add(item: "NB6MZ4T2N4CMDT5XXPXUYXWRB7CM27WSP7CQ2WM53GO246QH5QWANSC4"); v.add(item: "v5pa-ISrHVF3U6k"); v.add(item: "oE51k4AhxpxDIsJySB-OtXEsut7Uvys-eEls5TsVyP_YxVRzUBKee1TgsUCF9LdB6mz266B67sLOysQ6IuUgBg");
+    v.add(item: "Cluster"); v.add(item: "SCAPFIA6AYZXSNU2PAV2TTAXVZSWR27WY4D5SUFS5KDOKL7AFT3ADS6JB4"); v.add(item: "CDNVPSSC7FPHYBMT6YPPSJEB7TWH45H77FIBOKXSN3EREWG5DIFWRI3M"); v.add(item: "fTdDsN-CNxHuO1M"); v.add(item: "7XHWzF5DSZKbbc5SE4_COho-r-XkW34ysEzIVSNwsi3FEcQQNOPatdVw75ndmtBfGydzHOlmhd6G2YvW19HLCw");
+    return give v;
+}

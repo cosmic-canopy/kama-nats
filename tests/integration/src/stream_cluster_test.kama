@@ -1,0 +1,176 @@
+import { core::println, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::NatsError, nats::Headers,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo,
+         nats::jetstream::Messages, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PublishOptions, nats::jetstream::ConsumeOptions,
+         nats::jetstream::Deliver, nats::jetstream::ReplicaInfo,
+         check, same, ms, secs, Server, configFor, connectWith, freePort, must };
+export { streamClusterTests };
+
+fn string memberConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
+    return "jetstream: { max_mem: 64M, max_file: 256M }\ncluster { name: \"c\", listen: \"127.0.0.1:${self}\", routes: [\"nats://127.0.0.1:${a}\", \"nats://127.0.0.1:${b}\", \"nats://127.0.0.1:${c}\"] }";
+}
+
+// Every message, each acknowledged, until none has come for a while after the publisher said how many there are.
+fn void readThrough(JetStream js, Sender<uint64> done) {
+    ConsumeOptions options = ConsumeOptions.make();
+    // A short heartbeat, to notice a leader that died in seconds.
+    _ = options.setExpires(life: secs(n: 5i64), heartbeat: secs(n: 1i64));
+    Messages all = must(r: js.consumer(stream: "S", name: "c").messagesWith(options: options), what: "messages");
+    while (true) {
+        Result<Optional<Delivery>, NatsError> got = all.next(timeout: Optional::None);
+        Optional<Delivery> o = match (give got) { case Ok(value: x): give x; case Err(error: e): Optional::None; };
+        Delivery d = match (give o) { case Some(value: x): give x; case None: { return; } };
+        _ = d.ack();
+        _ = done.send(item: d.sequence());
+    }
+}
+
+// A stream of three replicas whose leader is killed, twice, while it is written and read: every message acknowledged is
+// kept and read, and none is kept twice.
+fn int32 streamClusterTests() {
+    DynamicArray<uint16> routes = DynamicArray.empty();
+    while (routes.length() < 3) { routes.add(item: freePort()); }
+    DynamicArray<Server> servers = DynamicArray.empty();
+    isize i = 0;
+    while (i < 3) { Server s = Server.start(config: memberConfig(self: routes[i], a: routes[0], b: routes[1], c: routes[2])); servers.add(item: give s); i = i + 1; }
+    string urls = servers[0].address().concat(other: ",").concat(other: servers[1].address()).concat(other: ",").concat(other: servers[2].address());
+    Config config = configFor(url: urls);
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 200i64));
+    Connection conn = connectWith(config: config, what: "stream cluster");
+    JetStream js = JetStream.of(client: conn.client());
+    _ = js.setTimeout(limit: secs(n: 2i64));
+    StreamConfig sc = StreamConfig.make(name: "S");
+    sc.addSubject(subject: "s");
+    sc.setReplicas(count: 3);
+    // The cluster chooses its own leader first.
+    Instant from = monotonicNow();
+    bool made = false;
+    while (!made && from.elapsed().asSecs() < 30i64) {
+        made = match (js.createStream(config: sc)) { case Ok(value: x): true; case Err(error: e): false; };
+        if (!made) { sleep(d: ms(n: 200i64)); }
+    }
+    int32 failed = check(ok: made, what: "a stream of three replicas");
+    if (!made) { return failed; }
+    ConsumerConfig cc = ConsumerConfig.durable(name: "c");
+    cc.setAckWait(wait: secs(n: 5i64));
+    ConsumerInfo info = must(r: js.createConsumer(stream: "S", config: cc), what: "createConsumer");
+    OrderedMessages ordered = must(r: js.ordered(stream: "S", subject: ""), what: "ordered");
+    Channel<uint64> ch = Channel.bounded(capacity: 4096);
+    Receiver<uint64> inbox = ch.receiver();
+    Isolate reader = spawn readThrough(js: copy js, done: ch.sender());
+
+    DynamicArray<uint8> seen = DynamicArray.empty();
+    while (seen.length() <= 3000) { seen.add(item: 0ui8); }
+    int32 sent = 0;
+    int32 retried = 0;
+    isize dead = -1;
+    uint64 last = 0ui64;
+    Headers none = Headers.empty();
+    from = monotonicNow();
+    while (sent < 600 && from.elapsed().asSecs() < 70i64) {
+        if (sent == 200 || sent == 400) {
+            // The leader dies; the one that died before comes back first.
+            string leader = must(r: js.streamInfo(name: "S"), what: "streamInfo").leader();
+            isize k = 0;
+            while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { break; } k = k + 1; }
+            failed = failed + check(ok: k < 3, what: "a stream has a leader: ${leader}");
+            if (k < 3) {
+                servers[k].kill();
+                if (sent == 200) { sleep(d: ms(n: 500i64)); servers[k].launch(); } else { dead = k; }
+            }
+        }
+        PublishOptions once = PublishOptions.make();
+        _ = once.setId(id: "m${sent}");
+        Instant began = monotonicNow();
+        while (true) {
+            Result<PubAck, NatsError> r = js.publishWith(subject: "s", headers: none, options: once, data: "m${sent}".bytes());
+            uint64 at = match (give r) { case Ok(value: a): a.sequence(); case Err(error: e): 0ui64; };
+            if (at > 0ui64) { last = at; break; }
+            retried = retried + 1;
+            if (began.elapsed().asSecs() > 25i64) { return failed + check(ok: false, what: "message ${sent} could not be published"); }
+            sleep(d: ms(n: 100i64));
+        }
+        sent = sent + 1;
+    }
+    failed = failed + check(ok: sent == 600, what: "600 messages published, ${sent}, with ${retried} tries more");
+    failed = failed + check(ok: last == 600ui64, what: "none is kept twice: the last is ${last}");
+    int32 left = 600;
+    from = monotonicNow();
+    while (left > 0 && from.elapsed().asSecs() < 30i64) {
+        uint64 s = match (inbox.recvTimeout(timeout: secs(n: 1i64))) { case Ok(value: x): x; case Err(error: e): 0ui64; };
+        if (s == 0ui64) { continue; }
+        isize at = cast<isize>(s);
+        if (seen[at] == 0ui8) { seen[at] = 1ui8; left = left - 1; }
+    }
+    failed = failed + check(ok: left == 0, what: "every message is read through two changes of leader: ${left} missing");
+    uint64 want = 1ui64;
+    while (want <= 600ui64) {
+        Optional<Delivery> got = must(r: ordered.next(timeout: Optional::Some(value: secs(n: 20i64))), what: "ordered");
+        uint64 at = match (got) { case Some(value: d): d.sequence(); case None: 0ui64; };
+        if (at != want) { failed = failed + check(ok: false, what: "ordered through two changes of leader: ${at} after ${want}"); break; }
+        want = want + 1ui64;
+    }
+    if (dead >= 0) { servers[dead].launch(); }
+    failed = failed + orphaned(js: js, servers: servers);
+    conn.close();
+    return failed;
+}
+
+// An ordered reader whose consumer's server dies for good, while its own connection stays up: nothing but silence tells it.
+fn int32 orphaned(ref JetStream js, ref DynamicArray<Server> servers) {
+    if (!whole(js: js)) { return check(ok: false, what: "the stream has its three replicas again"); }
+    ConsumerConfig fresh = ConsumerConfig.ephemeral();
+    fresh.setDeliver(from: Deliver::New);
+    // Through each server until one that is not the consumer's own.
+    isize k = 0;
+    while (k < 3) {
+        Config config = configFor(url: servers[k].url());
+        config.setDiscover(on: false);
+        Connection conn = connectWith(config: config, what: "one server");
+        JetStream mine = JetStream.of(client: conn.client());
+        DynamicArray<string> before = must(r: js.consumerNames(stream: "S"), what: "consumerNames");
+        OrderedMessages reader = must(r: mine.orderedWith(stream: "S", config: fresh), what: "ordered, new");
+        isize home = homeOf(js: js, servers: servers, before: before);
+        if (home < 0) { return check(ok: false, what: "the ordered consumer has a server"); }
+        if (home != k) {
+            servers[home].kill();
+            Instant from = monotonicNow();
+            uint64 at = 0ui64;
+            while (at == 0ui64 && from.elapsed().asSecs() < 20i64) { at = match (js.publishText(subject: "s", text: "after")) { case Ok(value: a): a.sequence(); case Err(error: e): 0ui64; }; }
+            from = monotonicNow();
+            // Ten seconds until it is missed; then a server before 2.15 may place the next on the dead one, more than once.
+            Optional<Delivery> got = must(r: reader.next(timeout: Optional::Some(value: secs(n: 45i64))), what: "ordered, its server dead");
+            uint64 came = match (got) { case Some(value: d): d.sequence(); case None: 0ui64; };
+            int64 took = from.elapsed().asMillis();
+            return check(ok: at > 0ui64 && came == at, what: "an ordered reader outlives its consumer's server: ${came} for ${at} after ${took} ms");
+        }
+        k = k + 1;
+    }
+    return check(ok: false, what: "a consumer on another server than the client's");
+}
+// Which server has the one consumer that is not among `before`; -1 when none is found.
+fn isize homeOf(ref JetStream js, ref DynamicArray<Server> servers, const ref DynamicArray<string> before) {
+    DynamicArray<ConsumerInfo> all = must(r: js.consumers(stream: "S"), what: "consumers");
+    isize found = -1;
+    foreach (const ref ConsumerInfo c in all) {
+        if (before.contains(item: c.name())) { continue; }
+        string leader = c.leader();
+        isize k = 0;
+        while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { found = k; } k = k + 1; }
+    }
+    return found;
+}
+// Wait for every replica of the stream to be there and level.
+fn bool whole(ref JetStream js) {
+    Instant from = monotonicNow();
+    while (from.elapsed().asSecs() < 30i64) {
+        bool level = match (js.streamInfo(name: "S")) {
+            case Ok(value: i): { isize n = 0; foreach (const ref ReplicaInfo r in i.replicas()) { if (r.isCurrent() && !r.isOffline()) { n = n + 1; } } := n == 2; }
+            case Err(error: e): false;
+        };
+        if (level) { return true; }
+        sleep(d: ms(n: 200i64));
+    }
+    return false;
+}

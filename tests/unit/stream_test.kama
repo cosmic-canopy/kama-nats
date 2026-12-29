@@ -1,0 +1,71 @@
+import { std::collections::DynamicArray, std::time::Duration, nats::NatsError, nats::Message, nats::Headers, nats::StatusLine,
+         nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::Deliver, nats::jetstream::Retention, nats::jetstream::Purge, nats::jetstream::PublishOptions,
+         nats::wire::Word, nats::wire::wordOf, nats::wire::unspent, nats::wire::checkName, check, same, why };
+export { streamTests };
+
+fn Message statusOf(int32 code, string words, string reply) {
+    Headers h = Headers.empty();
+    _ = h.add(name: "Nats-Pending-Messages", value: "12");
+    _ = h.add(name: "Nats-Pending-Bytes", value: "x");
+    return Message.make(subject: "_INBOX.1", reply: give reply, headers: give h, status: StatusLine.make(code: code, text: give words), data: DynamicArray.empty(), wireSize: 0);
+}
+fn string wordIs(int32 code, string words, string reply) {
+    Message m = statusOf(code: code, words: give words, reply: give reply);
+    return match (wordOf(m: m)) {
+        case None: "message";
+        case Some(value: w): match (give w) { case Beat: "beat"; case Spent: "spent"; case TooLarge: "large"; case Later: "later"; case Absent: "absent"; case Fatal(error: e): e.message(); };
+    };
+}
+fn bool taken(Result<Unit, NatsError> r) { return match (r) { case Ok(value: u): true; case Err(error: e): false; }; }
+
+fn int64 left(const ref Message m, const ref string name) { return match (unspent(m: m, name: name)) { case Some(value: n): n; case None: -1i64; }; }
+
+fn int32 streamTests() {
+    int32 failed = 0;
+    // The words are nats-server's (consumer.go).
+    failed = failed + same(got: wordIs(code: 0, words: "", reply: ""), want: "message", what: "no status");
+    failed = failed + same(got: wordIs(code: 404, words: "stored with a status", reply: "$JS.ACK.S.c.1.1.1.1.0"), want: "message", what: "a stored message that has a status of its own");
+    failed = failed + same(got: wordIs(code: 100, words: "Idle Heartbeat", reply: ""), want: "beat", what: "100");
+    failed = failed + same(got: wordIs(code: 404, words: "No Messages", reply: ""), want: "spent", what: "404");
+    failed = failed + same(got: wordIs(code: 408, words: "Request Timeout", reply: ""), want: "spent", what: "408");
+    failed = failed + same(got: wordIs(code: 409, words: "Batch Completed", reply: ""), want: "spent", what: "409 Batch Completed");
+    failed = failed + same(got: wordIs(code: 409, words: "Message Size Exceeds MaxBytes", reply: ""), want: "large", what: "409 Message Size Exceeds MaxBytes");
+    failed = failed + same(got: wordIs(code: 409, words: "Exceeded MaxWaiting", reply: ""), want: "later", what: "409 Exceeded MaxWaiting");
+    failed = failed + same(got: wordIs(code: 409, words: "Leadership Change", reply: ""), want: "later", what: "409 Leadership Change");
+    failed = failed + same(got: wordIs(code: 409, words: "Server Shutdown", reply: ""), want: "later", what: "409 Server Shutdown");
+    failed = failed + same(got: wordIs(code: 409, words: "Consumer Deleted", reply: ""), want: "JetStream refused: Consumer Deleted (409)", what: "409 Consumer Deleted");
+    failed = failed + same(got: wordIs(code: 409, words: "Exceeded MaxRequestBatch of 10", reply: ""), want: "JetStream refused: Exceeded MaxRequestBatch of 10 (409)", what: "409 Exceeded MaxRequestBatch");
+    failed = failed + same(got: wordIs(code: 400, words: "Bad Request", reply: ""), want: "JetStream refused: Bad Request (400)", what: "400");
+    failed = failed + same(got: wordIs(code: 503, words: "", reply: ""), want: "absent", what: "503");
+    Message m = statusOf(code: 408, words: "Request Timeout", reply: "");
+    failed = failed + check(ok: left(m: m, name: "Nats-Pending-Messages") == 12i64 && left(m: m, name: "Nats-Pending-Bytes") == -1i64 && left(m: m, name: "Gone") == -1i64, what: "what a request has left");
+
+    DynamicArray<string> bad = DynamicArray.empty();
+    bad.add(item: ""); bad.add(item: "a.b"); bad.add(item: "a b"); bad.add(item: "*"); bad.add(item: "a>"); bad.add(item: "a/b"); bad.add(item: "a\\b"); bad.add(item: "a\n");
+    foreach (const ref string n in bad) { failed = failed + check(ok: why(e: checkName(what: "a stream", name: n)) != "ok", what: "no stream's name: ${n}"); }
+    failed = failed + same(got: why(e: checkName(what: "a stream", name: "ORDERS_1-é")), want: "ok", what: "a stream's name");
+
+    StreamConfig s = StreamConfig.make(name: "S");
+    s.addSubject(subject: "a"); s.addSubject(subject: "b.>");
+    s.setRetention(policy: Retention::WorkQueue);
+    s.setMaxAge(age: Duration.fromSecs(s: 1i64));
+    failed = failed + same(got: s.json(), want: "{\"name\":\"S\",\"retention\":\"workqueue\",\"storage\":\"file\",\"discard\":\"old\",\"num_replicas\":1,\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":-1,\"max_msgs_per_subject\":-1,\"max_msg_size\":-1,\"subjects\":[\"a\",\"b.>\"],\"max_age\":1000000000}", what: "a stream's configuration as JSON");
+    ConsumerConfig c = ConsumerConfig.durable(name: "d");
+    c.setDeliver(from: Deliver::BySequence(sequence: 9ui64));
+    c.setFilter(subject: "a");
+    DynamicArray<Duration> waits = DynamicArray.empty();
+    waits.add(item: Duration.fromMillis(ms: 1i64)); waits.add(item: Duration.fromMillis(ms: 2i64));
+    c.setBackoff(waits: waits);
+    failed = failed + same(got: c.json(), want: "{\"name\":\"d\",\"durable_name\":\"d\",\"deliver_policy\":\"by_start_sequence\",\"ack_policy\":\"explicit\",\"replay_policy\":\"instant\",\"opt_start_seq\":9,\"filter_subject\":\"a\",\"backoff\":[1000000,2000000]}", what: "a consumer's configuration as JSON");
+    // Another place to start leaves nothing of the first.
+    c.setDeliver(from: Deliver::New);
+    failed = failed + check(ok: c.field(name: "opt_start_seq") == "null" && c.field(name: "deliver_policy") == "\"new\"", what: "a consumer's start changed");
+
+    ConsumeOptions o = ConsumeOptions.make();
+    failed = failed + check(ok: !taken(r: o.setMaxMessages(count: 0i64)) && !taken(r: o.setMaxBytes(count: 0i64)) && taken(r: o.setMaxMessages(count: 1i64)), what: "what a reader may ask for");
+    failed = failed + check(ok: taken(r: o.setExpires(life: Duration.fromSecs(s: 1i64), heartbeat: Duration.fromMillis(ms: 500i64))) && !taken(r: o.setExpires(life: Duration.fromSecs(s: 1i64), heartbeat: Duration.fromMillis(ms: 501i64))) && !taken(r: o.setExpires(life: Duration.fromMillis(ms: 999i64), heartbeat: Duration.fromMillis(ms: 500i64))), what: "how long a request may live");
+    PublishOptions p = PublishOptions.make();
+    failed = failed + check(ok: !taken(r: p.setTtl(ttl: Duration.fromMillis(ms: 999i64))) && taken(r: p.setTtl(ttl: Duration.fromSecs(s: 90i64))) && !taken(r: p.setId(id: "a\r\nb")) && !taken(r: p.setTries(count: 0, wait: Duration.zero())), what: "what a publish may ask");
+    failed = failed + check(ok: match (p.headers().get(name: "Nats-TTL")) { case Some(value: t): t == "90s"; case None: false; }, what: "a message's life as a header");
+    return failed;
+}

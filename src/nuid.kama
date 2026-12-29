@@ -1,0 +1,55 @@
+import { std::collections::DynamicArray, std::collections::FixedArray, std::random::entropy, std::random::Rng, std::encoding::utf8::adoptUnchecked };
+export { Nuid, newInbox };
+
+// NATS's unique ids: 22 base62 characters, 12 of them random from the operating system and 10 a sequence that starts at
+// a random place and goes up by a random step, so making one costs no system call. (github.com/nats-io/nuid's shape.)
+// Two makers never agree on the 12 random characters, and one maker takes new ones before its sequence runs out.
+type resource Nuid implements Sendable {
+    DynamicArray<uint8> prefix;
+    int64 sequence = 0;
+    int64 step = 1;
+    Rng rng;
+
+    public unsafe ctor make() {
+        this.prefix = DynamicArray.empty();
+        this.rng = Rng.fromEntropy();
+        this.renew();
+    }
+
+    public unsafe fn string next() {
+        this.sequence = this.sequence + this.step;
+        if (this.sequence >= SEQUENCES) { this.renew(); }
+        DynamicArray<uint8> id = DynamicArray.withCapacity(capacity: 22);
+        id.addAll(items: this.prefix.view());
+        int64 rest = this.sequence;
+        int32 i = 0;
+        while (i < 10) {
+            id.add(item: DIGITS[cast<isize>(rest % 62i64)]);
+            rest = rest / 62i64;
+            i = i + 1;
+        }
+        return adoptUnchecked(bytes: give id);
+    }
+
+    unsafe fn void renew() {
+        this.prefix.clear();
+        while (this.prefix.length() < 12) {
+            FixedArray<uint8> raw = FixedArray.make(size: 16);
+            entropy(into: raw.viewMut());
+            isize i = 0;
+            while (i < 16 && this.prefix.length() < 12) {
+                // 248 is the largest multiple of 62 a byte holds: past it a character would come up more often than others.
+                if (raw[i] < 248ui8) { this.prefix.add(item: DIGITS[cast<isize>(raw[i] % 62ui8)]); }
+                i = i + 1;
+            }
+        }
+        this.sequence = cast<int64>(this.rng.next() % cast<uint64>(SEQUENCES / 2i64));
+        this.step = 33i64 + cast<int64>(this.rng.next() % 300ui64);
+    }
+}
+
+comptime int64 SEQUENCES = 839299365868340224i64;   // 62^10
+comptime string DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+// A subject nobody else has, for replies: `<prefix>.<id>`.
+unsafe fn string newInbox(const ref string prefix, ref Nuid ids) { return prefix.concat(other: ".").concat(other: ids.next()); }

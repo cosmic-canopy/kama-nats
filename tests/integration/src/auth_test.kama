@@ -1,0 +1,200 @@
+import { std::collections::DynamicArray, std::encoding::base64::encodeUrl, std::fs::writeText, std::io::IoError, std::memory::Owned, std::time::unixNow, std::time::sleep, std::concurrent::Isolate,
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, nats::Message, nats::NatsError,
+         nats::ServerError, nats::ServerErrorKind, nats::Credentials, nats::Login, nats::nkeys::KeyPair, nats::nkeys::KeyKind,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, nextEvent, failureOf, eventually, versionAtLeast, echo };
+export { authTests };
+
+fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+
+fn int32 authTests() {
+    int32 failed = 0;
+    failed = failed + passwords();
+    failed = failed + tokens();
+    failed = failed + nkeyTests();
+    failed = failed + jwts();
+    failed = failed + permissions();
+    failed = failed + changing();
+    return failed;
+}
+
+// The URL of `server` with a login in it.
+fn string withLogin(const ref Server server, string login) { return "nats://".concat(other: login).concat(other: "@").concat(other: server.address()); }
+
+fn bool isLoginRefused(Optional<Event> event) {
+    Event e = match (give event) { case Some(value: x): give x; case None: { return false; } };
+    return match (e.error()) { case Some(value: s): s.kind().isAuth(); case None: false; };
+}
+
+fn int32 passwords() {
+    Server server = Server.start(config: "authorization { users: [ { user: \"ann\", password: \"p@ss:w/rd%\" }, { user: \"bob\", password: \"b\" } ] }\n");
+    Config none = configFor(url: server.url());
+    int32 failed = check(ok: failureOf(config: none).endsWith(suffix: "the server says: Authorization Violation"), what: "no login");
+    Config wrong = configFor(url: server.url());
+    _ = wrong.setUser(user: "ann", password: "no");
+    failed = failed + check(ok: failureOf(config: wrong).endsWith(suffix: "the server says: Authorization Violation"), what: "a wrong password");
+    Config set = configFor(url: server.url());
+    _ = set.setUser(user: "ann", password: "p@ss:w/rd%");
+    failed = failed + same(got: failureOf(config: set), want: "connected", what: "a user and password");
+    Config url = configFor(url: withLogin(server: server, login: "ann:p%40ss%3Aw%2Frd%25"));
+    failed = failed + same(got: failureOf(config: url), want: "connected", what: "a user and password in the URL");
+    // The URL's own login goes first.
+    Config both = configFor(url: withLogin(server: server, login: "bob:b"));
+    _ = both.setUser(user: "ann", password: "no");
+    failed = failed + same(got: failureOf(config: both), want: "connected", what: "the URL's login goes before the configuration's");
+    return failed;
+}
+
+fn int32 tokens() {
+    Server server = Server.start(config: "authorization { token: \"s3cr3t\" }\n");
+    Config set = configFor(url: server.url());
+    _ = set.setToken(token: "s3cr3t");
+    int32 failed = same(got: failureOf(config: set), want: "connected", what: "a token");
+    Config url = configFor(url: withLogin(server: server, login: "s3cr3t"));
+    failed = failed + same(got: failureOf(config: url), want: "connected", what: "a token in the URL");
+    return failed;
+}
+
+fn int32 nkeyTests() {
+    KeyPair user = KeyPair.random(kind: KeyKind::User);
+    KeyPair other = KeyPair.random(kind: KeyKind::User);
+    Server server = Server.start(config: "authorization { users: [ { nkey: ".concat(other: user.publicKey()).concat(other: " } ] }\n"));
+    Config good = configFor(url: server.url());
+    string seed = user.seed();
+    _ = good.setNkeySeed(seed: seed.bytes());
+    int32 failed = same(got: failureOf(config: good), want: "connected", what: "an nkey");
+    Config bad = configFor(url: server.url());
+    string wrong = other.seed();
+    _ = bad.setNkeySeed(seed: wrong.bytes());
+    failed = failed + check(ok: failureOf(config: bad).endsWith(suffix: "Authorization Violation"), what: "an nkey the server does not know");
+    // A server that asks for no signature.
+    Server open = Server.start(config: "");
+    Config pointless = configFor(url: open.url());
+    _ = pointless.setNkeySeed(seed: seed.bytes());
+    string words = failureOf(config: pointless);
+    failed = failed + check(ok: words.contains(substring: "nonce") || words == "connected", what: "an nkey for a server without: ${words}");
+    return failed;
+}
+
+// A NATS JWT: claims signed by their issuer's nkey.
+fn string jwt(const ref KeyPair issuer, const ref string claims) {
+    string head = "{\"typ\":\"JWT\",\"alg\":\"ed25519-nkey\"}";
+    string body = encodeUrl(bytes: head.bytes()).concat(other: ".").concat(other: encodeUrl(bytes: claims.bytes()));
+    DynamicArray<uint8> signature = issuer.sign(message: body.bytes());
+    return body.concat(other: ".").concat(other: encodeUrl(bytes: signature.view()));
+}
+fn string userJwt(const ref KeyPair account, const ref KeyPair user, int64 expires) {
+    string iss = account.publicKey();
+    string sub = user.publicKey();
+    int64 now = unixNow().asUnixSecs();
+    string exp = "";
+    if (expires > 0i64) { exp = "\"exp\":${expires},"; }
+    string claims = "{\"jti\":\"u${now}\",\"iat\":${now},${exp}\"iss\":\"${iss}\",\"name\":\"user\",\"sub\":\"${sub}\",\"nats\":{\"pub\":{},\"sub\":{},\"subs\":-1,\"data\":-1,\"payload\":-1,\"type\":\"user\",\"version\":2}}";
+    return jwt(issuer: account, claims: claims);
+}
+fn string credsText(const ref string token, const ref KeyPair user) {
+    return "-----BEGIN NATS USER JWT-----\n".concat(other: token).concat(other: "\n------END NATS USER JWT------\n\n************************* IMPORTANT *************************\nNKEY Seed printed below can be used to sign and prove identity.\n\n-----BEGIN USER NKEY SEED-----\n").concat(other: user.seed()).concat(other: "\n------END USER NKEY SEED------\n\n*************************************************************\n");
+}
+
+fn int32 jwts() {
+    KeyPair op = KeyPair.random(kind: KeyKind::Operator);
+    KeyPair account = KeyPair.random(kind: KeyKind::Account);
+    KeyPair user = KeyPair.random(kind: KeyKind::User);
+    string o = op.publicKey();
+    string a = account.publicKey();
+    int64 now = unixNow().asUnixSecs();
+    string opJwt = jwt(issuer: op, claims: "{\"jti\":\"o\",\"iat\":${now},\"iss\":\"${o}\",\"name\":\"op\",\"sub\":\"${o}\",\"nats\":{\"type\":\"operator\",\"version\":2}}");
+    string accountJwt = jwt(issuer: op, claims: "{\"jti\":\"a\",\"iat\":${now},\"iss\":\"${o}\",\"name\":\"acc\",\"sub\":\"${a}\",\"nats\":{\"limits\":{\"subs\":-1,\"data\":-1,\"payload\":-1,\"imports\":-1,\"exports\":-1,\"wildcards\":true,\"conn\":-1,\"leaf\":-1},\"default_permissions\":{\"pub\":{},\"sub\":{}},\"type\":\"account\",\"version\":2}}");
+    Server server = Server.start(config: "operator: ${opJwt}\nresolver: MEMORY\nresolver_preload: { ${a}: ${accountJwt} }\n");
+    string token = userJwt(account: account, user: user, expires: 0i64);
+    string creds = credsText(token: token, user: user);
+    Config text = configFor(url: server.url());
+    int32 failed = same(got: outcome(r: text.setCreds(contents: creds.bytes())), want: "ok", what: "a .creds text");
+    failed = failed + same(got: failureOf(config: text), want: "connected", what: "a JWT and its seed");
+    // From a file, which is read at each connect: an expired user, then the file renewed while the connection retries.
+    string path = server.home().concat(other: "/user.creds");
+    int64 soon = now + 2i64;
+    string brief = userJwt(account: account, user: user, expires: soon);
+    _ = writeText(path: path, text: credsText(token: brief, user: user));
+    Config file = configFor(url: server.url());
+    _ = file.setCredsFile(path: copy path);
+    _ = file.setReconnectWait(from: ms(n: 50i64), to: ms(n: 200i64));
+    Connection conn = connectWith(config: file, what: "creds file");
+    Client c = conn.client();
+    Events events = c.events();
+    string ended = awaitEvent(events: events, kind: EventKind::Disconnected);
+    failed = failed + check(ok: ended.endsWith(suffix: "the server says: User Authentication Expired"), what: "an expired JWT: ${ended}");
+    string refused = awaitEvent(events: events, kind: EventKind::ConnectFailed);
+    failed = failed + check(ok: refused.endsWith(suffix: "Authorization Violation") || refused.endsWith(suffix: "User Authentication Expired"), what: "it cannot come back with the same: ${refused}");
+    failed = failed + check(ok: isLoginRefused(event: nextEvent(events: events, kind: EventKind::ConnectFailed)), what: "the event says that it is the login");
+    _ = writeText(path: path, text: creds);
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Reconnected) != "-", what: "a renewed .creds file is used");
+    Config missing = configFor(url: server.url());
+    _ = missing.setCredsFile(path: "/nowhere/user.creds");
+    failed = failed + check(ok: failureOf(config: missing).contains(substring: "cannot read the credentials file \"/nowhere/user.creds\""), what: "a .creds file that is not there");
+    return failed;
+}
+
+fn int32 permissions() {
+    Server server = Server.start(config: "authorization { users: [ { user: \"u\", password: \"p\", permissions: { publish: [\"ok.>\", \"_INBOX.>\"], subscribe: [\"ok.>\", \"mine.>\"] } }, { user: \"root\", password: \"r\" } ] }\n");
+    Config config = configFor(url: withLogin(server: server, login: "u:p"));
+    Connection conn = connectWith(config: config, what: "permissions");
+    Client c = conn.client();
+    Events events = c.events();
+    _ = c.publishText(subject: "secret", text: "x");
+    int32 failed = check(ok: awaitEvent(events: events, kind: EventKind::Refused).endsWith(suffix: "Permissions Violation for Publish to \"secret\""), what: "a publish without permission is an event");
+    Subscription good = subscribeTo(client: c, subject: "ok.sub");
+    Subscription bad = subscribeTo(client: c, subject: "no.sub");
+    string words = heard(sub: bad, wait: secs(n: 5i64));
+    failed = failed + check(ok: words.startsWith(prefix: "! the server says: Permissions Violation for Subscription to \"no.sub\""), what: "a subscription without permission says so: ${words}");
+    failed = failed + same(got: heard(sub: bad, wait: secs(n: 1i64)), want: "! the subscription has ended", what: "and has ended");
+    _ = c.publishText(subject: "ok.sub", text: "fine");
+    failed = failed + same(got: heard(sub: good, wait: secs(n: 5i64)), want: "fine", what: "the others go on");
+    // The answers' inbox is not allowed: a request says so rather than wait.
+    words = said(r: c.requestText(subject: "ok.ask", text: "?", timeout: secs(n: 5i64)));
+    failed = failed + check(ok: words.startsWith(prefix: "! the server says: Permissions Violation for Subscription to \"_INBOX."), what: "a request whose inbox is refused: ${words}");
+    // With an inbox of its own that is.
+    Config own = configFor(url: withLogin(server: server, login: "u:p"));
+    _ = own.setInboxPrefix(prefix: "mine.inbox");
+    Connection second = connectWith(config: own, what: "own inbox");
+    Client s = second.client();
+    Connection helper = connectTo(url: withLogin(server: server, login: "root:r"));
+    Client h = helper.client();
+    Subscription work = subscribeTo(client: h, subject: "ok.ask");
+    Isolate worker = spawn echo(client: copy h, sub: give work);
+    failed = failed + check(ok: eventually(client: s, subject: "ok.ask"), what: "a request with an inbox that is allowed");
+    words = said(r: s.requestText(subject: "not.allowed", text: "?", timeout: secs(n: 5i64)));
+    failed = failed + check(ok: words.startsWith(prefix: "! the server says: Permissions Violation for Publish to \"not.allowed\""), what: "a request to a subject that is not: ${words}");
+    helper.close();
+    return failed;
+}
+
+// A provider of the application's own, asked at each connect.
+type resource Rotating implements Credentials, Sendable {
+    int32 asked = 0;
+    public ctor make() { }
+    public fn Result<Login, NatsError> login(const ref string nonce) {
+        this.asked = this.asked + 1;
+        if (this.asked == 1) { return Result::Ok(value: Login.password(user: "u", password: "one")); }
+        if (this.asked == 2) { return Result::Err(error: NatsError::Credentials(detail: "the vault is closed")); }
+        return Result::Ok(value: Login.password(user: "u", password: "two"));
+    }
+    public fn Owned<Credentials> fork() { Owned<Credentials> c = new Rotating.make(); return give c; }
+}
+
+fn int32 changing() {
+    Server server = Server.start(config: "authorization { user: \"u\", password: \"one\" }\n");
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 50i64), to: ms(n: 200i64));
+    Owned<Credentials> provider = new Rotating.make();
+    config.setCredentials(provider: give provider);
+    Connection conn = connectWith(config: config, what: "a provider");
+    Client c = conn.client();
+    Events events = c.events();
+    // The password changes on the server, which disconnects who has the old one.
+    server.configure(config: "authorization { user: \"u\", password: \"two\" }\n");
+    server.reload();
+    int32 failed = check(ok: awaitEvent(events: events, kind: EventKind::Disconnected) != "-", what: "a reload that changes the password disconnects");
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::ConnectFailed).endsWith(suffix: ": the vault is closed"), what: "a provider that fails is that attempt's error");
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Reconnected) != "-", what: "the provider's new password is used");
+    return failed;
+}

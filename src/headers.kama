@@ -1,0 +1,176 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::utf8::decodeLossy, nats::NatsError };
+export { Headers, StatusLine, encodeHeaders, readHeaders };
+
+// A message's headers (ADR-4): names and values, in order. A name may repeat, and its case is kept as the publisher
+// wrote it: NATS leaves case to the applications, so every lookup here compares names exactly.
+//
+// A name is printable ASCII without a colon; a value is anything without CR or LF. Neither rule can be broken, since
+// `add` and `set` check, so a header can never be read as two. Whitespace a value starts with does not survive: every
+// NATS client drops what is between the colon and the value.
+type resource Headers implements Sendable, Copyable<This>(bare: give) {
+    DynamicArray<string> names;
+    DynamicArray<string> values;
+
+    public default ctor empty() { }
+    public ctor copy(ref Headers source) { this.names = copy source.names; this.values = copy source.values; }
+
+    friend nats::readHeaders[put];
+
+    // One more header, after the rest; a name already there keeps its values too.
+    public fn Result<Unit, NatsError> add(string name, string value) {
+        Optional<NatsError> wrong = checkHeader(name: name, value: value);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        this.put(name: give name, value: give value);
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    // This header with this value only: every other value the name had is removed.
+    public fn Result<Unit, NatsError> set(string name, string value) {
+        Optional<NatsError> wrong = checkHeader(name: name, value: value);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        _ = this.remove(name: name);
+        this.put(name: give name, value: give value);
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    // Remove every value of a name: how many there were.
+    public fn isize remove(const ref string name) {
+        isize gone = 0;
+        isize i = 0;
+        while (i < this.names.length()) {
+            if (this.names[i] == name) {
+                string n = this.names.remove(index: i);
+                string v = this.values.remove(index: i);
+                gone = gone + 1;
+            } else { i = i + 1; }
+        }
+        return gone;
+    }
+
+    fn void put(string name, string value) { this.names.add(item: give name); this.values.add(item: give value); }
+
+    // The first value of a name.
+    public const fn Optional<string> get(const ref string name) {
+        isize i = this.names.indexOf(item: name);
+        if (i < 0) { return Optional::None; }
+        return Optional::Some(value: copy this.values[i]);
+    }
+    // Every value of a name, in order.
+    public const fn DynamicArray<string> getAll(const ref string name) {
+        DynamicArray<string> all = DynamicArray.empty();
+        isize i = 0;
+        while (i < this.names.length()) {
+            if (this.names[i] == name) { all.add(item: copy this.values[i]); }
+            i = i + 1;
+        }
+        return give all;
+    }
+    public const fn bool has(const ref string name) { return this.names.contains(item: name); }
+
+    public const fn isize length() { return this.names.length(); }
+    public const fn bool isEmpty() { return this.names.length() == 0; }
+    // The header at a position, in order.
+    public const fn const ref string nameAt(isize index) { return this.names[index]; }
+    public const fn const ref string valueAt(isize index) { return this.values[index]; }
+}
+
+fn Optional<NatsError> checkHeader(const ref string name, const ref string value) {
+    if (name.length() == 0) { return Optional::Some(value: NatsError::Subject(detail: "a header's name cannot be empty")); }
+    foreach (uint8 c in name) {
+        if (c < 33ui8 || c > 126ui8 || c == 58ui8) {
+            return Optional::Some(value: NatsError::Subject(detail: "a header's name must be printable ASCII without spaces or a colon"));
+        }
+    }
+    foreach (uint8 c in value) {
+        if (c == 13ui8 || c == 10ui8) { return Optional::Some(value: NatsError::Subject(detail: "a header's value cannot contain a line break")); }
+    }
+    return Optional::None;
+}
+
+// What a server's or a consumer's status message says in the version line: "NATS/1.0 503 No Responders".
+type resource StatusLine implements Sendable, Copyable<This>(bare: give) {
+    int32 number;
+    string words;
+    public ctor none() { this.number = 0; this.words = ""; }
+    public ctor make(int32 code, string text) { this.number = code; this.words = give text; }
+    public ctor copy(ref StatusLine source) { this.number = source.number; this.words = copy source.words; }
+    public const fn int32 code() { return this.number; }
+    public const fn const ref string text() { return this.words; }
+}
+
+// The header block as it goes on the wire, its blank line included; nothing when there are no headers.
+fn DynamicArray<uint8> encodeHeaders(const ref Headers headers) {
+    DynamicArray<uint8> out = DynamicArray.empty();
+    isize n = headers.length();
+    if (n == 0) { return give out; }
+    out.addAll(items: "NATS/1.0\r\n".bytes());
+    isize i = 0;
+    while (i < n) {
+        out.addAll(items: headers.nameAt(index: i).bytes());
+        out.addAll(items: ": ".bytes());
+        out.addAll(items: headers.valueAt(index: i).bytes());
+        out.addAll(items: "\r\n".bytes());
+        i = i + 1;
+    }
+    out.addAll(items: "\r\n".bytes());
+    return give out;
+}
+
+// Read a header block into `into`: its status line when it has one. What breaks the format is `Protocol`.
+unsafe fn Result<StatusLine, NatsError> readHeaders(ConstView<uint8> block, ref Headers into) {
+    string version = "NATS/1.0";
+    isize v = version.length();
+    isize n = block.length();
+    if (n < v) { return Result::Err(error: NatsError::Protocol(detail: "a header block does not start with NATS/1.0")); }
+    isize i = 0;
+    while (i < v) {
+        if (block[i] != version[i]) { return Result::Err(error: NatsError::Protocol(detail: "a header block does not start with NATS/1.0")); }
+        i = i + 1;
+    }
+    isize end = lineEnd(b: block, from: v);
+    if (end < 0) { return Result::Err(error: NatsError::Protocol(detail: "a header block's first line does not end")); }
+    StatusLine status = StatusLine.none();
+    isize s = v;
+    while (s < end && blank(c: block[s])) { s = s + 1; }
+    if (s < end) {
+        if (s == v || end - s < 3) { return Result::Err(error: NatsError::Protocol(detail: "a header block's status is not three digits")); }
+        int32 code = 0;
+        isize k = 0;
+        while (k < 3) {
+            uint8 c = block[s + k];
+            if (c < 48ui8 || c > 57ui8) { return Result::Err(error: NatsError::Protocol(detail: "a header block's status is not three digits")); }
+            code = code * 10 + cast<int32>(c - 48ui8);
+            k = k + 1;
+        }
+        string words = decodeLossy(bytes: block.slice(from: s + 3, count: end - s - 3)).trim();
+        status = StatusLine.make(code: code, text: give words);
+    }
+    isize at = end + 2;
+    while (true) {
+        isize stop = lineEnd(b: block, from: at);
+        if (stop < 0) { return Result::Err(error: NatsError::Protocol(detail: "a header block does not end with a blank line")); }
+        if (stop == at) { return Result::Ok(value: give status); }
+        isize colon = at;
+        while (colon < stop && block[colon] != 58ui8) { colon = colon + 1; }
+        if (colon == stop) { return Result::Err(error: NatsError::Protocol(detail: "a header has no colon")); }
+        if (colon > at) {
+            isize from = colon + 1;
+            while (from < stop && blank(c: block[from])) { from = from + 1; }
+            into.put(name: decodeLossy(bytes: block.slice(from: at, count: colon - at)), value: decodeLossy(bytes: block.slice(from: from, count: stop - from)));
+        }
+        at = stop + 2;
+    }
+}
+
+fn bool blank(uint8 c) { return c == 32ui8 || c == 9ui8; }
+
+// Where the line that starts at `from` ends: its CR, when a LF follows; -1 when there is none.
+fn isize lineEnd(ConstView<uint8> b, isize from) {
+    isize i = from;
+    isize last = b.length() - 1;
+    while (i < last) {
+        if (b[i] == 13ui8 && b[i + 1] == 10ui8) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}

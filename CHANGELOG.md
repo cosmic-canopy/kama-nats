@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to this package are recorded here. The format follows
+[Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and versions follow
+[SemVer](https://semver.org/). In 0.x, a minor bump may break.
+
+## [Unreleased]
+
+The first version. Needs **kama ≥ 0.9.1331**.
+
+### Added
+- **Core NATS**: publish, subscribe, request and reply, queue groups, headers, flush and drain, from any number of isolates
+  over one connection.
+- **Reconnecting**: without limit unless one is set, over every server given or discovered, with subscriptions made again and
+  unsent messages kept. Events, status and counters tell what happens.
+- **Logging in**: user and password, token, nkey, JWT `.creds` files, and credentials of your own that may change.
+- **TLS** with verification on by default, client certificates, and `handshake_first`.
+- **JetStream**: publishing with acknowledgements, ids and expectations; streams, consumers and stored messages managed; pull
+  consumers read in batches, one at a time or for ever; ordered reading.
+- **Key-value buckets**: put, get, create, update by revision, delete, purge, history, keys, watch, and expiry per key.
+- `nats::nkeys`: nkeys made, read and used to sign.

@@ -1,0 +1,187 @@
+import { std::collections::ConstView, std::collections::View, std::collections::DynamicArray, nats::NatsError, nats::Message, nats::wire::Reader, nats::wire::Frame, check, same, textOf };
+export { readerTests };
+
+// What a server may send, every kind of frame in it. The CR LF inside payloads must not end them.
+fn string stream() {
+    return "INFO {\"server_id\":\"A\",\"version\":\"2.15.4\",\"max_payload\":1048576,\"headers\":true,\"unknown\":[1,{\"a\":null}],\"connect_urls\":null}\r\n"
+        .concat(other: "+OK\r\nPING\r\nMSG a.b 1 5\r\nhello\r\n")
+        .concat(other: "MSG a.b 2 reply.to 2\r\n\r\n\r\n")
+        .concat(other: "MSG   a.b \t 3   0\r\n\r\n")
+        .concat(other: "HMSG h 4 35 46\r\nNATS/1.0\r\nA: one\r\nA:two\r\nB:  x \r\n\r\nMSG a 1 1\r\n\r\n")
+        .concat(other: "HMSG _INBOX.x 5 r 16 16\r\nNATS/1.0 503\r\n\r\n\r\n")
+        .concat(other: "HMSG s 6 26 26\r\nNATS/1.0 100 Idle Beat\r\n\r\n\r\n")
+        .concat(other: "pong\r\n-ERR 'Permissions Violation for Publish to \"x\"'\r\nmsg low 7 1\r\n!\r\n");
+}
+
+// A frame as text.
+fn string shown(Frame f) {
+    return match (give f) {
+        case Incomplete: "…";
+        case Ping: "PING";
+        case Pong: "PONG";
+        case Okay: "OK";
+        case Info(info: i): { int64 m = i.maxPayload(); string v = copy i.version(); := "INFO ${v} ${m}"; }
+        case Refused(error: e): "ERR ".concat(other: e.text());
+        case Invalid(error: e): "! ".concat(other: e.message());
+        case Garbled(sid: s, message: m, why: w): { isize n = m.headers().length(); := "GARBLED ${s} ".concat(other: m.subject()).concat(other: " [").concat(other: textOf(bytes: m.data())).concat(other: "] ${n} ").concat(other: w); }
+        case Message(sid: s, message: m): {
+            string r = match (m.reply()) { case Some(value: x): give x; case None: "-"; };
+            string all = "${s} ".concat(other: m.subject()).concat(other: " ").concat(other: r).concat(other: " [").concat(other: textOf(bytes: m.data())).concat(other: "]");
+            isize i = 0;
+            while (i < m.headers().length()) { all = all.concat(other: " ").concat(other: m.headers().nameAt(index: i)).concat(other: "=").concat(other: m.headers().valueAt(index: i)); i = i + 1; }
+            int32 c = m.status();
+            if (c != 0) { all = all.concat(other: " <${c} ").concat(other: m.statusText()).concat(other: ">"); }
+            := give all;
+        }
+    };
+}
+
+// Feed `bytes` in pieces: up to `first`, then `step` at a time. The frames, one to a line.
+fn string readIn(ConstView<uint8> bytes, isize first, isize step, int64 largest) {
+    Reader r = Reader.make(largest: largest);
+    string all = "";
+    isize at = 0;
+    isize piece = first;
+    while (at < bytes.length()) {
+        if (piece > bytes.length() - at) { piece = bytes.length() - at; }
+        if (piece > 0) {
+            r.spare(minimum: piece).slice(from: 0, count: piece).copyFrom(source: bytes.slice(from: at, count: piece));
+            r.commit(count: piece);
+            at = at + piece;
+        }
+        while (true) {
+            Frame f = r.next();
+            bool end = match (f) { case Incomplete: true; case Invalid(error: e): true; case _: false; };
+            bool broken = match (f) { case Invalid(error: e): true; case _: false; };
+            string line = shown(f: give f);
+            if (!end || broken) { all = all.concat(other: line).concat(other: "\n"); }
+            if (broken) { return give all; }
+            if (end) { break; }
+        }
+        piece = step;
+    }
+    if (r.hasLeftover()) { all = all.concat(other: "(more)"); }
+    return give all;
+}
+fn string readAll(const ref string text) { return readIn(bytes: text.bytes(), first: text.length(), step: 1, largest: 1000i64); }
+
+fn int32 readerTests() {
+    int32 failed = 0;
+    string s = stream();
+    string want = "INFO 2.15.4 1048576\nOK\nPING\n1 a.b - [hello]\n2 a.b reply.to [\r\n]\n3 a.b - []\n4 h - [MSG a 1 1\r\n] A=one A=two B=x \n5 _INBOX.x r [] <503 >\n6 s - [] <100 Idle Beat>\nPONG\nERR Permissions Violation for Publish to \"x\"\n7 low - [!]\n";
+    failed = failed + same(got: readAll(text: s), want: copy want, what: "a stream at once");
+    failed = failed + same(got: readIn(bytes: s.bytes(), first: 1, step: 1, largest: 1000i64), want: copy want, what: "a stream a byte at a time");
+    // Cut in two at every place, and in pieces of every size up to 40.
+    isize i = 1;
+    while (i < s.length()) {
+        if (readIn(bytes: s.bytes(), first: i, step: s.length(), largest: 1000i64) != want) { failed = failed + check(ok: false, what: "a stream cut at ${i}"); }
+        i = i + 1;
+    }
+    i = 2;
+    while (i < 40) {
+        if (readIn(bytes: s.bytes(), first: i, step: i, largest: 1000i64) != want) { failed = failed + check(ok: false, what: "a stream in pieces of ${i}"); }
+        i = i + 1;
+    }
+    failed = failed + malformed();
+    failed = failed + sizes();
+    return failed;
+}
+
+fn int32 bad(string text, string want) {
+    string got = readAll(text: text);
+    return same(got: give got, want: "! the server broke the protocol: ".concat(other: want).concat(other: "\n"), what: "malformed: ".concat(other: text));
+}
+
+fn int32 garbled(string text, string want) {
+    string got = readAll(text: text);
+    return same(got: give got, want: "GARBLED 1 a [hi] 0 ".concat(other: want).concat(other: "\n"), what: "garbled: ".concat(other: text));
+}
+
+fn int32 malformed() {
+    string fields = "a message's line has the wrong number of fields";
+    string number = "a message's line has a number that is not one";
+    int32 failed = bad(text: "HELLO\r\n", want: "an unknown operation: \"HELLO\"");
+    failed = failed + bad(text: "\r\n", want: "an unknown operation: \"\"");
+    failed = failed + bad(text: "HTTP/1.1 400 Bad Request\r\n", want: "an unknown operation: \"HTTP/1.1\"");
+    failed = failed + bad(text: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n", want: "an unknown operation: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"");
+    failed = failed + bad(text: "MSG a\r\n", want: copy fields);
+    failed = failed + bad(text: "MSG a 1\r\n", want: copy fields);
+    failed = failed + bad(text: "MSG a 1 r 5 5\r\n", want: copy fields);
+    failed = failed + bad(text: "HMSG a 1 5\r\n", want: copy fields);
+    failed = failed + bad(text: "MSG a 1 r 5 5 5 5\r\n", want: "a message's line has too many fields");
+    failed = failed + bad(text: "MSG a x 5\r\n", want: copy number);
+    failed = failed + bad(text: "MSG a 1 -5\r\n", want: copy number);
+    failed = failed + bad(text: "MSG a 1 5x\r\n", want: copy number);
+    failed = failed + bad(text: "MSG a 1 9999999999999999999999\r\n", want: copy number);
+    failed = failed + bad(text: "HMSG a 1 9 5\r\n", want: copy number);
+    failed = failed + bad(text: "MSG a 1 1001\r\n", want: "a message of 1001 bytes is larger than this client takes, 1000 (Config.setMaxMessage)");
+    failed = failed + bad(text: "MSG a 1 2\r\nabc\r\n", want: "a message does not end where its line says");
+    // The server passes on what a publisher sent: the message is handed out without its headers.
+    failed = failed + garbled(text: "HMSG a 1 4 6\r\nabcdhi\r\n", want: "a header block does not start with NATS/1.0");
+    failed = failed + garbled(text: "HMSG a 1 14 16\r\nNATS/1.0\r\nA:\r\nhi\r\n", want: "a header block does not end with a blank line");
+    failed = failed + garbled(text: "HMSG a 1 21 23\r\nNATS/1.0\r\nB: 1\r\nA\r\n\r\nhi\r\n", want: "a header has no colon");
+    failed = failed + garbled(text: "HMSG a 1 15 17\r\nNATS/1.0 5x\r\n\r\nhi\r\n", want: "a header block's status is not three digits");
+    string info = readAll(text: "INFO {\"max_payload\":\r\n");
+    failed = failed + check(ok: info.startsWith(prefix: "! the server broke the protocol: INFO cannot be read: "), what: "INFO that is not JSON: ${info}");
+    // The first error is the last word.
+    Reader r = Reader.make(largest: 10i64);
+    string two = "NO\r\nPING\r\n";
+    r.spare(minimum: two.length()).slice(from: 0, count: two.length()).copyFrom(source: two.bytes());
+    r.commit(count: two.length());
+    Frame first = r.next();
+    failed = failed + check(ok: match (r.next()) { case Invalid(error: e): true; case _: false; }, what: "nothing is read after an error");
+    return failed;
+}
+
+// Large messages, a line without an end, and a buffer that is given back.
+fn int32 sizes() {
+    int32 failed = 0;
+    DynamicArray<uint8> all = DynamicArray.empty();
+    int32 n = 0;
+    // Past the first buffer, and past what is kept.
+    DynamicArray<isize> lengths = DynamicArray.empty();
+    lengths.add(item: 65535); lengths.add(item: 65536); lengths.add(item: 65537); lengths.add(item: 3000000); lengths.add(item: 1);
+    foreach (isize size in lengths) {
+        all.addAll(items: "MSG big 1 ${size}\r\n".bytes());
+        isize i = 0;
+        while (i < size) { all.add(item: cast<uint8>(97 + i % 26)); i = i + 1; }
+        all.addAll(items: "\r\n".bytes());
+    }
+    DynamicArray<isize> steps = DynamicArray.empty();
+    steps.add(item: 1000); steps.add(item: 32768); steps.add(item: 5000000);
+    foreach (isize step in steps) {
+        Reader r = Reader.make(largest: 4000000i64);
+        isize at = 0;
+        isize k = 0;
+        while (at < all.length()) {
+            isize piece = step;
+            if (piece > all.length() - at) { piece = all.length() - at; }
+            r.spare(minimum: piece).slice(from: 0, count: piece).copyFrom(source: all.slice(from: at, count: piece));
+            r.commit(count: piece);
+            at = at + piece;
+            while (true) {
+                Message m = match (r.next()) { case Message(sid: s, message: x): give x; case _: { break; } };
+                bool whole = k < lengths.length() && m.data().length() == lengths[k];
+                isize i = 0;
+                while (whole && i < m.data().length()) { whole = m.data()[i] == cast<uint8>(97 + i % 26); i = i + 1; }
+                failed = failed + check(ok: whole, what: "a large message, number ${k} in pieces of ${step}");
+                k = k + 1;
+            }
+        }
+        failed = failed + check(ok: k == 5 && !r.hasLeftover(), what: "every large message in pieces of ${step}");
+    }
+    // A line that never ends is an error once it is longer than any line, not when it fills the memory.
+    Reader r = Reader.make(largest: 10i64);
+    DynamicArray<uint8> noise = DynamicArray.empty();
+    while (noise.length() < 100000) { noise.add(item: 97ui8); }
+    int32 rounds = 0;
+    bool broken = false;
+    while (!broken && rounds < 20) {
+        r.spare(minimum: 100000).slice(from: 0, count: 100000).copyFrom(source: noise.view());
+        r.commit(count: 100000);
+        broken = match (r.next()) { case Invalid(error: e): true; case _: false; };
+        rounds = rounds + 1;
+    }
+    failed = failed + check(ok: broken && rounds == 11, what: "a line without an end is refused after 1 MiB, not after ${rounds} rounds");
+    return failed;
+}

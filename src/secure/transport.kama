@@ -1,0 +1,110 @@
+import { std::collections::View, std::collections::ConstView, std::io::IoError, std::io::IoErrorKind, std::net::ReliableStream, std::net::Interest,
+         std::memory::Owned, tls::TlsStream, tls::TlsConfig, tls::TlsError, tls::Progress, nats::Transport, nats::NatsError, nats::Watch, nats::Ready,
+         nats::wire::Deadline, nats::wire::Halt, nats::secure::tlsFailure };
+export { TransportStream, TlsTransport };
+
+// A Transport as the ReliableStream `@kama/tls` runs a session over: reads and writes pass through, never blocking.
+type resource TransportStream implements ReliableStream, Sendable {
+    Owned<Transport> link;
+    public ctor over(Owned<Transport> link) { this.link = give link; }
+    public unsafe fn Result<isize, IoError> read(View<uint8> into) { return this.link.read(into: into); }
+    // A write that takes nothing is a full transport, and says so, so that the engine waits rather than spins.
+    public unsafe fn Result<isize, IoError> write(ConstView<uint8> bytes) {
+        Result<isize, IoError> w = this.link.write(bytes: bytes);
+        bool none = match (w) { case Ok(value: n): n == 0 && bytes.length() > 0; case Err(error: e): false; };
+        if (none) { return Result::Err(error: IoError.make(kind: IoErrorKind::WouldBlock)); }
+        return w;
+    }
+    public fn Result<Unit, IoError> flush() { return Result::Ok(value: Unit::Unit); }
+    public fn Result<Unit, IoError> setNonBlocking(bool on) { return Result::Ok(value: Unit::Unit); }
+    public unsafe fn Result<bool, IoError> push() { return this.link.flush(); }
+    public unsafe fn bool buffered() { return this.link.hasBufferedInput(); }
+    public unsafe const fn isize handle() { return this.link.handle(); }
+    public unsafe fn void stop() { this.link.shutdown(); }
+}
+
+fn bool isWouldBlock(const ref IoError e) { return match (e.kind()) { case WouldBlock: true; case _: false; }; }
+
+// TLS over any transport. A write may leave ciphertext in the engine and a read may leave plaintext there; `flush` and
+// `hasBufferedInput` say so, and the connection waits for the socket accordingly.
+type resource TlsTransport implements Transport, Sendable {
+    TlsStream<TransportStream> engine;
+    ctor make(TlsStream<TransportStream> engine) { this.engine = give engine; }
+
+    // A client session over `link` for the server `name`; `handshake` comes next.
+    public unsafe ctor Result<TlsTransport, NatsError> start(Owned<Transport> link, const ref TlsConfig config, const ref string name) {
+        TransportStream stream = TransportStream.over(link: give link);
+        Result<TlsStream<TransportStream>, TlsError> opened = TlsStream::<TransportStream>.client(inner: give stream, config: config, serverName: name);
+        return match (give opened) {
+            case Ok(value: s): Result::Ok(value: TlsTransport.make(engine: give s));
+            case Err(error: e): Result::Err(error: tlsFailure(what: "TLS cannot be set up: ", e: give e));
+        };
+    }
+
+    // The handshake, waiting on `watch`, which watches this transport already.
+    public unsafe fn Result<Unit, NatsError> handshake(ref Watch watch, Deadline deadline, ref Halt halt) {
+        while (true) {
+            Result<Progress, TlsError> step = this.engine.handshake();
+            Interest want = Interest::Read;
+            match (give step) {
+                case Ok(value: p): {
+                    bool done = match (p) { case Done: true; case _: false; };
+                    if (done) { return Result::Ok(value: Unit::Unit); }
+                    bool writing = match (p) { case WantWrite: true; case _: false; };
+                    if (writing) { want = Interest::Write; }
+                }
+                case Err(error: e): { return Result::Err(error: this.handshakeFailure(e: give e)); }
+            };
+            Result<Ready, IoError> waited = watch.wait(interest: want, timeoutMs: deadline.remainingMs());
+            Ready r = match (waited) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
+            if (halt.raised()) { return Result::Err(error: NatsError::Closed); }
+            if (!r.readable && !r.writable && !r.woken) { return Result::Err(error: NatsError::Timeout); }
+        }
+    }
+
+    // What a failed handshake means, with what to do about it when the server asked for a certificate and got none.
+    unsafe fn NatsError handshakeFailure(TlsError e) {
+        string what = "the TLS handshake failed: ";
+        if (this.engine.certificateRequested()) { what = "the TLS handshake failed (the server asked for a client certificate): "; }
+        return tlsFailure(what: what, e: give e);
+    }
+
+    public unsafe fn Result<isize, IoError> read(View<uint8> into) { return this.engine.read(into: into); }
+
+    // What is held goes first: while it cannot, nothing more is taken, so what is held stays bounded.
+    public unsafe fn Result<isize, IoError> write(ConstView<uint8> bytes) {
+        if (this.engine.hasPendingOutput()) {
+            Result<Unit, IoError> sent = this.engine.flush();
+            match (sent) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: e); } };
+        }
+        return this.engine.write(bytes: bytes);
+    }
+
+    public unsafe fn Result<bool, IoError> flush() {
+        if (this.engine.hasPendingOutput()) {
+            Result<Unit, IoError> sent = this.engine.flush();
+            match (sent) {
+                case Ok(value: u): { }
+                case Err(error: e): { if (isWouldBlock(e: e)) { return Result::Ok(value: false); } return Result::Err(error: e); }
+            };
+        }
+        return this.engine.innerRefMut().push();
+    }
+
+    public unsafe fn bool hasBufferedInput() { return this.engine.hasBufferedInput() || this.engine.innerRefMut().buffered(); }
+    public unsafe const fn isize handle() { return this.engine.innerRef().handle(); }
+
+    // close_notify, as far as the transport takes it now, then the transport itself.
+    public unsafe fn void shutdown() {
+        _ = this.engine.close();
+        this.engine.innerRefMut().stop();
+    }
+
+    // In TLS's words when it was TLS that failed. An end of the stream, or a socket that failed, is what it is without TLS.
+    public unsafe fn Optional<NatsError> explain(IoError error) {
+        bool other = match (error.kind()) { case Other: true; case _: false; };
+        if (!other) { return Optional::None; }
+        Optional<TlsError> why = this.engine.tlsError();
+        return match (give why) { case Some(value: t): Optional::Some(value: tlsFailure(what: "the TLS session failed: ", e: give t)); case None: Optional::None; };
+    }
+}

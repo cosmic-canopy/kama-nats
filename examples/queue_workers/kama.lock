@@ -1,0 +1,8 @@
+{
+  "lockVersion": 1,
+  "packages": {
+    "@kama/nats": { "source": "path", "path": "../..", "dependencies": ["@kama/sodium", "@kama/tls"] },
+    "@kama/sodium": { "source": "registry", "url": "https://registry.kama-lang.org/@kama/sodium/0.7.1.tar.gz", "registry": "https://registry.kama-lang.org", "version": "0.7.1", "integrity": "sha256-9e1915fd9f1e818d51ff0b5f49d7d537948e53f9878a5d7b2893f01dd6d9a97a", "treeHash": "sha256-dbf4cadb8f6b92f8c0f1c8568e357d8bd8c958bb8f0b78141667a9e0f7c1aa80", "dependencies": [] },
+    "@kama/tls": { "source": "registry", "url": "https://registry.kama-lang.org/@kama/tls/0.2.3.tar.gz", "registry": "https://registry.kama-lang.org", "version": "0.2.3", "integrity": "sha256-6c6d987c9ffa1ffbd24aa04946fdb1f0cedf1483cc50627846d7a2567b709a41", "treeHash": "sha256-bb4d4b8d5e114b60e73a81cfa8ccb1108b577798b3e75857524ea7bcc4943832", "dependencies": [] }
+  }
+}

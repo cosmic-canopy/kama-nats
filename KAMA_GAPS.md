@@ -1,0 +1,67 @@
+# Gaps found in kama, from building @kama/nats
+
+Written **for the kama project**. Each entry is the smallest program that shows it, **run** on the version named. This file is
+not part of the published package.
+
+**Compiler:** `kama 0.9.1331`, which CI pins and the manifests' floor names. We are not attached to any workaround: if a fix
+changes the right design here, say so.
+
+**Priorities:** HIGH, wrong or dangerous today; MED, a missing capability whose workaround costs something; LOW, ergonomics.
+
+## OPEN
+
+### KNA-1 · MED · `JsonValue` is not `Sendable`
+
+```kama
+import { std::serialization::text::json::JsonValue };
+export { Holder };
+type resource Holder implements Sendable { JsonValue value; public ctor make(JsonValue value) { this.value = give value; } }
+```
+
+> `Holder` declares `implements Sendable`, but its field `value` (of type `…::JsonValue`) is not Sendable
+
+A type that keeps a parsed document cannot go to another isolate, though the document owns all it holds: strings, numbers,
+lists and maps of itself.
+
+**Workaround:** `Fields` (`src/wire/fields.kama`) keeps each member as its JSON text, and parses it again at every read.
+
+### KNA-2 · LOW · `T` is not inferred from a static call's result
+
+```kama
+import { core::println };
+type value Oops implements Error { public int32 n; public const fn string message() { return "oops"; } }
+type value Maker { public static fn Result<int32, Oops> build() { return Result::Ok(value: 7); } }
+fn Result<int32, Oops> free() { return Result::Ok(value: 7); }
+fn T must<T>(Result<T, Oops> r) { return match (give r) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } }; }
+fn uint8 main() {
+    int32 a = must(r: free());
+    int32 b = must(r: Maker::build());
+    println(s: "${a} ${b}");
+    return 0ui8;
+}
+```
+
+> 8:14: error: cannot infer type parameter 'T' from the call arguments
+
+Line 7, the same call with a free function, infers it.
+
+**Workaround:** the turbofish, `must::<int32>(r: Maker::build())`.
+
+### KNA-3 · MED · A package's own tests cannot reach its internal modules
+
+A library `gaplib` with `"hidden": { "visibility": "internal" }`, and its tests as a project of their own with
+`"gaplib": { "path": ".." }`, as AGENTS.package.md says to do:
+
+```kama
+import { gaplib::hidden::secret };
+fn uint8 main() { return secret() == 7 ? 0ui8 : 1ui8; }
+```
+
+> module `gaplib::hidden` is not visible from `gaplib_tests` — its `visibility` in `kama.json` does not name this module
+
+`"visibility": ["gaplib_tests"]` is refused too: a list may only name modules of the same project. So a parser that is rightly
+internal can be tested only through the public API, or made public.
+
+**Workaround:** `tools/test.sh` copies `src/` and `tests/unit` into one project under `out/unit`, with a manifest made from
+the package's own, and inserts there the one `friend` grant that a test needs. Errors then name the copy's paths. A list that may name a dependent by path, or a `tests` entry in the
+manifest, would do away with it.

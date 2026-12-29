@@ -1,0 +1,371 @@
+import { std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Message, nats::wire::Pull, nats::wire::Word, nats::wire::wordOf,
+         nats::wire::unspent, nats::wire::Deadline, Delivery };
+export { Batch, Messages, ConsumeOptions, shorter };
+
+// nats::jetstream — reading a pull consumer: a number of messages (Batch), or all there will be (Messages).
+
+// How long a consumer that nobody answers for is asked again before that is the answer, and the pause between.
+comptime int32 ABSENCES = 3;
+comptime int64 PAUSE_MS = 250i64;
+comptime int64 LONGEST_PAUSE_MS = 5000i64;
+// The server's own word that a request is over comes this long after its time at most.
+comptime int64 GRACE_MS = 1000i64;
+// A request for what there is now is answered at once, but for one case: a consumer with too much unacknowledged says
+// nothing. After this long without a word, it is asked whether it is there.
+comptime int64 QUIET_MS = 1000i64;
+
+fn Duration shorter(Duration a, Duration b) { if (a.asNanos() < b.asNanos()) { return a; } return b; }
+fn Duration twiceOf(Duration d) { return Duration.fromNanos(n: d.asNanos() * 2i64); }
+
+// Some messages, asked for at once and handed out as they come (`Consumer.fetch`). `next` has None once there are no
+// more: all that were asked for came, or the time is over. Then ask for the next batch.
+//
+// Read it to its end, or acknowledge what matters: a message that came and was not handed out when the batch is dropped is
+// delivered again only after the consumer's ack wait.
+type resource Batch implements Sendable {
+    Pull pull;
+    Client nc;
+    int64 left;
+    int64 room;
+    bool sized;
+    Deadline until;
+    Deadline silence;
+    Duration beat;
+    bool noWait;
+    int32 absences = 0;
+    int32 silences = 0;
+    bool any = false;
+    bool settled = false;
+    bool over = false;
+
+    ctor make(Pull pull, Client client, int64 messages, int64 bytes, Duration wait, Duration beat, bool noWait) {
+        this.pull = give pull; this.nc = give client; this.left = messages; this.room = bytes; this.sized = bytes > 0i64;
+        this.until = Deadline.after(span: wait); this.silence = Deadline.none(); this.beat = beat; this.noWait = noWait;
+    }
+    friend Consumer::start[make, begin];
+
+    // The next message, waiting for it. An error is the end of the batch, too.
+    public fn Result<Optional<Delivery>, NatsError> next() {
+        if (this.over) { return Result::Ok(value: Optional::None); }
+        while (true) {
+            // The server says nothing of a request that ended with its last message, or its last byte.
+            if (this.left <= 0i64 || (this.sized && this.room <= 0i64)) { return this.finish(); }
+            Duration wait = this.until.remaining() + Duration.fromMillis(ms: GRACE_MS);
+            if (this.silence.isBounded()) { wait = shorter(a: wait, b: this.silence.remaining()); }
+            if (this.noWait) { wait = shorter(a: wait, b: Duration.fromMillis(ms: QUIET_MS)); }
+            Result<Optional<Message>, NatsError> got = this.pull.take(timeout: wait);
+            Optional<Message> came = match (give got) { case Ok(value: x): give x; case Err(error: e): { return this.fail(why: give e); } };
+            bool nothing = match (came) { case Some(value: x): false; case None: true; };
+            if (nothing) {
+                if (this.pull.lost() && this.pull.isUp() && !this.until.hasPassed()) {
+                    Result<Unit, NatsError> asked = this.askAnew();
+                    match (give asked) { case Ok(value: u): { } case Err(error: e): { return this.fail(why: give e); } };
+                    continue;
+                }
+                bool up = this.pull.isUp();
+                if (this.noWait && up && !this.until.hasPassed()) {
+                    // It has had its chance twice: there is nothing it can give now.
+                    if (this.settled) { return this.finish(); }
+                    match (this.pull.known(limit: this.until.remaining())) {
+                        case Ok(value: u): { this.settled = true; }
+                        case Err(error: e): { if (e.isNotFound()) { return this.fail(why: give e); } }
+                    };
+                    continue;
+                }
+                if (this.silence.hasPassed()) {
+                    // Nothing for two heartbeats: the request is lost. Another one finds out what became of the consumer.
+                    if (up && this.silences > 0) { return this.fail(why: NatsError::Timeout); }
+                    this.listen();
+                    if (up && !this.until.hasPassed()) {
+                        this.silences = this.silences + 1;
+                        Result<Unit, NatsError> asked = this.askAnew();
+                        match (give asked) { case Ok(value: u): { } case Err(error: e): { return this.fail(why: give e); } };
+                        continue;
+                    }
+                }
+                if (this.until.hasPassed()) {
+                    if (!up) { return this.fail(why: NatsError::Disconnected); }
+                    if (this.noWait) { return this.fail(why: NatsError::Timeout); }
+                    return this.finish();
+                }
+                continue;
+            }
+            Message m = match (give came) { case Some(value: x): give x; case None: { continue; } };
+            this.listen();
+            this.silences = 0;
+            this.settled = false;
+            Optional<Word> word = wordOf(m: m);
+            bool stored = match (word) { case Some(value: w): false; case None: true; };
+            if (stored) {
+                this.left = this.left - 1i64;
+                this.room = this.room - cast<int64>(m.size());
+                this.any = true;
+                this.absences = 0;
+                Result<Delivery, NatsError> read = Delivery.read(message: give m, client: copy this.nc);
+                return match (give read) { case Ok(value: d): Result::Ok(value: Optional::Some(value: give d)); case Err(error: e): this.fail(why: give e); };
+            }
+            Word w = match (give word) { case Some(value: x): give x; case None: Word::Beat; };
+            bool again = false;
+            match (give w) {
+                case Beat: { }
+                case Spent: { return this.finish(); }
+                case TooLarge: {
+                    if (this.any) { return this.finish(); }
+                    return this.fail(why: NatsError::Usage(detail: "the next message is larger than the bytes asked for"));
+                }
+                case Later: { again = true; }
+                case Absent: {
+                    this.absences = this.absences + 1;
+                    if (this.absences >= ABSENCES) {
+                        Optional<NatsError> gone = this.pull.gone(limit: Duration.fromMillis(ms: GRACE_MS));
+                        NatsError why = match (give gone) { case Some(value: e): give e; case None: NatsError::NoResponders; };
+                        return this.fail(why: give why);
+                    }
+                    again = true;
+                }
+                case Fatal(error: e): { return this.fail(why: give e); }
+            };
+            if (again) {
+                sleep(d: shorter(a: this.until.remaining(), b: Duration.fromMillis(ms: PAUSE_MS)));
+                if (this.until.hasPassed()) { return this.finish(); }
+                Result<Unit, NatsError> asked = this.ask();
+                match (give asked) { case Ok(value: u): { } case Err(error: e): { return this.fail(why: give e); } };
+            }
+        }
+    }
+
+    // Ask, if there is a connection; when there is none, `next` does as soon as there is.
+    fn Result<Unit, NatsError> begin() {
+        if (!this.pull.isUp()) { return Result::Ok(value: Unit::Unit); }
+        return this.ask();
+    }
+    // Ask for what is still to come, in the time that is left.
+    fn Result<Unit, NatsError> ask() {
+        this.listen();
+        int64 bytes = 0i64;
+        if (this.sized) { bytes = this.room; if (bytes < 1i64) { bytes = 1i64; } }
+        if (this.noWait) { return this.pull.ask(messages: this.left, bytes: bytes, expires: Duration.zero(), heartbeat: Duration.zero(), noWait: true); }
+        Duration life = this.until.remaining();
+        // A request without a time lives until the connection ends, so it always has one.
+        if (life.asNanos() < 1000000i64) { life = Duration.fromMillis(ms: 1i64); }
+        // The server wants a heartbeat no longer than half the request's life.
+        if (twiceOf(d: this.beat).asNanos() > life.asNanos()) { this.beat = Duration.zero(); this.silence = Deadline.none(); }
+        return this.pull.ask(messages: this.left, bytes: bytes, expires: life, heartbeat: this.beat, noWait: false);
+    }
+    fn Result<Unit, NatsError> askAnew() {
+        if (this.pull.wasAsked()) {
+            Result<Unit, NatsError> moved = this.pull.renew();
+            match (give moved) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        return this.ask();
+    }
+    fn void listen() { if (this.beat.asNanos() > 0i64) { this.silence = Deadline.after(span: twiceOf(d: this.beat)); } }
+
+    fn Result<Optional<Delivery>, NatsError> finish() { this.over = true; this.pull.stop(); return Result::Ok(value: Optional::None); }
+    fn Result<Optional<Delivery>, NatsError> fail(NatsError why) { this.over = true; this.pull.stop(); return Result::Err(error: give why); }
+}
+
+// How `Consumer.messages` keeps itself supplied. What it asks for ahead waits in this process, and its ack wait runs
+// meanwhile: with slow work, ask for less.
+type value ConsumeOptions implements Sendable {
+    int64 messages = 500i64;
+    int64 bytes = 0i64;
+    Duration life;
+    Duration beat;
+
+    // Up to 500 messages ahead, asked for in requests of 30 s with a heartbeat every 15.
+    public ctor make() { this.life = Duration.fromSecs(s: 30i64); this.beat = Duration.fromSecs(s: 15i64); }
+
+    // The most messages to have on hand or on their way. More are asked for when half are left. 1 has the next message sent
+    // once this one has been taken.
+    public fn Result<Unit, NatsError> setMaxMessages(int64 count) {
+        if (count < 1i64) { return Result::Err(error: NatsError::Usage(detail: "at least one message must be asked for")); }
+        this.messages = count;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // The most bytes instead, however many messages they are. A message larger than this can never come, and ends it.
+    public fn Result<Unit, NatsError> setMaxBytes(int64 count) {
+        if (count < 1i64) { return Result::Err(error: NatsError::Usage(detail: "at least one byte must be asked for")); }
+        this.bytes = count; this.messages = 1000000i64;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // How long one request lives, 1 s at least; and how often the server says that it is there while it has nothing to
+    // send, from 500 ms to half of that. After two heartbeats missed, the messages are asked for again.
+    public fn Result<Unit, NatsError> setExpires(Duration life, Duration heartbeat) {
+        if (life.asNanos() < 1000000000i64) { return Result::Err(error: NatsError::Usage(detail: "a request for messages must live at least 1 s")); }
+        if (heartbeat.asNanos() < 500000000i64 || heartbeat.asNanos() > life.asNanos() / 2i64) { return Result::Err(error: NatsError::Usage(detail: "a heartbeat is from 500 ms to half the request's life")); }
+        this.life = life; this.beat = heartbeat;
+        return Result::Ok(value: Unit::Unit);
+    }
+    const fn int64 mostMessages() { return this.messages; }
+    const fn int64 mostBytes() { return this.bytes; }
+    const fn Duration expires() { return this.life; }
+    const fn Duration heartbeat() { return this.beat; }
+    friend Messages::make[mostMessages, mostBytes, expires, heartbeat];
+}
+
+// Every message of a consumer, as long as it is read (`Consumer.messages`). It asks for more as they are taken, goes on
+// after the connection was lost, and asks again when the server falls silent. It ends when the consumer is deleted.
+type resource Messages implements Sendable {
+    Pull pull;
+    Client nc;
+    int64 most;
+    int64 mostBytes;
+    Duration life;
+    Duration beat;
+    // What the requests still bring.
+    int64 due = 0i64;
+    int64 dueBytes = 0i64;
+    bool whole = false;
+    Deadline silence;
+    Deadline pause;
+    int32 absences = 0;
+    bool stopped = false;
+    bool over = false;
+    bool brittle = false;
+    // The consumer's number of the last message taken.
+    uint64 seen = 0ui64;
+
+    ctor make(Pull pull, Client client, ConsumeOptions options) {
+        this.pull = give pull; this.nc = give client;
+        this.most = options.mostMessages(); this.mostBytes = options.mostBytes(); this.life = options.expires(); this.beat = options.heartbeat();
+        this.silence = Deadline.none(); this.pause = Deadline.none();
+        this.listen();
+    }
+    friend Consumer::messagesWith[make, top];
+
+    // For a reader that can have another consumer at any time, and nothing acknowledged to fall back on: end as soon as this
+    // one falls silent, nobody answers for it, or it may have sent something that did not come.
+    fn void doubt() { this.brittle = true; }
+    friend OrderedMessages::renew[doubt];
+
+    // The next message, waiting for it: up to `timeout`, or for as long as it takes with None. No message in time is
+    // `Ok(None)`. An error is the end: `Ended` after `stop`, `Closed` with the connection, `Api` when the consumer is gone or
+    // refuses what is asked.
+    public fn Result<Optional<Delivery>, NatsError> next(Optional<Duration> timeout) {
+        if (this.over) { return Result::Err(error: NatsError::Ended); }
+        Deadline until = match (timeout) { case Some(value: d): Deadline.after(span: d); case None: Deadline.none(); };
+        while (true) {
+            // What the consumer gave to a connection that was lost, it will not give again.
+            if (this.orphaned() && this.pull.isUp() && this.pull.held() == 0i64) { return Result::Err(error: NatsError::Disconnected); }
+            Result<Unit, NatsError> asked = this.top();
+            match (give asked) { case Ok(value: u): { } case Err(error: e): { return this.fail(why: give e); } };
+            Duration wait = this.silence.remaining();
+            if (this.pause.isBounded()) { wait = this.pause.remaining(); }
+            if (until.isBounded()) { wait = shorter(a: wait, b: until.remaining()); }
+            Result<Optional<Message>, NatsError> got = this.pull.take(timeout: wait);
+            Optional<Message> came = match (give got) { case Ok(value: x): give x; case Err(error: e): { return this.fail(why: give e); } };
+            bool nothing = match (came) { case Some(value: x): false; case None: true; };
+            if (nothing) {
+                if (this.stopped) { continue; }
+                if (this.pull.lost()) { this.forget(); }
+                else if (this.silence.hasPassed()) {
+                    // Nothing for two heartbeats: the request is lost. One that is not brings what it was asked for beside
+                    // the next, and that is no harm.
+                    this.listen();
+                    if (this.pull.isUp()) {
+                        if (this.brittle) { return Result::Err(error: NatsError::Timeout); }
+                        this.forget();
+                    }
+                }
+                if (until.hasPassed()) { return Result::Ok(value: Optional::None); }
+                continue;
+            }
+            Message m = match (give came) { case Some(value: x): give x; case None: { continue; } };
+            this.listen();
+            Optional<Word> word = wordOf(m: m);
+            bool stored = match (word) { case Some(value: w): false; case None: true; };
+            if (stored) {
+                this.spend(messages: 1i64, bytes: cast<int64>(m.size()));
+                this.absences = 0;
+                this.whole = false;
+                Result<Delivery, NatsError> read = Delivery.read(message: give m, client: copy this.nc);
+                Delivery d = match (give read) { case Ok(value: x): give x; case Err(error: e): { return this.fail(why: give e); } };
+                this.seen = d.consumerSequence();
+                return Result::Ok(value: Optional::Some(value: give d));
+            }
+            Word w = match (give word) { case Some(value: x): give x; case None: Word::Beat; };
+            match (give w) {
+                case Beat: {
+                    // The heartbeat tells what the consumer has sent.
+                    int64 sent = match (unspent(m: m, name: "Nats-Last-Consumer")) { case Some(value: n): n; case None: 0i64; };
+                    if (this.brittle && sent > 0i64 && cast<uint64>(sent) > this.seen) { return Result::Err(error: NatsError::Timeout); }
+                }
+                case Spent: { this.refund(m: m); }
+                case TooLarge: {
+                    // Only a request that had all its bytes left proves it: one from before a reconnect may have had few.
+                    int64 had = match (unspent(m: m, name: "Nats-Pending-Bytes")) { case Some(value: n): n; case None: this.mostBytes; };
+                    if (this.whole && had >= this.mostBytes) { return this.fail(why: NatsError::Usage(detail: "the next message is larger than ConsumeOptions.setMaxBytes allows")); }
+                    this.refund(m: m);
+                }
+                case Later: { this.forget(); this.rest(times: 1); }
+                case Absent: {
+                    this.forget();
+                    this.absences = this.absences + 1;
+                    // Not at the first: word of a new consumer takes a moment to reach every server.
+                    if (this.brittle && this.absences > 2) { return Result::Err(error: NatsError::NoResponders); }
+                    Optional<NatsError> gone = this.pull.gone(limit: Duration.fromMillis(ms: GRACE_MS));
+                    match (give gone) { case Some(value: e): { return this.fail(why: give e); } case None: { } };
+                    this.rest(times: this.absences);
+                }
+                case Fatal(error: e): { return this.fail(why: give e); }
+            };
+        }
+    }
+
+    // Ask for no more. What came already is still handed out, then `Ended`; what is not taken is delivered again after its
+    // ack wait.
+    public fn void stop() { this.stopped = true; this.pull.stop(); }
+
+    // Ask for more when half of it is spent.
+    fn Result<Unit, NatsError> top() {
+        if (this.stopped) { return Result::Ok(value: Unit::Unit); }
+        if (this.pause.isBounded()) { if (!this.pause.hasPassed()) { return Result::Ok(value: Unit::Unit); } this.pause = Deadline.none(); }
+        bool low = this.due <= this.most / 2i64;
+        if (this.mostBytes > 0i64 && this.dueBytes <= this.mostBytes / 2i64) { low = true; }
+        if (!low) { return Result::Ok(value: Unit::Unit); }
+        // While the connection is down there is nobody to ask; making it again ends the wait for a message. Whatever a
+        // request on the lost one had not brought, it will not.
+        if (!this.pull.isUp() || this.orphaned()) { return Result::Ok(value: Unit::Unit); }
+        if (this.pull.lost()) { this.forget(); this.due = this.pull.held(); }
+        int64 messages = this.most - this.due;
+        if (messages < 1i64) { return Result::Ok(value: Unit::Unit); }
+        int64 bytes = 0i64;
+        if (this.mostBytes > 0i64) { bytes = this.mostBytes - this.dueBytes; if (bytes < 1i64) { bytes = 1i64; } this.whole = this.dueBytes == 0i64; }
+        Result<Unit, NatsError> sent = this.pull.ask(messages: messages, bytes: bytes, expires: this.life, heartbeat: this.beat, noWait: false);
+        this.listen();
+        match (give sent) {
+            case Ok(value: u): { this.due = this.due + messages; this.dueBytes = this.dueBytes + bytes; }
+            case Err(error: e): {
+                // Too much of what this connection publishes waits to go out: ask a little later.
+                bool full = match (e) { case PendingFull: true; case _: false; };
+                if (!full) { return Result::Err(error: give e); }
+                this.rest(times: 1);
+            }
+        };
+        return Result::Ok(value: Unit::Unit);
+    }
+    fn bool orphaned() { return this.brittle && this.pull.wasAsked() && this.pull.lost(); }
+    fn void listen() { this.silence = Deadline.after(span: twiceOf(d: this.beat)); }
+    fn void forget() { this.due = 0i64; this.dueBytes = 0i64; }
+    fn void spend(int64 messages, int64 bytes) {
+        this.due = this.due - messages; this.dueBytes = this.dueBytes - bytes;
+        if (this.due < 0i64) { this.due = 0i64; }
+        if (this.dueBytes < 0i64) { this.dueBytes = 0i64; }
+    }
+    // A request ended early: what it had left will not come. When it does not say how much, nothing is counted on.
+    fn void refund(const ref Message m) {
+        int64 messages = match (unspent(m: m, name: "Nats-Pending-Messages")) { case Some(value: n): n; case None: this.due; };
+        int64 bytes = match (unspent(m: m, name: "Nats-Pending-Bytes")) { case Some(value: n): n; case None: this.dueBytes; };
+        this.spend(messages: messages, bytes: bytes);
+    }
+    // Wait before asking again: longer each time, up to 5 s.
+    fn void rest(int32 times) {
+        int64 ms = PAUSE_MS;
+        int32 i = 1;
+        while (i < times && ms < LONGEST_PAUSE_MS) { ms = ms * 2i64; i = i + 1; }
+        if (ms > LONGEST_PAUSE_MS) { ms = LONGEST_PAUSE_MS; }
+        this.pause = Deadline.after(span: Duration.fromMillis(ms: ms));
+    }
+    fn Result<Optional<Delivery>, NatsError> fail(NatsError why) { this.over = true; this.pull.stop(); return Result::Err(error: give why); }
+}

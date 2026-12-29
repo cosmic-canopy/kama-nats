@@ -1,0 +1,55 @@
+import { std::time::Instant, std::time::Duration, std::time::monotonicNow, std::concurrent::Locked };
+export { Deadline, Halt };
+
+comptime int64 LONGEST_NS = 3000000000000000000i64;
+
+// When a wait must end: never, or at an instant of the monotonic clock.
+type value Deadline implements Sendable {
+    bool bounded = false;
+    Instant at;
+
+    public ctor none() { this.bounded = false; this.at = Instant.of(rawNanos: 0ui64); }
+    // A span no clock could count to is one of ninety-five years.
+    public unsafe ctor after(Duration span) {
+        Duration s = span;
+        if (s.asNanos() > LONGEST_NS) { s = Duration.fromNanos(n: LONGEST_NS); }
+        if (s.asNanos() < 0i64) { s = Duration.zero(); }
+        this.bounded = true; this.at = monotonicNow() + s;
+    }
+
+    public const fn bool isBounded() { return this.bounded; }
+    public unsafe const fn bool hasPassed() { return this.bounded && monotonicNow() >= this.at; }
+    // What is left; zero once it has passed. Meaningful only when it is bounded.
+    public unsafe const fn Duration remaining() {
+        Instant now = monotonicNow();
+        if (!this.bounded || now >= this.at) { return Duration.zero(); }
+        return this.at - now;
+    }
+    // For a poll: -1 for no limit, else the milliseconds left, rounded up so that a wait never ends just short of the
+    // deadline and spins; 0 once it has passed.
+    public unsafe const fn int32 remainingMs() {
+        if (!this.bounded) { return -1; }
+        int64 ms = (this.remaining().asNanos() + 999999i64) / 1000000i64;
+        if (ms > 2147483647i64) { return 2147483647; }
+        return cast<int32>(ms);
+    }
+    // The earlier of two.
+    public const fn Deadline earlier(Deadline than) {
+        if (!this.bounded) { return than; }
+        if (!than.bounded || this.at < than.at) { return this; }
+        return than;
+    }
+}
+
+// A flag another isolate raises to have a connection stop what it waits for. Raise it, then use the waker.
+type resource Halt implements Sendable, Copyable<This>(bare: give) {
+    Locked<bool> flag;
+    public ctor make() { this.flag = Locked.make(value: false); }
+    public ctor copy(ref Halt source) { this.flag = copy source.flag; }
+    public unsafe fn void raise() { borrow this.flag.lock().value() as f { f = true; } }
+    public unsafe fn bool raised() {
+        bool up = false;
+        borrow this.flag.lock().value() as f { up = f; }
+        return up;
+    }
+}

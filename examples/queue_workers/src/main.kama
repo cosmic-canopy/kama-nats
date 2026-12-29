@@ -1,0 +1,56 @@
+// Four isolates share the messages of one subject as a queue group, and end without losing one.
+import { core::println, core::env::envOr, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+         std::time::Duration, nats::Connection, nats::Client, nats::Subscription, nats::Message, nats::NatsError };
+
+fn void work(Subscription jobs, Sender<int32> done) {
+    int32 count = 0;
+    while (true) {
+        // `Ended` once the connection drains and the last message has been handed out.
+        Result<Optional<Message>, NatsError> got = jobs.next(timeout: Optional::None);
+        bool some = match (got) { case Ok(value: m): true; case Err(error: e): false; };
+        if (!some) { break; }
+        count = count + 1;
+    }
+    _ = done.send(item: count);
+}
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+    Channel<int32> counts = Channel.bounded(capacity: 4);
+    Receiver<int32> inbox = counts.receiver();
+    DynamicArray<Isolate> workers = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 4) {
+        Result<Subscription, NatsError> subscribed = client.queueSubscribe(subject: "jobs", queue: "workers");
+        Subscription jobs = match (give subscribed) { case Ok(value: s): give s; case Err(error: e): { conn.close(); return Result::Err(error: give e); } };
+        Isolate worker = spawn work(jobs: give jobs, done: counts.sender());
+        workers.add(item: give worker);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 10000) {
+        Result<Unit, NatsError> sent = client.publishText(subject: "jobs", text: "job ${i}");
+        match (give sent) { case Ok(value: u): { } case Err(error: e): { conn.close(); return Result::Err(error: give e); } };
+        i = i + 1;
+    }
+    // Ends every subscription once all that was published has been handled, then closes.
+    Result<Unit, NatsError> drained = conn.drain(timeout: Duration.fromSecs(s: 10i64));
+    match (give drained) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    int32 total = 0;
+    i = 0;
+    while (i < 4) {
+        int32 n = match (inbox.recv()) { case Some(value: x): x; case None: 0; };
+        println(s: "a worker did ${n}");
+        total = total + n;
+        i = i + 1;
+    }
+    if (total != 10000) { return Result::Err(error: NatsError::Value(detail: "${total} jobs done of 10000")); }
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

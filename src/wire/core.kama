@@ -1,0 +1,650 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Deque, std::collections::Map, std::concurrent::Sender,
+         std::memory::swap, std::random::Rng, std::concurrent::Waker,
+         nats::NatsError, nats::ServerError, nats::ServerErrorKind, nats::Message, nats::ServerInfo, nats::Event, nats::EventKind, nats::Status,
+         nats::Stats, nats::Nuid, nats::newInbox, nats::wire::Frame };
+export { Core, Bell, Answer, Flushed, Put, Taken, keepPublishes };
+
+// nats::wire — what a connection's isolates share, behind one lock. Internal.
+//
+// One isolate, the driver, owns the socket. Every other one reaches it only through this: a publisher appends whole
+// frames to `out`, and wakes the driver when `out` was empty; the driver takes `out` whole, writes it without the lock,
+// and hands each batch of messages it read to their subscriptions. So the lock is held for copies of bytes and moves of
+// messages, never for the network, and one publisher's wake carries every publisher's frames.
+//
+// While there is no server (`phase` is not Open) only publishes go into `out`: the subscriptions are in `subs`, and the
+// driver writes a SUB for each when it connects.
+
+// A token in a subscription's or a waiter's channel: look again.
+type enum Bell implements Sendable { Ring }
+
+// What a request waits for.
+type enum Answer implements Sendable { Got(Message message), Failed(NatsError error); }
+
+// What a flush waits for.
+type enum Flushed implements Sendable { Done, Lost, Closed }
+
+// What became of a publish: it is in `out`, and the driver must be woken or not; or there is no room now.
+type enum Put implements Sendable { Quiet, Wake, Full }
+
+// What a subscription's `take` found beside messages.
+type enum Taken implements Sendable { Open, Over }
+
+type enum Phase implements Sendable { Connecting, Open, Closed }
+
+// What a PONG answers, in the order the PINGs were sent.
+type enum Ping implements Sendable {
+    KeepAlive,
+    Flush(Sender<Flushed> done),
+    // The end of one subscription's messages.
+    Ended(int64 sid),
+    // The end of every subscription's.
+    Drained;
+}
+
+// One subscription. Every member is this file's own: the type is not exported.
+type resource Entry implements Sendable {
+    string onSubject;
+    string inQueue;
+    int64 most = 0i64;            // the number of messages it ends after; 0 for no end
+    int64 delivered = 0i64;
+    Deque<Message> held;
+    int64 heldBytes = 0i64;
+    int64 maxMessages;
+    int64 maxBytes;
+    int64 lost = 0i64;
+    bool slow = false;
+    Sender<Bell> bell;
+    bool leaving = false;
+    bool over = false;
+    DynamicArray<NatsError> why;  // none or one: what ended it, when it was not its owner
+
+    public ctor make(string subject, string queue, int64 maxMessages, int64 maxBytes, Sender<Bell> bell) {
+        this.onSubject = give subject; this.inQueue = give queue;
+        this.held = Deque.empty(); this.why = DynamicArray.empty();
+        this.maxMessages = maxMessages; this.maxBytes = maxBytes; this.bell = give bell;
+    }
+
+    public const fn const ref string subject() { return this.onSubject; }
+    public const fn const ref string queue() { return this.inQueue; }
+    public const fn bool isOver() { return this.over; }
+    // Whether the server still sends to it, as far as this client asked.
+    public const fn bool isLive() { return !this.over && !this.leaving; }
+    public const fn bool isLeaving() { return this.leaving; }
+    public const fn int64 limit() { return this.most; }
+    public const fn int64 seen() { return this.delivered; }
+    public const fn int64 dropped() { return this.lost; }
+    public const fn int64 holds() { return cast<int64>(this.held.length()); }
+
+    public fn void endAfter(int64 messages) { this.most = messages; }
+    public fn void leave() { this.leaving = true; }
+    public fn void setLimits(int64 messages, int64 bytes) { this.maxMessages = messages; this.maxBytes = bytes; }
+    public fn Optional<NatsError> takeReason() { return this.why.pop(); }
+
+    // Have its reader look again, though nothing came.
+    public fn void ring() { _ = this.bell.trySend(item: Bell::Ring); }
+    public fn void finish() { this.over = true; this.ring(); }
+    public fn void finishWith(NatsError error) {
+        if (this.over) { NatsError unused = give error; return; }
+        this.why.add(item: give error);
+        this.finish();
+    }
+    // Everything it holds, moved into `into`, which is empty.
+    public fn Taken take(ref Deque<Message> into) {
+        swap(a: this.held, b: into);
+        this.heldBytes = 0i64;
+        this.slow = false;
+        if (this.over) { return Taken::Over; }
+        return Taken::Open;
+    }
+    // One message for it.
+    public fn Pushed push(Message message) {
+        if (this.over) { Message unused = give message; return Pushed::Kept; }
+        int64 size = cast<int64>(message.size());
+        this.delivered = this.delivered + 1i64;
+        bool last = this.most > 0i64 && this.delivered >= this.most;
+        bool room = cast<int64>(this.held.length()) < this.maxMessages && (this.held.length() == 0 || this.heldBytes + size <= this.maxBytes);
+        bool was = this.held.length() == 0;
+        bool first = false;
+        if (room) {
+            this.heldBytes = this.heldBytes + size;
+            this.held.pushBack(item: give message);
+        } else {
+            Message unused = give message;
+            this.lost = this.lost + 1i64;
+            first = !this.slow;
+            this.slow = true;
+        }
+        if (last) { this.over = true; }
+        if (was || last) { this.ring(); }
+        if (room) { return Pushed::Kept; }
+        if (first) { return Pushed::BeganDropping; }
+        return Pushed::Dropped;
+    }
+}
+
+// What became of a message for a subscription. `BeganDropping` is the first dropped since it was last read.
+type enum Pushed implements Sendable { Kept, BeganDropping, Dropped }
+
+type resource Waiter implements Sendable {
+    string subject;
+    Sender<Answer> done;
+    public ctor make(string subject, Sender<Answer> done) { this.subject = give subject; this.done = give done; }
+    public const fn const ref string on() { return this.subject; }
+    public fn void answer(Answer a) { _ = this.done.trySend(item: give a); }
+}
+
+type resource Core implements Sendable {
+    Phase phase = Phase::Connecting;
+    bool ever = false;                    // whether a server was ever reached
+    bool stopping = false;
+    bool draining = false;
+    DynamicArray<uint8> out;
+    int64 writing = 0i64;                 // bytes the driver has taken and not written
+    int64 limit;
+    Map<int64, Entry> subs;
+    int64 lastSid = 0i64;
+    Deque<Ping> pings;
+    int32 keepAlives = 0;
+    DynamicArray<Sender<Flushed>> later;  // flushes asked for while there is no server
+    Map<string, Waiter> waiters;
+    int64 muxSid = 0i64;
+    string muxPrefix = "";
+    DynamicArray<Sender<Bell>> room;
+    // How little must wait for each of them.
+    DynamicArray<int64> roomAt;
+    // The server's refusal of the inbox, for as long as this connection lasts.
+    Optional<ServerError> muxRefusal = Optional::None;
+    DynamicArray<Sender<Bell>> empty;
+    DynamicArray<Sender<Event>> ears;
+    ServerInfo info;
+    string place = "";
+    Stats counts;
+    Nuid names;
+    Rng rng;
+    string inbox;
+
+    public unsafe ctor make(int64 limit, string inbox) {
+        this.out = DynamicArray.empty(); this.subs = Map.empty(); this.pings = Deque.empty(); this.later = DynamicArray.empty();
+        this.waiters = Map.empty(); this.room = DynamicArray.empty(); this.roomAt = DynamicArray.empty(); this.empty = DynamicArray.empty(); this.ears = DynamicArray.empty();
+        this.info = ServerInfo.none(); this.counts = Stats.zero(); this.names = Nuid.make(); this.rng = Rng.fromEntropy();
+        this.limit = limit; this.inbox = give inbox;
+    }
+
+    // ---- Publishing ----
+
+    // Append a PUB, or a HPUB when there are headers (already encoded). The caller has checked both subjects.
+    public fn Result<Put, NatsError> publish(const ref string subject, const ref string reply, ConstView<uint8> headers, ConstView<uint8> data) {
+        if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
+        isize h = headers.length();
+        isize total = h + data.length();
+        if (cast<int64>(total) > this.info.maxPayload()) { return Result::Err(error: NatsError::MaxPayload(size: cast<int64>(total), limit: this.info.maxPayload())); }
+        if (h > 0 && this.ever && !this.info.headers()) { return Result::Err(error: NatsError::Usage(detail: "this server does not take headers: they came with nats-server 2.2")); }
+        int64 waiting = cast<int64>(this.out.length()) + this.writing;
+        if (waiting > 0i64 && waiting + cast<int64>(total) > this.limit) {
+            if (this.phase == Phase::Open) { return Result::Ok(value: Put::Full); }
+            return Result::Err(error: NatsError::PendingFull);
+        }
+        bool wake = this.out.length() == 0 && this.phase == Phase::Open;
+        this.out.reserve(n: this.out.length() + subject.length() + reply.length() + total + 48);
+        if (h > 0) { this.out.addAll(items: "HPUB ".bytes()); } else { this.out.addAll(items: "PUB ".bytes()); }
+        this.out.addAll(items: subject.bytes());
+        this.out.add(item: 32ui8);
+        if (reply.length() > 0) { this.out.addAll(items: reply.bytes()); this.out.add(item: 32ui8); }
+        if (h > 0) { this.digits(n: cast<int64>(h)); this.out.add(item: 32ui8); }
+        this.digits(n: cast<int64>(total));
+        this.line();
+        if (h > 0) { this.out.addAll(items: headers); }
+        this.out.addAll(items: data);
+        this.line();
+        this.counts.messagesOut = this.counts.messagesOut + 1i64;
+        this.counts.bytesOut = this.counts.bytesOut + cast<int64>(total);
+        if (wake) { return Result::Ok(value: Put::Wake); }
+        return Result::Ok(value: Put::Quiet);
+    }
+
+    // Ring `bell` when there is room for `bytes` more, and then for some others: at once, if there is now.
+    public fn void awaitRoom(int64 bytes, Sender<Bell> bell) {
+        int64 most = this.limit - bytes;
+        if (most > this.limit / 2i64) { most = this.limit / 2i64; }
+        // One larger than the limit goes alone.
+        if (most < 0i64) { most = 0i64; }
+        if (this.phase != Phase::Open || this.pending() <= most) { _ = bell.trySend(item: Bell::Ring); return; }
+        this.room.add(item: give bell);
+        this.roomAt.add(item: most);
+    }
+
+    fn void line() { this.out.add(item: 13ui8); this.out.add(item: 10ui8); }
+    fn void digits(int64 n) {
+        int64 unit = 1i64;
+        while (n / unit >= 10i64) { unit = unit * 10i64; }
+        while (unit > 0i64) { this.out.add(item: cast<uint8>(48i64 + (n / unit) % 10i64)); unit = unit / 10i64; }
+    }
+
+    // ---- Subscribing ----
+
+    public fn Result<int64, NatsError> subscribe(string subject, string queue, int64 maxMessages, int64 maxBytes, Sender<Bell> bell) {
+        if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
+        if (this.draining) { return Result::Err(error: NatsError::Usage(detail: "the connection is draining: it takes no new subscription")); }
+        this.lastSid = this.lastSid + 1i64;
+        int64 sid = this.lastSid;
+        if (this.phase == Phase::Open) { this.sub(sid: sid, subject: subject, queue: queue); }
+        this.subs.put(key: sid, value: Entry.make(subject: give subject, queue: give queue, maxMessages: maxMessages, maxBytes: maxBytes, bell: give bell));
+        return Result::Ok(value: sid);
+    }
+
+    fn void sub(int64 sid, const ref string subject, const ref string queue) {
+        this.out.addAll(items: "SUB ".bytes());
+        this.out.addAll(items: subject.bytes());
+        this.out.add(item: 32ui8);
+        if (queue.length() > 0) { this.out.addAll(items: queue.bytes()); this.out.add(item: 32ui8); }
+        this.digits(n: sid);
+        this.line();
+    }
+    fn void unsub(int64 sid, int64 most) {
+        this.out.addAll(items: "UNSUB ".bytes());
+        this.digits(n: sid);
+        if (most > 0i64) { this.out.add(item: 32ui8); this.digits(n: most); }
+        this.line();
+    }
+    fn void ping(Ping what) {
+        this.out.addAll(items: "PING\r\n".bytes());
+        this.pings.pushBack(item: give what);
+    }
+
+    // End a subscription after `most` messages in all, or now when `most` is 0. What it holds is still handed out.
+    public fn void unsubscribe(int64 sid, int64 most) {
+        if (!this.subs.contains(key: sid)) { return; }
+        bool over = this.subs.getRef(key: sid).isOver();
+        if (over) { return; }
+        int64 seen = this.subs.getRef(key: sid).seen();
+        if (most > seen) {
+            this.subs.getRefMut(key: sid).endAfter(messages: most);
+            if (this.phase == Phase::Open) { this.unsub(sid: sid, most: most); }
+            return;
+        }
+        if (this.phase == Phase::Open) { this.unsub(sid: sid, most: 0i64); }
+        this.subs.getRefMut(key: sid).finish();
+    }
+
+    // End a subscription once everything the server has sent it so far has come.
+    public fn void drainOne(int64 sid) {
+        if (!this.subs.contains(key: sid)) { return; }
+        if (!this.subs.getRef(key: sid).isLive()) { return; }
+        if (this.phase != Phase::Open) { this.subs.getRefMut(key: sid).finish(); return; }
+        this.subs.getRefMut(key: sid).leave();
+        this.unsub(sid: sid, most: 0i64);
+        this.ping(what: Ping::Ended(sid: sid));
+    }
+
+    // The subscription's owner is gone, or has been told of its end.
+    public fn void forget(int64 sid) {
+        Optional<Entry> gone = this.subs.remove(key: sid);
+        bool live = match (gone) { case Some(value: e): e.isLive(); case None: false; };
+        if (live && this.phase == Phase::Open) { this.unsub(sid: sid, most: 0i64); }
+        this.checkEmpty();
+    }
+
+    // Everything a subscription holds, moved into `into`, which is empty.
+    public fn Taken take(int64 sid, ref Deque<Message> into) {
+        if (!this.subs.contains(key: sid)) { return Taken::Over; }
+        return this.subs.getRefMut(key: sid).take(into: into);
+    }
+    // What ended a subscription, once, when its owner did not.
+    public fn Optional<NatsError> takeReason(int64 sid) {
+        if (!this.subs.contains(key: sid)) { return Optional::None; }
+        return this.subs.getRefMut(key: sid).takeReason();
+    }
+    public fn void setLimits(int64 sid, int64 messages, int64 bytes) {
+        if (!this.subs.contains(key: sid)) { return; }
+        this.subs.getRefMut(key: sid).setLimits(messages: messages, bytes: bytes);
+    }
+    public const fn int64 droppedBy(int64 sid) { if (!this.subs.contains(key: sid)) { return 0i64; } return this.subs.getRef(key: sid).dropped(); }
+    public const fn int64 heldBy(int64 sid) { if (!this.subs.contains(key: sid)) { return 0i64; } return this.subs.getRef(key: sid).holds(); }
+
+    // End every subscription once what the server has sent them has come. Requests go on until the connection closes.
+    public fn void drain() {
+        if (this.draining || this.phase == Phase::Closed) { return; }
+        this.draining = true;
+        bool open = this.phase == Phase::Open;
+        DynamicArray<int64> ids = this.sids();
+        foreach (int64 sid in ids) {
+            if (sid == this.muxSid) { continue; }
+            if (!this.subs.getRef(key: sid).isLive()) { continue; }
+            if (open) { this.subs.getRefMut(key: sid).leave(); this.unsub(sid: sid, most: 0i64); }
+            else { this.subs.getRefMut(key: sid).finish(); }
+        }
+        if (open) { this.ping(what: Ping::Drained); }
+    }
+    // Ring `bell` when no subscription is left: each was told of its end, or dropped.
+    public fn void awaitEmpty(Sender<Bell> bell) { this.empty.add(item: give bell); this.checkEmpty(); }
+    fn void checkEmpty() {
+        // The one that receives the answers to requests is not among them.
+        if (this.phase != Phase::Closed && this.subs.length() > 0) { return; }
+        foreach (ref Sender<Bell> s in this.empty) { _ = s.trySend(item: Bell::Ring); }
+        this.empty.clear();
+    }
+
+    fn DynamicArray<int64> sids() {
+        DynamicArray<int64> ids = DynamicArray.empty();
+        foreach (int64 k in this.subs) { ids.add(item: k); }
+        return give ids;
+    }
+
+    // ---- Requests ----
+
+    public fn string newInbox() { return newInbox(prefix: this.inbox, ids: this.names); }
+
+    // Wait for an answer to a request about to be published to `subject`: the reply subject to publish it with. All of a
+    // connection's requests share one wildcard subscription, and the last token of the reply says whose the answer is.
+    public fn Result<string, NatsError> expect(const ref string subject, Sender<Answer> done) {
+        if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
+        match (this.muxRefusal) { case Some(value: e): { return Result::Err(error: NatsError::Server(error: copy e)); } case None: { } };
+        if (this.muxSid == 0i64) {
+            this.muxPrefix = this.newInbox().concat(other: ".");
+            this.lastSid = this.lastSid + 1i64;
+            this.muxSid = this.lastSid;
+            string all = this.muxPrefix.concat(other: "*");
+            if (this.phase == Phase::Open) { this.sub(sid: this.muxSid, subject: all, queue: ""); }
+        }
+        uint64 r = this.rng.next();
+        string token = "${r}";
+        while (this.waiters.contains(key: token)) { uint64 again = this.rng.next(); token = "${again}"; }
+        string reply = this.muxPrefix.concat(other: token);
+        this.waiters.put(key: give token, value: Waiter.make(subject: copy subject, done: give done));
+        return Result::Ok(value: give reply);
+    }
+    // Stop waiting: the time passed, or the request was not sent.
+    public fn void giveUp(const ref string reply) {
+        string token = reply.substring(start: this.muxPrefix.length(), end: reply.length());
+        Optional<Waiter> gone = this.waiters.remove(key: token);
+    }
+
+    fn void answer(Message message) {
+        isize p = this.muxPrefix.length();
+        if (message.subject().length() <= p) { return; }
+        string token = message.subject().substring(start: p, end: message.subject().length());
+        Optional<Waiter> found = this.waiters.remove(key: token);
+        match (give found) {
+            case Some(value: w): { w.answer(a: Answer::Got(message: give message)); }
+            case None: { Message late = give message; }
+        };
+    }
+
+    // ---- Flushing ----
+
+    // Answer `done` when the server has received everything published so far.
+    public fn void flush(Sender<Flushed> done) {
+        if (this.phase == Phase::Closed || this.stopping) { _ = done.trySend(item: Flushed::Closed); return; }
+        if (this.phase == Phase::Open) { this.ping(what: Ping::Flush(done: give done)); return; }
+        this.later.add(item: give done);
+    }
+
+    // ---- Events, and what there is to know ----
+
+    public fn void listen(Sender<Event> ear) { this.ears.add(item: give ear); }
+    // Every listener gets it, but one whose events pile up unread, or that is gone.
+    public fn void tell(EventKind kind, string detail, string server, Optional<ServerError> error) {
+        Event event = Event.make(kind: kind, detail: give detail, server: give server, error: give error);
+        isize i = 0;
+        while (i < this.ears.length()) {
+            bool gone = match (this.ears[i].trySend(item: copy event)) {
+                case Ok(value: u): false;
+                case Err(error: e): match (e) { case Closed(item: x): true; case Full(item: x): false; };
+            };
+            if (gone) { Sender<Event> ear = this.ears.remove(index: i); } else { i = i + 1; }
+        }
+    }
+
+    public const fn Status status() {
+        if (this.phase == Phase::Closed) { return Status::Closed; }
+        if (this.draining) { return Status::Draining; }
+        if (this.phase == Phase::Open) { return Status::Connected; }
+        if (this.ever) { return Status::Reconnecting; }
+        return Status::Connecting;
+    }
+    public const fn ServerInfo serverInfo() { return copy this.info; }
+    public const fn string server() { return copy this.place; }
+    public const fn Stats stats() { return this.counts; }
+    public const fn int64 pending() { return cast<int64>(this.out.length()) + this.writing; }
+
+    // ---- The driver's side ----
+
+    public fn void stop() { this.stopping = true; }
+    public const fn bool isStopping() { return this.stopping; }
+
+    // Everything there is to write, moved into `into`, which is empty.
+    public fn void takeOut(ref DynamicArray<uint8> into) {
+        swap(a: this.out, b: into);
+        this.writing = cast<int64>(into.length());
+        this.checkRoom();
+    }
+    // How much of what was taken is still to be written.
+    public fn void setWriting(int64 left) { this.writing = left; this.checkRoom(); }
+    // All that was taken is written: whether there is more by now.
+    public fn bool wrote() { this.setWriting(left: 0i64); return this.out.length() > 0; }
+    fn void checkRoom() {
+        int64 waiting = this.pending();
+        isize i = 0;
+        while (i < this.room.length()) {
+            if (waiting > this.roomAt[i]) { i = i + 1; continue; }
+            Sender<Bell> s = this.room.remove(index: i);
+            int64 at = this.roomAt.remove(index: i);
+            _ = s.trySend(item: Bell::Ring);
+        }
+    }
+    fn void ringRoom() {
+        foreach (ref Sender<Bell> s in this.room) { _ = s.trySend(item: Bell::Ring); }
+        this.room.clear();
+        this.roomAt.clear();
+    }
+
+    // A keepalive PING, unless `most` of them have had no answer: false then.
+    public fn bool keepAlive(int32 most) {
+        if (this.keepAlives >= most) { return false; }
+        this.keepAlives = this.keepAlives + 1;
+        this.ping(what: Ping::KeepAlive);
+        return true;
+    }
+
+    // A server is there. What goes out first: every subscription, then what was published while there was none.
+    public fn void open(ServerInfo info, const ref string place) {
+        DynamicArray<uint8> kept = DynamicArray.empty();
+        swap(a: this.out, b: kept);
+        this.phase = Phase::Open;
+        this.info = give info;
+        this.place = copy place;
+        this.keepAlives = 0;
+        DynamicArray<int64> ids = this.sids();
+        foreach (int64 sid in ids) {
+            if (this.subs.getRef(key: sid).isOver()) { continue; }
+            string subject = copy this.subs.getRef(key: sid).subject();
+            string queue = copy this.subs.getRef(key: sid).queue();
+            int64 most = this.subs.getRef(key: sid).limit();
+            int64 seen = this.subs.getRef(key: sid).seen();
+            this.sub(sid: sid, subject: subject, queue: queue);
+            if (most > 0i64) { this.unsub(sid: sid, most: most - seen); }
+            // JetStream's readers ask the new server again for what the old one owed them (Subscription.step).
+            this.subs.getRefMut(key: sid).ring();
+        }
+        this.muxRefusal = Optional::None;
+        if (this.muxSid != 0i64) {
+            string all = this.muxPrefix.concat(other: "*");
+            this.sub(sid: this.muxSid, subject: all, queue: "");
+        }
+        this.out.addAll(items: kept.view());
+        DynamicArray<Sender<Flushed>> waiting = DynamicArray.empty();
+        swap(a: this.later, b: waiting);
+        while (waiting.length() > 0) { this.ping(what: Ping::Flush(done: waiting.remove(index: 0))); }
+        EventKind kind = EventKind::Reconnected;
+        if (!this.ever) { kind = EventKind::Connected; } else { this.counts.reconnects = this.counts.reconnects + 1i64; }
+        this.tell(kind: kind, detail: "", server: copy place, error: Optional::None);
+        this.ever = true;
+    }
+    // The first server, before anyone could listen or count.
+    public fn void openFirst(ServerInfo info, const ref string place) {
+        this.phase = Phase::Open; this.info = give info; this.place = copy place; this.ever = true;
+    }
+
+    // The server is gone. `written` of `taken` had been handed to the socket; the publishes after it are kept, and what
+    // went before may or may not have arrived: it is never sent twice.
+    public fn void lose(ConstView<uint8> taken, isize written, const ref string why, Optional<ServerError> error) {
+        DynamicArray<uint8> all = DynamicArray.empty();
+        keepPublishes(frames: taken, from: written, into: all);
+        keepPublishes(frames: this.out.view(), from: 0, into: all);
+        swap(a: this.out, b: all);
+        this.writing = 0i64;
+        this.phase = Phase::Connecting;
+        this.keepAlives = 0;
+        while (this.pings.length() > 0) {
+            Optional<Ping> next = this.pings.popFront();
+            match (give next) { case Some(value: p): { this.missed(ping: give p); } case None: { } };
+        }
+        // Publishers waiting for room find out that there is no server.
+        this.ringRoom();
+        this.tell(kind: EventKind::Disconnected, detail: copy why, server: copy this.place, error: give error);
+    }
+    // A PING whose PONG will not come.
+    fn void missed(Ping ping) {
+        match (give ping) {
+            case KeepAlive: { }
+            case Flush(done: d): { _ = d.trySend(item: Flushed::Lost); }
+            case Ended(sid: s): { if (this.subs.contains(key: s)) { this.subs.getRefMut(key: s).finish(); } }
+            case Drained: { this.finishLeaving(); }
+        };
+    }
+    fn void finishLeaving() {
+        DynamicArray<int64> ids = this.sids();
+        foreach (int64 sid in ids) { if (this.subs.getRef(key: sid).isLeaving()) { this.subs.getRefMut(key: sid).finish(); } }
+    }
+
+    // The connection is over. Everyone who waits is told.
+    public fn void close(const ref string why) {
+        if (this.phase == Phase::Closed) { return; }
+        while (this.pings.length() > 0) {
+            Optional<Ping> next = this.pings.popFront();
+            match (give next) {
+                case Some(value: p): { match (give p) { case Flush(done: d): { _ = d.trySend(item: Flushed::Closed); } case _: { } }; }
+                case None: { }
+            };
+        }
+        foreach (ref Sender<Flushed> d in this.later) { _ = d.trySend(item: Flushed::Closed); }
+        this.later.clear();
+        this.phase = Phase::Closed;
+        this.out.clear();
+        this.writing = 0i64;
+        DynamicArray<int64> ids = this.sids();
+        foreach (int64 sid in ids) { this.subs.getRefMut(key: sid).finishWith(error: NatsError::Closed); }
+        this.failWaiters(on: "");
+        this.ringRoom();
+        this.checkEmpty();
+        this.tell(kind: EventKind::Closed, detail: copy why, server: "", error: Optional::None);
+        this.ears.clear();
+    }
+
+    // Fail the requests sent to `on`, or every one when it is "": with the server's refusal, or as closed without one.
+    fn void failWaiters(const ref string on) {
+        DynamicArray<string> tokens = DynamicArray.empty();
+        foreach (string t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: copy t); } }
+        foreach (const ref string t in tokens) {
+            Optional<Waiter> w = this.waiters.remove(key: t);
+            match (give w) { case Some(value: x): { x.answer(a: Answer::Failed(error: NatsError::Closed)); } case None: { } };
+        }
+    }
+    fn void refuseWaiters(const ref string on, ref ServerError error) {
+        DynamicArray<string> tokens = DynamicArray.empty();
+        foreach (string t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: copy t); } }
+        foreach (const ref string t in tokens) {
+            Optional<Waiter> w = this.waiters.remove(key: t);
+            match (give w) { case Some(value: x): { x.answer(a: Answer::Failed(error: NatsError::Server(error: copy error))); } case None: { } };
+        }
+    }
+
+    // A message, for the subscription it names. One that is no longer there drops it: the server had sent it already.
+    public fn void deliver(int64 sid, Message message) {
+        this.counts.messagesIn = this.counts.messagesIn + 1i64;
+        this.counts.bytesIn = this.counts.bytesIn + cast<int64>(message.wireSize());
+        if (sid == this.muxSid) { this.answer(message: give message); return; }
+        if (!this.subs.contains(key: sid)) { Message unused = give message; return; }
+        Pushed p = this.subs.getRefMut(key: sid).push(message: give message);
+        if (p == Pushed::Kept) { return; }
+        this.counts.dropped = this.counts.dropped + 1i64;
+        if (p == Pushed::Dropped) { return; }
+        string subject = copy this.subs.getRef(key: sid).subject();
+        this.tell(kind: EventKind::SlowConsumer, detail: give subject, server: "", error: Optional::None);
+    }
+
+    public fn void pong() {
+        Optional<Ping> next = this.pings.popFront();
+        match (give next) {
+            case Some(value: p): {
+                match (give p) {
+                    case KeepAlive: { this.keepAlives = this.keepAlives - 1; }
+                    case Flush(done: d): { _ = d.trySend(item: Flushed::Done); }
+                    case Ended(sid: s): { if (this.subs.contains(key: s)) { this.subs.getRefMut(key: s).finish(); } }
+                    case Drained: { this.finishLeaving(); }
+                };
+            }
+            case None: { }
+        };
+    }
+    public fn void answerPing() { this.out.addAll(items: "PONG\r\n".bytes()); }
+
+    public fn void learn(ServerInfo info) {
+        bool leaving = info.lameDuck() && !this.info.lameDuck();
+        this.info = give info;
+        if (leaving) { this.tell(kind: EventKind::LameDuck, detail: "", server: copy this.place, error: Optional::None); }
+    }
+
+    // The server refused something and goes on. A subscription without permission ends with the error, and so does a
+    // request; a publish has nobody waiting, and is an event.
+    public fn void refused(ServerError error) {
+        ServerErrorKind kind = error.kind();
+        if (kind == ServerErrorKind::PermissionsViolation) {
+            string subject = error.subject();
+            // One about a publish's reply subject ("Publish with Reply of") names no subject, and so no request.
+            if (error.aboutPublish()) { if (subject.length() > 0) { this.refuseWaiters(on: subject, error: error); } }
+            else { this.refuseSubscription(subject: subject, queue: error.queue(), id: error.subscriptionId(), error: error); }
+        }
+        this.tell(kind: EventKind::Refused, detail: copy error.text(), server: copy this.place, error: Optional::Some(value: copy error));
+    }
+    fn void refuseSubscription(const ref string subject, const ref string queue, const ref string id, ref ServerError error) {
+        if (this.muxSid != 0i64 && subject == this.muxPrefix.concat(other: "*")) {
+            // Until the next connection no request can be answered: say so to each that is made.
+            this.muxRefusal = Optional::Some(value: copy error);
+            this.refuseWaiters(on: "", error: error);
+            return;
+        }
+        DynamicArray<int64> ids = this.sids();
+        foreach (int64 sid in ids) {
+            string shown = "${sid}";
+            // Servers before 2.15 do not say which subscription; then every one to that subject is it, for the user has
+            // no permission for any.
+            bool same = shown == id;
+            if (id.length() == 0) { same = this.subs.getRef(key: sid).subject() == subject && this.subs.getRef(key: sid).queue() == queue; }
+            if (same) { this.subs.getRefMut(key: sid).finishWith(error: NatsError::Server(error: copy error)); }
+        }
+    }
+}
+
+// The PUBs and HPUBs among `frames` that start at `from` or after, appended to `into`. The frames are this client's own,
+// so each is whole and well formed; one that had begun to be written is left out.
+fn void keepPublishes(ConstView<uint8> frames, isize from, ref DynamicArray<uint8> into) {
+    isize at = 0;
+    isize n = frames.length();
+    while (at < n) {
+        isize i = at;
+        isize size = 0;
+        while (frames[i] != 10ui8) {
+            uint8 c = frames[i];
+            if (c == 32ui8) { size = 0; } else if (c >= 48ui8 && c <= 57ui8) { size = size * 10 + cast<isize>(c - 48ui8); }
+            else if (c != 13ui8) { size = 0; }
+            if (size > 1000000000) { size = 0; }
+            i = i + 1;
+        }
+        bool publish = frames[at] == 80ui8 && frames[at + 1] == 85ui8 || frames[at] == 72ui8;
+        isize end = i + 1;
+        if (publish) { end = end + size + 2; }
+        if (publish && at >= from) { into.addAll(items: frames.slice(from: at, count: end - at)); }
+        at = end;
+    }
+}

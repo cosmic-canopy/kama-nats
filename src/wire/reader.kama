@@ -1,0 +1,241 @@
+import { std::collections::ConstView, std::collections::View, std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned,
+         std::encoding::utf8::decodeLossy, std::serialization::text::json::deserializeJsonBuffer,
+         nats::NatsError, nats::ServerError, nats::Message, nats::Headers, nats::StatusLine, nats::readHeaders, nats::ServerInfo };
+export { Reader, Frame };
+
+// nats::wire — what a server sends, read as it arrives. Internal.
+//
+// A frame is a line up to CR LF, and for a message its bytes after it, as many as the line said. The rules:
+//   - The socket is read straight into the buffer: `spare`, then `commit`.
+//   - A line is searched once: `scanned` remembers how far the search got. A line past LINE_BYTES is an error, without
+//     waiting for its end.
+//   - The buffer grows with the bytes that came, never with a size a line declares, so a message announced and never sent
+//     costs nothing. A size above `largest` is an error at once.
+//   - Operation names are read without case, and fields are separated by spaces or tabs, as nats-server and its clients
+//     read them.
+//   - The first error is final: nothing says where the next frame would start.
+
+type enum Frame implements Sendable {
+    // Not a whole frame yet: more bytes are needed.
+    Incomplete,
+    Message(int64 sid, Message message),
+    // A message whose headers cannot be read, without them.
+    Garbled(int64 sid, Message message, string why),
+    Ping,
+    Pong,
+    Okay,
+    Refused(ServerError error),
+    Info(ServerInfo info),
+    Invalid(NatsError error);
+}
+
+comptime isize INITIAL_BYTES = 65536;
+comptime isize RETAIN_BYTES = 1048576;
+// INFO is the longest line, with its list of servers.
+comptime isize LINE_BYTES = 1048576;
+
+type resource Reader implements Sendable {
+    FixedArray<uint8> buf;
+    isize start = 0;
+    isize end = 0;
+    isize scanned = 0;
+    int64 largest;
+    bool broken = false;
+    // A message whose line has been read, and whose bytes have not all come.
+    bool waiting = false;
+    int64 sid = 0i64;
+    string subject = "";
+    string reply = "";
+    isize headerBytes = 0;
+    isize totalBytes = 0;
+    // The fields of the line being read: where each starts and ends.
+    FixedArray<isize> from;
+    FixedArray<isize> to;
+    isize fields = 0;
+
+    public ctor make(int64 largest) {
+        this.buf = FixedArray.make(size: INITIAL_BYTES);
+        this.from = FixedArray.make(size: 6);
+        this.to = FixedArray.make(size: 6);
+        this.largest = largest;
+    }
+
+    // Room for at least `minimum` more bytes. The unread bytes move to the front when they fill at most half the buffer,
+    // and it doubles otherwise, so each byte moves a bounded number of times.
+    public fn View<uint8> spare(isize minimum) {
+        if (this.start == this.end) {
+            this.scanned = 0; this.start = 0; this.end = 0;
+            if (this.buf.length() > RETAIN_BYTES) { this.buf = FixedArray.make(size: INITIAL_BYTES); }
+        }
+        if (this.buf.length() - this.end < minimum) {
+            isize unread = this.end - this.start;
+            isize size = this.buf.length();
+            if (unread + minimum <= size && unread <= this.start) {
+                this.buf.viewMut().copyWithin(from: this.start, to: 0, count: unread);
+            } else {
+                while (size < unread + minimum) { size = size * 2; }
+                FixedArray<uint8> grown = FixedArray.make(size: size);
+                grown.sliceMut(from: 0, count: unread).copyFrom(source: this.buf.slice(from: this.start, count: unread));
+                this.buf = give grown;
+            }
+            this.scanned = this.scanned - this.start;
+            if (this.scanned < 0) { this.scanned = 0; }
+            this.start = 0;
+            this.end = unread;
+        }
+        return this.buf.sliceMut(from: this.end, count: this.buf.length() - this.end);
+    }
+
+    public fn void commit(isize count) { this.end = this.end + count; }
+
+    // Whether bytes came after the last whole frame.
+    public const fn bool hasLeftover() { return this.end > this.start || this.waiting; }
+
+    // The next frame, from the bytes that have come.
+    public unsafe fn Frame next() {
+        if (this.broken) { return this.fail(why: "the stream is already broken"); }
+        if (this.waiting) { return this.body(); }
+        isize i = this.scanned;
+        if (i < this.start) { i = this.start; }
+        while (i < this.end && this.buf[i] != 10ui8) { i = i + 1; }
+        this.scanned = i;
+        if (i == this.end) {
+            if (this.end - this.start > LINE_BYTES) { return this.fail(why: "a line is longer than 1 MiB"); }
+            return Frame::Incomplete;
+        }
+        isize lineFrom = this.start;
+        isize lineTo = i;
+        if (lineTo > lineFrom && this.buf[lineTo - 1] == 13ui8) { lineTo = lineTo - 1; }
+        this.start = i + 1;
+        this.scanned = this.start;
+        return this.line(from: lineFrom, to: lineTo);
+    }
+
+    unsafe fn Frame line(isize from, isize to) {
+        while (from < to && this.gap(at: from)) { from = from + 1; }
+        isize op = from;
+        while (op < to && !this.gap(at: op)) { op = op + 1; }
+        isize n = op - from;
+        isize rest = op;
+        while (rest < to && this.gap(at: rest)) { rest = rest + 1; }
+        if (n == 3 && this.isOp(at: from, name: "MSG")) { return this.message(from: rest, to: to, headers: false); }
+        if (n == 4) {
+            if (this.isOp(at: from, name: "HMSG")) { return this.message(from: rest, to: to, headers: true); }
+            if (this.isOp(at: from, name: "PING")) { return Frame::Ping; }
+            if (this.isOp(at: from, name: "PONG")) { return Frame::Pong; }
+            if (this.isOp(at: from, name: "-ERR")) {
+                string text = decodeLossy(bytes: this.buf.slice(from: rest, count: to - rest));
+                return Frame::Refused(error: ServerError.parse(text: text));
+            }
+            if (this.isOp(at: from, name: "INFO")) {
+                string json = decodeLossy(bytes: this.buf.slice(from: rest, count: to - rest));
+                Result<ServerInfo, Owned<Error>> read = deserializeJsonBuffer::<ServerInfo>(src: give json, strict: false);
+                match (give read) {
+                    case Ok(value: info): { return Frame::Info(info: give info); }
+                    case Err(error: e): { return this.fail(why: "INFO cannot be read: ".concat(other: e.message())); }
+                };
+            }
+        }
+        if (n == 3 && this.isOp(at: from, name: "+OK")) { return Frame::Okay; }
+        isize shown = n;
+        if (shown > 32) { shown = 32; }
+        return this.fail(why: "an unknown operation: \"".concat(other: decodeLossy(bytes: this.buf.slice(from: from, count: shown))).concat(other: "\""));
+    }
+
+    fn bool gap(isize at) { return this.buf[at] == 32ui8 || this.buf[at] == 9ui8; }
+
+    fn bool isOp(isize at, const ref string name) {
+        isize i = 0;
+        while (i < name.length()) {
+            uint8 c = this.buf[at + i];
+            if (c >= 97ui8 && c <= 122ui8) { c = c - 32ui8; }
+            if (c != name[i]) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    //   MSG <subject> <sid> [reply] <bytes>
+    //   HMSG <subject> <sid> [reply] <header bytes> <bytes, the headers' included>
+    unsafe fn Frame message(isize from, isize to, bool headers) {
+        this.fields = 0;
+        isize at = from;
+        while (at < to) {
+            if (this.fields == 6) { return this.fail(why: "a message's line has too many fields"); }
+            this.from[this.fields] = at;
+            while (at < to && !this.gap(at: at)) { at = at + 1; }
+            this.to[this.fields] = at;
+            this.fields = this.fields + 1;
+            while (at < to && this.gap(at: at)) { at = at + 1; }
+        }
+        isize least = 3;
+        if (headers) { least = 4; }
+        if (this.fields != least && this.fields != least + 1) { return this.fail(why: "a message's line has the wrong number of fields"); }
+        int64 id = this.number(field: 1);
+        int64 total = this.number(field: this.fields - 1);
+        int64 head = 0i64;
+        if (headers) { head = this.number(field: this.fields - 2); }
+        if (id < 0i64 || total < 0i64 || head < 0i64 || head > total) { return this.fail(why: "a message's line has a number that is not one"); }
+        if (total > this.largest) {
+            int64 most = this.largest;
+            return this.fail(why: "a message of ${total} bytes is larger than this client takes, ${most} (Config.setMaxMessage)");
+        }
+        this.sid = id;
+        this.totalBytes = cast<isize>(total);
+        this.headerBytes = cast<isize>(head);
+        this.subject = decodeLossy(bytes: this.buf.slice(from: this.from[0], count: this.to[0] - this.from[0]));
+        this.reply = "";
+        if (this.fields == least + 1) { this.reply = decodeLossy(bytes: this.buf.slice(from: this.from[2], count: this.to[2] - this.from[2])); }
+        this.waiting = true;
+        return this.body();
+    }
+
+    // A field as a number; -1 when it is not one, or is past what any size or id can be.
+    fn int64 number(isize field) {
+        isize at = this.from[field];
+        isize stop = this.to[field];
+        if (at == stop || stop - at > 18) { return -1i64; }
+        int64 n = 0i64;
+        while (at < stop) {
+            uint8 c = this.buf[at];
+            if (c < 48ui8 || c > 57ui8) { return -1i64; }
+            n = n * 10i64 + cast<int64>(c - 48ui8);
+            at = at + 1;
+        }
+        return n;
+    }
+
+    unsafe fn Frame body() {
+        isize total = this.totalBytes;
+        if (this.end - this.start < total + 2) { return Frame::Incomplete; }
+        isize at = this.start;
+        if (this.buf[at + total] != 13ui8 || this.buf[at + total + 1] != 10ui8) { return this.fail(why: "a message does not end where its line says"); }
+        Headers headers = Headers.empty();
+        StatusLine status = StatusLine.none();
+        string garbled = "";
+        if (this.headerBytes > 0) {
+            Result<StatusLine, NatsError> read = readHeaders(block: this.buf.slice(from: at, count: this.headerBytes), into: headers);
+            match (give read) {
+                case Ok(value: s): { status = give s; }
+                // The server passes on what a publisher sent, right or wrong; the message still ends where it says.
+                case Err(error: e): { garbled = match (e) { case Protocol(detail: d): copy d; case _: e.message(); }; headers = Headers.empty(); }
+            };
+        }
+        isize size = total - this.headerBytes;
+        DynamicArray<uint8> data = DynamicArray.withCapacity(capacity: size);
+        data.addAll(items: this.buf.slice(from: at + this.headerBytes, count: size));
+        this.start = at + total + 2;
+        this.scanned = this.start;
+        this.waiting = false;
+        string on = copy this.subject;
+        string answer = copy this.reply;
+        Message m = Message.make(subject: give on, reply: give answer, headers: give headers, status: give status, data: give data, wireSize: total);
+        if (garbled.length() > 0) { return Frame::Garbled(sid: this.sid, message: give m, why: give garbled); }
+        return Frame::Message(sid: this.sid, message: give m);
+    }
+
+    fn Frame fail(const ref string why) {
+        this.broken = true;
+        return Frame::Invalid(error: NatsError::Protocol(detail: copy why));
+    }
+}

@@ -1,0 +1,29 @@
+// Publish and subscribe, on one connection. NATS_URL names the server; nats://127.0.0.1:4222 unless set.
+import { core::println, core::env::envOr, std::time::Duration, nats::Connection, nats::Client, nats::Subscription, nats::Message, nats::NatsError };
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+
+    // `*` is any one token, a last `>` any that follow.
+    Result<Subscription, NatsError> subscribed = client.subscribe(subject: "greet.*");
+    Subscription sub = match (give subscribed) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<Unit, NatsError> sent = client.publishText(subject: "greet.joe", text: "hello");
+    match (give sent) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: Duration.fromSecs(s: 2i64)));
+    Optional<Message> came = match (give got) { case Ok(value: m): give m; case Err(error: e): { return Result::Err(error: give e); } };
+    Message m = match (give came) { case Some(value: x): give x; case None: { return Result::Err(error: NatsError::Timeout); } };
+    Result<string, NatsError> read = m.text();
+    string text = match (give read) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
+    string subject = copy m.subject();
+    println(s: "${subject}: ${text}");
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

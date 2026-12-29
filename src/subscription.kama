@@ -1,0 +1,158 @@
+import { std::collections::Deque, std::concurrent::Locked, std::concurrent::Receiver, std::concurrent::Waker, std::concurrent::RecvError,
+         std::time::Duration, nats::NatsError, nats::Message, nats::Event, nats::wire::Core, nats::wire::Bell, nats::wire::Taken, nats::wire::Deadline };
+export { Subscription, Events };
+
+// The messages of one subscription, in the order the server sent them. It may be moved to another isolate, and is read by
+// one at a time; subscribe twice with a queue group to share the work between isolates.
+//
+//     Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::None);
+//
+// It holds messages until they are read, up to its limits (`setLimits`); past them, what comes is dropped, counted
+// (`dropped`) and told as an event. Dropping it unsubscribes.
+type resource Subscription implements Sendable {
+    Locked<Core> core;
+    Waker waker;
+    Receiver<Bell> bell;
+    int64 sid;
+    Deque<Message> batch;
+    bool over = false;
+
+    ctor make(Locked<Core> core, Waker waker, Receiver<Bell> bell, int64 sid) {
+        this.core = give core; this.waker = give waker; this.bell = give bell; this.sid = sid; this.batch = Deque.empty();
+    }
+    friend nats::Client::subscribeWith[make];
+
+    // The next message, waiting for it: up to `timeout`, or for as long as it takes with None. No message in time is
+    // `Ok(None)`. The end is an error: `Ended` when the subscription was ended (`unsubscribe`, `drain`), `Closed` when
+    // the connection was, `Server` when the server refused it. Every message received before the end is handed out first.
+    public unsafe fn Result<Optional<Message>, NatsError> next(Optional<Duration> timeout) {
+        if (this.batch.length() > 0) { return Result::Ok(value: this.batch.popFront()); }
+        Deadline deadline = match (timeout) { case Some(value: d): Deadline.after(span: d); case None: Deadline.none(); };
+        while (true) {
+            Result<Unit, NatsError> filled = this.refill();
+            match (give filled) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+            if (this.batch.length() > 0) { return Result::Ok(value: this.batch.popFront()); }
+            if (deadline.isBounded()) {
+                Duration left = deadline.remaining();
+                if (left.asNanos() <= 0i64) { return Result::Ok(value: Optional::None); }
+                Result<Bell, RecvError> rung = this.bell.recvTimeout(timeout: left);
+            } else {
+                Optional<Bell> rung = this.bell.recv();
+            }
+        }
+    }
+
+    // The next message, or None when `timeout` passes or when there may be something else to look at: the connection was
+    // made again. For JetStream's pulls.
+    unsafe fn Result<Optional<Message>, NatsError> step(Duration timeout) {
+        if (this.batch.length() > 0) { return Result::Ok(value: this.batch.popFront()); }
+        Result<Unit, NatsError> filled = this.refill();
+        match (give filled) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        if (this.batch.length() == 0 && timeout.asNanos() > 0i64) {
+            Result<Bell, RecvError> rung = this.bell.recvTimeout(timeout: timeout);
+            Result<Unit, NatsError> again = this.refill();
+            match (give again) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        return Result::Ok(value: this.batch.popFront());
+    }
+    friend nats::wire::Pull::take[step];
+
+    // The next message, if there is one now.
+    public unsafe fn Result<Optional<Message>, NatsError> tryNext() {
+        if (this.batch.length() > 0) { return Result::Ok(value: this.batch.popFront()); }
+        // The bell is cleared before the look, so that whatever comes after the look rings it again.
+        Result<Bell, RecvError> rung = this.bell.tryRecv();
+        Result<Unit, NatsError> filled = this.refill();
+        match (give filled) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: this.batch.popFront());
+    }
+
+    // Take all there is. An error once the subscription is over and nothing is left.
+    unsafe fn Result<Unit, NatsError> refill() {
+        if (this.over) { return Result::Err(error: NatsError::Ended); }
+        Taken state = Taken::Open;
+        borrow this.core.lock().value() as c { state = c.take(sid: this.sid, into: this.batch); }
+        if (state == Taken::Open || this.batch.length() > 0) { return Result::Ok(value: Unit::Unit); }
+        Optional<NatsError> why = Optional::None;
+        borrow this.core.lock().value() as c { why = c.takeReason(sid: this.sid); c.forget(sid: this.sid); }
+        this.over = true;
+        return match (give why) { case Some(value: e): Result::Err(error: give e); case None: Result::Err(error: NatsError::Ended); };
+    }
+
+    // Have `waker` used whenever a message comes and none was waiting, for an isolate that waits for several things with a
+    // `Poller` of its own. After each wake, read with `tryNext` until it has none.
+    public unsafe fn void wakeOnMessage(Waker waker) { this.bell.wakeOnSend(waker: give waker); }
+
+    // Stop now. What was received already is still handed out, then `Ended`.
+    public unsafe fn void unsubscribe() {
+        borrow this.core.lock().value() as c { c.unsubscribe(sid: this.sid, most: 0i64); }
+        this.waker.wake();
+    }
+    // Stop after `messages` in all since it was made, those already received included.
+    public unsafe fn Result<Unit, NatsError> unsubscribeAfter(int64 messages) {
+        if (messages < 1i64) { return Result::Err(error: NatsError::Usage(detail: "a subscription must end after at least 1 message; unsubscribe ends it now")); }
+        borrow this.core.lock().value() as c { c.unsubscribe(sid: this.sid, most: messages); }
+        this.waker.wake();
+        return Result::Ok(value: Unit::Unit);
+    }
+    // Stop without losing what is on its way: the server stops sending, everything it had sent is handed out, then `Ended`.
+    public unsafe fn void drain() {
+        borrow this.core.lock().value() as c { c.drainOne(sid: this.sid); }
+        this.waker.wake();
+    }
+
+    // How much it holds before it drops: messages, and their bytes (Message.size).
+    public unsafe fn Result<Unit, NatsError> setLimits(int64 messages, int64 bytes) {
+        if (messages < 1i64 || bytes < 1i64) { return Result::Err(error: NatsError::Usage(detail: "a subscription must hold at least 1 message and 1 byte")); }
+        borrow this.core.lock().value() as c { c.setLimits(sid: this.sid, messages: messages, bytes: bytes); }
+        return Result::Ok(value: Unit::Unit);
+    }
+    // How many messages it has dropped, being full.
+    public unsafe fn int64 dropped() {
+        int64 n = 0i64;
+        borrow this.core.lock().value() as c { n = c.droppedBy(sid: this.sid); }
+        return n;
+    }
+    // How many messages wait to be read.
+    public unsafe fn int64 pending() {
+        int64 n = 0i64;
+        borrow this.core.lock().value() as c { n = c.heldBy(sid: this.sid); }
+        return n + cast<int64>(this.batch.length());
+    }
+
+    unsafe ~Subscription() {
+        if (this.over) { return; }
+        borrow this.core.lock().value() as c { c.forget(sid: this.sid); }
+        this.waker.wake();
+    }
+}
+
+// What happens to a connection (`Client.events`), in order. It holds 64 unread; past that the newest are lost to it.
+type resource Events implements Sendable {
+    Receiver<Event> inbox;
+    ctor make(Receiver<Event> inbox) { this.inbox = give inbox; }
+    friend nats::Client::events[make];
+
+    // The next event, waiting for it: up to `timeout`, or for as long as it takes with None. None in time is `Ok(None)`.
+    // `Closed` is the end: the connection is over, and every event has been handed out.
+    public unsafe fn Result<Optional<Event>, NatsError> next(Optional<Duration> timeout) {
+        match (timeout) {
+            case Some(value: d): {
+                Result<Event, RecvError> got = this.inbox.recvTimeout(timeout: d);
+                match (give got) {
+                    case Ok(value: e): { return Result::Ok(value: Optional::Some(value: give e)); }
+                    case Err(error: e): {
+                        if (e == RecvError::Closed) { return Result::Err(error: NatsError::Closed); }
+                        return Result::Ok(value: Optional::None);
+                    }
+                };
+            }
+            case None: { }
+        };
+        Optional<Event> got = this.inbox.recv();
+        return match (give got) { case Some(value: e): Result::Ok(value: Optional::Some(value: give e)); case None: Result::Err(error: NatsError::Closed); };
+    }
+
+    // Have `waker` used whenever an event comes and none was waiting.
+    public unsafe fn void wakeOnEvent(Waker waker) { this.inbox.wakeOnSend(waker: give waker); }
+}

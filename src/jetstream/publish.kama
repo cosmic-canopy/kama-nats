@@ -1,0 +1,82 @@
+import { std::time::Duration, nats::NatsError, nats::Headers, nats::Message,
+         nats::PendingReply, nats::wire::Fields, nats::wire::apiFailure };
+export { PubAck, PublishOptions, PendingAck };
+
+// A stream's word that it has kept a message.
+type resource PubAck implements Sendable, Copyable<This>(bare: give) {
+    string inStream;
+    string inDomain;
+    uint64 seq;
+    bool again;
+    public ctor read(const ref Fields f) {
+        this.inStream = f.text(name: "stream"); this.inDomain = f.text(name: "domain");
+        this.seq = f.count(name: "seq"); this.again = f.flag(name: "duplicate");
+    }
+    public ctor copy(ref PubAck source) { this.inStream = copy source.inStream; this.inDomain = copy source.inDomain; this.seq = source.seq; this.again = source.again; }
+    public const fn const ref string stream() { return this.inStream; }
+    public const fn const ref string domain() { return this.inDomain; }
+    // The message's place in the stream.
+    public const fn uint64 sequence() { return this.seq; }
+    // Whether the stream had a message with this id already, and dropped this one.
+    public const fn bool isDuplicate() { return this.again; }
+}
+
+// What a publish to a stream asks beside keeping the message. Each is a header the server acts on.
+type resource PublishOptions implements Sendable, Copyable<This>(bare: give) {
+    Headers head;
+    int32 tries = 3;
+    Duration between;
+
+    public ctor make() { this.head = Headers.empty(); this.between = Duration.fromMillis(ms: 250i64); }
+    public ctor copy(ref PublishOptions source) { this.head = copy source.head; this.tries = source.tries; this.between = source.between; }
+
+    // The message's id. A second one with the same id within the stream's duplicate window is dropped, so a publish that
+    // timed out may be made again without fear.
+    public fn Result<Unit, NatsError> setId(string id) { return this.head.set(name: "Nats-Msg-Id", value: give id); }
+    // Refuse the message (`Api`, 10071 or 10164) unless the stream's last message has this sequence, or this id, or the
+    // last one of the message's own subject this sequence (0 for none yet), or unless it is this stream that keeps it.
+    public fn void setExpectedLastSequence(uint64 sequence) { _ = this.head.set(name: "Nats-Expected-Last-Sequence", value: "${sequence}"); }
+    public fn void setExpectedLastSubjectSequence(uint64 sequence) { _ = this.head.set(name: "Nats-Expected-Last-Subject-Sequence", value: "${sequence}"); }
+    public fn Result<Unit, NatsError> setExpectedLastId(string id) { return this.head.set(name: "Nats-Expected-Last-Msg-Id", value: give id); }
+    public fn Result<Unit, NatsError> setExpectedStream(string stream) { return this.head.set(name: "Nats-Expected-Stream", value: give stream); }
+    // How long the message is kept, whatever the stream's own limit: at least a second, in whole seconds. The stream must
+    // allow it (StreamConfig.setAllowMessageTtl).
+    public fn Result<Unit, NatsError> setTtl(Duration ttl) {
+        int64 s = ttl.asSecs();
+        if (s < 1i64) { return Result::Err(error: NatsError::Usage(detail: "a message's life is at least a second")); }
+        return this.head.set(name: "Nats-TTL", value: "${s}s");
+    }
+    // Keep it for ever, whatever the stream's own limit.
+    public fn void setNeverExpires() { _ = this.head.set(name: "Nats-TTL", value: "never"); }
+    // Try this often when no stream answers, this long apart: a stream in a cluster has none to answer for it while it
+    // chooses a leader. 3 times and 250 ms unless set.
+    public fn Result<Unit, NatsError> setTries(int32 count, Duration wait) {
+        if (count < 1 || wait.isNegative()) { return Result::Err(error: NatsError::Usage(detail: "a publish is tried at least once")); }
+        this.tries = count; this.between = wait;
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    public const fn const ref Headers headers() { return this.head; }
+    public const fn int32 tryCount() { return this.tries; }
+    public const fn Duration tryWait() { return this.between; }
+}
+
+fn Result<PubAck, NatsError> readAck(Result<Message, NatsError> answer) {
+    Message m = match (give answer) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Fields, NatsError> parsed = Fields.parse(bytes: m.data());
+    Fields f = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    Optional<NatsError> wrong = apiFailure(answer: f);
+    match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+    // Any application may be subscribed to the subject and answer in the stream's place.
+    if (f.text(name: "stream").length() == 0 || !f.has(name: "seq")) { return Result::Err(error: NatsError::Value(detail: "the answer to a publish is not a stream's")); }
+    return Result::Ok(value: PubAck.read(f: f));
+}
+
+// A publish whose acknowledgement is still to come (`JetStream.startPublish`).
+type resource PendingAck implements Sendable {
+    PendingReply reply;
+    public ctor of(PendingReply reply) { this.reply = give reply; }
+    // The stream's answer, waiting up to `timeout` for it. After `Timeout` it may be waited for again. `NoResponders` when
+    // no server had the stream just then: unlike `publish`, nothing is tried again by itself.
+    public fn Result<PubAck, NatsError> wait(Duration timeout) { return readAck(answer: this.reply.wait(timeout: timeout)); }
+}

@@ -1,0 +1,92 @@
+import { std::collections::DynamicArray, std::concurrent::Locked, std::concurrent::Waker, std::concurrent::Channel, std::concurrent::Receiver,
+         std::concurrent::RecvError, std::concurrent::Isolate, std::io::IoError, std::time::Duration,
+         nats::NatsError, nats::Config, nats::Watch, nats::Client, nats::Status,
+         nats::wire::Core, nats::wire::Bell, nats::wire::Halt, nats::wire::Driver, nats::wire::drive, nats::wire::Deadline };
+export { Connection };
+
+// A connection to NATS, and the one who owns it. An isolate of its own keeps it: it reads and writes the socket, answers
+// the server, and when a server goes, finds another and carries on. Everything is done through `client()`.
+//
+//     Result<Connection, NatsError> made = Connection.connect(config: config);
+//     Client nats = conn.client();
+//
+// Dropping it closes it, and waits for its isolate to end. An application needs one, however many isolates it has.
+type resource Connection implements Sendable {
+    Locked<Core> core;
+    Halt halt;
+    Waker waker;
+    DynamicArray<Isolate> driver;     // one, until it is closed
+    Duration sendLimit;
+    int64 subMessages;
+    int64 subBytes;
+
+    ctor make(Locked<Core> core, Halt halt, Waker waker, Isolate driver, const ref Config config) {
+        this.core = give core; this.halt = give halt; this.waker = give waker;
+        this.driver = DynamicArray.empty(); this.driver.add(item: give driver);
+        this.sendLimit = config.sendTimeout(); this.subMessages = config.subscriptionMessages(); this.subBytes = config.subscriptionBytes();
+    }
+
+    // Connect to one of the servers of `config`, each tried once. `Connect` has every attempt's error when none answers,
+    // unless `setRetryOnFailedConnect` is on: then the connection is returned, and goes on trying.
+    public unsafe ctor Result<Connection, NatsError> connect(const ref Config config) {
+        Result<Watch, IoError> opened = Watch.open();
+        Watch watch = match (give opened) { case Ok(value: w): give w; case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
+        Result<Waker, IoError> woke = watch.waker();
+        Waker waker = match (give woke) { case Ok(value: w): give w; case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
+        Locked<Core> core = Locked.make(value: Core.make(limit: config.pendingLimit(), inbox: copy config.inboxPrefix()));
+        Halt halt = Halt.make();
+        Driver driver = Driver.make(core: copy core, halt: copy halt, watch: give watch, config: copy config);
+        Result<Unit, NatsError> first = driver.connectFirst();
+        bool failed = match (first) { case Ok(value: u): false; case Err(error: e): true; };
+        if (failed && !config.retryOnFailedConnect()) {
+            return match (give first) { case Ok(value: u): Result::Err(error: NatsError::Closed); case Err(error: e): Result::Err(error: give e); };
+        }
+        Isolate running = spawn drive(driver: give driver);
+        return Result::Ok(value: Connection.make(core: give core, halt: give halt, waker: give waker, driver: give running, config: config));
+    }
+    // Connect with the defaults: `Connection.open(url: "nats://localhost:4222")`.
+    public unsafe ctor Result<Connection, NatsError> open(const ref string url) {
+        Result<Config, NatsError> parsed = Config.parse(url: url);
+        Config config = match (give parsed) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+        return Connection.connect(config: config);
+    }
+
+    // A handle to publish, subscribe and request with, for this isolate or another.
+    public fn Client client() {
+        return Client.make(core: copy this.core, waker: copy this.waker, sendLimit: this.sendLimit, subMessages: this.subMessages, subBytes: this.subBytes);
+    }
+
+    // Close it without losing a message that has come: end every subscription, wait until each has been read to its end or
+    // dropped, send what they published meanwhile, and close. `Timeout` when that took longer than `timeout`; the
+    // connection is closed all the same.
+    //
+    // The subscriptions are read by other isolates while this one waits here. An isolate that has both calls
+    // `Client.drain`, reads its subscriptions until `Ended`, and then `close`.
+    public unsafe fn Result<Unit, NatsError> drain(Duration timeout) {
+        Deadline deadline = Deadline.after(span: timeout);
+        Channel<Bell> ch = Channel.bounded(capacity: 1);
+        Receiver<Bell> empty = ch.receiver();
+        borrow this.core.lock().value() as c { c.drain(); c.awaitEmpty(bell: ch.sender()); }
+        this.waker.wake();
+        Result<Bell, RecvError> rung = empty.recvTimeout(timeout: timeout);
+        bool late = match (rung) { case Ok(value: b): false; case Err(error: e): true; };
+        Client client = this.client();
+        Result<Unit, NatsError> flushed = client.flush(timeout: deadline.remaining());
+        this.close();
+        if (late) { return Result::Err(error: NatsError::Timeout); }
+        return give flushed;
+    }
+
+    // Close it now. What was published is given up to 2 seconds to be written, unless the connection is down; what the
+    // subscriptions hold can still be read. Closing twice is nothing.
+    public unsafe fn void close() {
+        if (this.driver.length() == 0) { return; }
+        borrow this.core.lock().value() as c { c.stop(); }
+        this.halt.raise();
+        this.waker.wake();
+        Optional<Isolate> running = this.driver.pop();
+        match (give running) { case Some(value: i): { give i.join(); } case None: { } };
+    }
+
+    unsafe ~Connection() { this.close(); }
+}

@@ -1,0 +1,780 @@
+import { core::println, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, std::time::unixNow,
+         nats::Connection, nats::Client, nats::Headers, nats::NatsError, nats::Events, nats::EventKind, nats::Config,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::StreamState, nats::jetstream::Storage, nats::jetstream::Retention, nats::jetstream::Discard,
+         nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo, nats::jetstream::Consumer, nats::jetstream::ConsumeOptions, nats::jetstream::Deliver, nats::jetstream::AckPolicy,
+         nats::jetstream::Batch, nats::jetstream::Messages, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PublishOptions,
+         nats::jetstream::PendingAck, nats::jetstream::StoredMessage, nats::jetstream::Purge, nats::jetstream::AccountInfo,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, awaitEvent, versionAtLeast };
+export { streamTests, consumeTests, streamRestartTests, must, JS_CONFIG };
+
+comptime string JS_CONFIG = "jetstream: { max_mem: 256M, max_file: 1G }";
+
+// The value of a call that must succeed.
+fn T must<T>(Result<T, NatsError> r, string what) {
+    return match (give r) { case Ok(value: v): give v; case Err(error: e): { string w = e.message(); panic(msg: "${what}: ${w}"); } };
+}
+fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+
+// Three groups, so that they run side by side.
+fn int32 streamTests() {
+    Server server = Server.start(config: JS_CONFIG);
+    Connection conn = connectTo(url: server.url());
+    JetStream js = JetStream.of(client: conn.client());
+    int32 failed = streams(js: js);
+    failed = failed + publishing(js: js);
+    failed = failed + stored(js: js);
+    failed = failed + consumers(js: js);
+    failed = failed + absent();
+    return failed;
+}
+fn int32 consumeTests() {
+    Server server = Server.start(config: JS_CONFIG);
+    Connection conn = connectTo(url: server.url());
+    JetStream js = JetStream.of(client: conn.client());
+    int32 failed = fetching(js: js);
+    failed = failed + settling(js: js);
+    failed = failed + consuming(js: js);
+    failed = failed + sharing(js: js);
+    failed = failed + ordering(js: js);
+    failed = failed + smallRequests();
+    return failed;
+}
+fn int32 streamRestartTests() {
+    int32 failed = cut();
+    return failed + restarted();
+}
+
+fn StreamConfig streamOf(string name, string subject) {
+    StreamConfig c = StreamConfig.make(name: give name);
+    c.addSubject(subject: give subject);
+    c.setStorage(storage: Storage::Memory);
+    return give c;
+}
+fn void fill(ref JetStream js, const ref string subject, int32 count) {
+    DynamicArray<PendingAck> waiting = DynamicArray.empty();
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    int32 i = 1;
+    while (i <= count) {
+        string text = "m${i}";
+        waiting.add(item: must(r: js.startPublish(subject: subject, headers: none, options: plain, data: text.bytes()), what: "startPublish"));
+        i = i + 1;
+    }
+    isize k = 0;
+    while (k < waiting.length()) { PubAck a = must(r: waiting[k].wait(timeout: secs(n: 10i64)), what: "a publish's ack"); k = k + 1; }
+}
+
+fn int32 streams(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "S1", subject: "s1.>");
+    config.setDescription(text: "first \"stream\"");
+    config.setMaxMessages(count: 1000i64);
+    config.setMaxAge(age: secs(n: 3600i64));
+    config.setMetadata(name: "team", value: "blue");
+    StreamInfo made = must(r: js.createStream(config: config), what: "createStream");
+    failed = failed + same(got: made.name(), want: "S1", what: "a stream's name");
+    StreamConfig kept = made.config();
+    failed = failed + same(got: kept.description(), want: "first \"stream\"", what: "a stream's description");
+    failed = failed + check(ok: kept.maxMessages() == 1000i64 && kept.maxAge().asSecs() == 3600i64 && kept.storage() == Storage::Memory && kept.maxBytes() == -1i64, what: "a stream's configuration comes back");
+    failed = failed + check(ok: match (kept.metadata().get(key: "team")) { case Some(value: v): v == "blue"; case None: false; }, what: "a stream's metadata comes back");
+    failed = failed + check(ok: match (made.created()) { case Some(value: t): true; case None: false; }, what: "when a stream was made");
+    StreamInfo again = must(r: js.createStream(config: config), what: "createStream again");
+    StreamConfig other = copy config;
+    other.setMaxMessages(count: 5i64);
+    int32 code = match (js.createStream(config: other)) { case Ok(value: i): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10058, what: "a stream's name in use is 10058, got ${code}");
+    // Reading, changing and writing back keeps what this client has no name for.
+    kept.setMaxMessages(count: 2000i64);
+    kept.setField(name: "deny_delete", json: "true");
+    StreamInfo changed = must(r: js.updateStream(config: kept), what: "updateStream");
+    failed = failed + check(ok: changed.config().maxMessages() == 2000i64, what: "a stream is updated");
+    failed = failed + same(got: changed.config().field(name: "deny_delete"), want: "true", what: "a field set by name");
+    StreamInfo second = must(r: js.createOrUpdateStream(config: streamOf(name: "S2", subject: "s2.>")), what: "createOrUpdateStream");
+    DynamicArray<string> names = must(r: js.streamNames(subject: ""), what: "streamNames");
+    failed = failed + check(ok: names.length() == 2 && names.contains(item: "S1") && names.contains(item: "S2"), what: "streamNames has both");
+    DynamicArray<string> one = must(r: js.streamNames(subject: "s2.x"), what: "streamNames of a subject");
+    failed = failed + check(ok: one.length() == 1 && one[0] == "S2", what: "streamNames of a subject has one");
+    DynamicArray<StreamInfo> all = must(r: js.streams(subject: ""), what: "streams");
+    failed = failed + check(ok: all.length() == 2, what: "streams has both");
+    AccountInfo account = must(r: js.accountInfo(), what: "accountInfo");
+    failed = failed + check(ok: account.streams() == 2ui64 && account.maxStreams() == -1i64, what: "accountInfo counts streams");
+    // More streams than a page has.
+    int32 i = 0;
+    while (i < 300) { StreamInfo x = must(r: js.createStream(config: streamOf(name: "P${i}", subject: "page.${i}")), what: "createStream"); i = i + 1; }
+    DynamicArray<StreamInfo> pages = must(r: js.streams(subject: ""), what: "streams in pages");
+    failed = failed + check(ok: pages.length() == 302, what: "streams has every page");
+    i = 0;
+    while (i < 300) { Unit u = must(r: js.deleteStream(name: "P${i}"), what: "deleteStream"); i = i + 1; }
+    Unit gone = must(r: js.deleteStream(name: "S2"), what: "deleteStream");
+    code = match (js.streamInfo(name: "S2")) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10059, what: "a stream that is gone is 10059, got ${code}");
+    failed = failed + check(ok: match (js.streamInfo(name: "a.b")) { case Ok(value: x): false; case Err(error: e): match (e) { case Usage(detail: d): true; case _: false; }; }, what: "a stream's name with a dot is refused");
+    gone = must(r: js.deleteStream(name: "S1"), what: "deleteStream");
+    return failed;
+}
+
+fn int32 publishing(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "PUB", subject: "pub.*");
+    config.setDiscard(policy: Discard::New);
+    config.setMaxMessages(count: 600i64);
+    StreamInfo made = must(r: js.createStream(config: config), what: "createStream");
+    PubAck a = must(r: js.publishText(subject: "pub.a", text: "one"), what: "publish");
+    failed = failed + check(ok: a.stream() == "PUB" && a.sequence() == 1ui64 && !a.isDuplicate(), what: "a publish's ack");
+    Headers none = Headers.empty();
+    PublishOptions once = PublishOptions.make();
+    _ = once.setId(id: "id-1");
+    a = must(r: js.publishWith(subject: "pub.a", headers: none, options: once, data: "two".bytes()), what: "publish with an id");
+    a = must(r: js.publishWith(subject: "pub.a", headers: none, options: once, data: "two".bytes()), what: "publish with an id again");
+    failed = failed + check(ok: a.isDuplicate() && a.sequence() == 2ui64, what: "a second publish with an id is a duplicate");
+    PublishOptions after = PublishOptions.make();
+    after.setExpectedLastSequence(sequence: 1ui64);
+    int32 code = match (js.publishWith(subject: "pub.a", headers: none, options: after, data: "x".bytes())) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10071 || code == 10164, what: "a wrong last sequence is 10071, got ${code}");
+    after.setExpectedLastSequence(sequence: 2ui64);
+    a = must(r: js.publishWith(subject: "pub.b", headers: none, options: after, data: "three".bytes()), what: "publish after 2");
+    PublishOptions fresh = PublishOptions.make();
+    fresh.setExpectedLastSubjectSequence(sequence: 0ui64);
+    a = must(r: js.publishWith(subject: "pub.c", headers: none, options: fresh, data: "four".bytes()), what: "publish to a new subject");
+    code = match (js.publishWith(subject: "pub.c", headers: none, options: fresh, data: "x".bytes())) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10071 || code == 10164, what: "a subject that has a message is 10071, got ${code}");
+    PublishOptions elsewhere = PublishOptions.make();
+    _ = elsewhere.setExpectedStream(stream: "OTHER");
+    failed = failed + check(ok: match (js.publishWith(subject: "pub.c", headers: none, options: elsewhere, data: "x".bytes())) { case Ok(value: x): false; case Err(error: e): e.apiCode() != 0; }, what: "another stream than expected is refused");
+    fill(js: js, subject: "pub.many", count: 500);
+    StreamState state = must(r: js.streamInfo(name: "PUB"), what: "streamInfo").state();
+    failed = failed + check(ok: state.messages == 504ui64 && state.lastSequence == 504ui64, what: "500 publishes in flight are all kept");
+    StreamInfo counted = must(r: js.streamInfoWith(name: "PUB", filter: "pub.*"), what: "streamInfoWith");
+    failed = failed + check(ok: match (counted.subjects().get(key: "pub.many")) { case Some(value: n): n == 500ui64; case None: false; }, what: "messages by subject");
+    // Full: a new one is refused.
+    fill(js: js, subject: "pub.many", count: 96);
+    failed = failed + check(ok: match (js.publishText(subject: "pub.a", text: "x")) { case Ok(value: x): false; case Err(error: e): e.apiCode() == 10077; }, what: "a full stream refuses a message");
+    Instant from = monotonicNow();
+    string nobody = match (js.publishText(subject: "nobody.keeps", text: "x")) { case Ok(value: x): "kept"; case Err(error: e): e.message(); };
+    int64 took = from.elapsed().asMillis();
+    failed = failed + same(got: give nobody, want: "no responders are available for the request", what: "a publish no stream takes");
+    failed = failed + check(ok: took >= 450i64 && took < 3000i64, what: "it was tried 3 times: ${took} ms");
+    if (versionAtLeast(minor: 11)) {
+        StreamConfig brief = streamOf(name: "TTL", subject: "ttl");
+        brief.setAllowMessageTtl(on: true);
+        made = must(r: js.createStream(config: brief), what: "createStream with message TTLs");
+        PublishOptions second = PublishOptions.make();
+        failed = failed + check(ok: outcome(r: second.setTtl(ttl: ms(n: 10i64))) != "ok", what: "a TTL under a second is refused");
+        _ = second.setTtl(ttl: secs(n: 1i64));
+        a = must(r: js.publishWith(subject: "ttl", headers: none, options: second, data: "x".bytes()), what: "publish with a TTL");
+        bool left = true;
+        while (left && from.elapsed().asSecs() < 15i64) { sleep(d: ms(n: 100i64)); left = must(r: js.streamInfo(name: "TTL"), what: "streamInfo").state().messages > 0ui64; }
+        failed = failed + check(ok: !left, what: "a message goes after its TTL");
+        Unit u = must(r: js.deleteStream(name: "TTL"), what: "deleteStream");
+    }
+    Unit u = must(r: js.deleteStream(name: "PUB"), what: "deleteStream");
+    return failed;
+}
+
+fn string textOf(Result<StoredMessage, NatsError> r) {
+    return match (give r) {
+        case Ok(value: m): { uint64 s = m.sequence(); Result<string, NatsError> t = m.text(); string x = match (give t) { case Ok(value: v): give v; case Err(error: e): e.message(); }; := "${s} ${x}"; }
+        case Err(error: e): { int32 c = e.apiCode(); := "! ${c}"; }
+    };
+}
+
+fn int32 stored(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "GET", subject: "get.>");
+    config.setAllowDirect(on: true);
+    StreamInfo made = must(r: js.createStream(config: config), what: "createStream");
+    int32 i = 1;
+    while (i <= 6) { string half = "a"; if (i > 3) { half = "b"; } PubAck a = must(r: js.publishText(subject: "get.${half}", text: "v${i}"), what: "publish"); i = i + 1; }
+    failed = failed + same(got: textOf(r: js.getMessage(stream: "GET", sequence: 2ui64)), want: "2 v2", what: "getMessage");
+    failed = failed + same(got: textOf(r: js.getLastMessage(stream: "GET", subject: "get.a")), want: "3 v3", what: "getLastMessage");
+    failed = failed + same(got: textOf(r: js.getNextMessage(stream: "GET", sequence: 2ui64, subject: "get.b")), want: "4 v4", what: "getNextMessage");
+    failed = failed + same(got: textOf(r: js.getMessage(stream: "GET", sequence: 99ui64)), want: "! 10037", what: "getMessage of none");
+    failed = failed + same(got: textOf(r: js.getMessageDirect(stream: "GET", sequence: 2ui64)), want: "2 v2", what: "getMessageDirect");
+    failed = failed + same(got: textOf(r: js.getLastMessageDirect(stream: "GET", subject: "get.a")), want: "3 v3", what: "getLastMessageDirect");
+    failed = failed + same(got: textOf(r: js.getLastMessageDirect(stream: "GET", subject: "get.*")), want: "6 v6", what: "getLastMessageDirect of several subjects");
+    failed = failed + same(got: textOf(r: js.getLastMessageDirect(stream: "GET", subject: "get.none.>")), want: "! 10037", what: "getLastMessageDirect of none");
+    failed = failed + same(got: textOf(r: js.getMessageDirect(stream: "GET", sequence: 99ui64)), want: "! 10037", what: "getMessageDirect of none");
+    // Bytes that are not text, and headers, come back as they were.
+    Headers h = Headers.empty();
+    _ = h.add(name: "X-A", value: "one"); _ = h.add(name: "X-A", value: "two: 2");
+    DynamicArray<uint8> bytes = DynamicArray.empty();
+    i = 0;
+    while (i < 256) { bytes.add(item: cast<uint8>(i)); i = i + 1; }
+    PublishOptions plain = PublishOptions.make();
+    PubAck a = must(r: js.publishWith(subject: "get.c", headers: h, options: plain, data: bytes.view()), what: "publish bytes");
+    int32 way = 0;
+    while (way < 2) {
+        Result<StoredMessage, NatsError> got = Result::Err(error: NatsError::Timeout);
+        if (way == 0) { got = js.getMessage(stream: "GET", sequence: a.sequence()); } else { got = js.getMessageDirect(stream: "GET", sequence: a.sequence()); }
+        StoredMessage m = must(r: give got, what: "a message of bytes");
+        bool equal = m.data().length() == 256;
+        isize k = 0;
+        while (equal && k < 256) { equal = m.data()[k] == bytes[k]; k = k + 1; }
+        failed = failed + check(ok: equal && m.subject() == "get.c", what: "a stored message's bytes, way ${way}");
+        failed = failed + check(ok: m.headers().getAll(name: "X-A").length() == 2 && m.headers().length() == 2, what: "a stored message's headers, way ${way}");
+        failed = failed + check(ok: match (m.time()) { case Some(value: t): unixNow().durationSince(earlier: t).asSecs() < 60i64; case None: false; }, what: "a stored message's time, way ${way}");
+        way = way + 1;
+    }
+    Unit u = must(r: js.deleteMessage(stream: "GET", sequence: 2ui64, erase: false), what: "deleteMessage");
+    failed = failed + same(got: textOf(r: js.getMessage(stream: "GET", sequence: 2ui64)), want: "! 10037", what: "a deleted message");
+    Purge some = Purge.all();
+    some.setFilter(subject: "get.b"); some.setKeep(count: 1ui64);
+    failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: some), what: "purge") == 2ui64, what: "purge says how many");
+    Purge early = Purge.all();
+    early.setBefore(sequence: 3ui64);
+    failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: early), what: "purge") == 1ui64, what: "purge before a sequence");
+    failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: Purge.all()), what: "purge") == 3ui64, what: "purge of the rest");
+    u = must(r: js.deleteStream(name: "GET"), what: "deleteStream");
+    return failed;
+}
+
+// What a batch hands out: the texts, and how it ended.
+fn string drained(ref Batch batch, bool ack) {
+    string all = "";
+    while (true) {
+        Result<Optional<Delivery>, NatsError> got = batch.next();
+        Optional<Delivery> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return all.concat(other: "! ").concat(other: e.message()); } };
+        match (give o) {
+            case Some(value: d): {
+                string t = must(r: d.text(), what: "text");
+                all = all.concat(other: t).concat(other: " ");
+                if (ack) { Unit u = must(r: d.ack(), what: "ack"); }
+            }
+            case None: { return all.concat(other: "."); }
+        };
+    }
+}
+
+fn int32 fetching(ref JetStream js) {
+    int32 failed = 0;
+    StreamInfo made = must(r: js.createStream(config: streamOf(name: "F", subject: "f.>")), what: "createStream");
+    ConsumerConfig config = ConsumerConfig.durable(name: "c");
+    config.setAckWait(wait: secs(n: 30i64));
+    ConsumerInfo info = must(r: js.createConsumer(stream: "F", config: config), what: "createConsumer");
+    Consumer c = js.consumer(stream: "F", name: "c");
+    fill(js: js, subject: "f.x", count: 7);
+    Batch b = must(r: c.fetch(count: 5i64, wait: secs(n: 5i64)), what: "fetch");
+    failed = failed + same(got: drained(batch: b, ack: true), want: "m1 m2 m3 m4 m5 .", what: "a fetch of 5");
+    Instant from = monotonicNow();
+    b = must(r: c.fetch(count: 5i64, wait: ms(n: 700i64)), what: "fetch");
+    failed = failed + same(got: drained(batch: b, ack: true), want: "m6 m7 .", what: "a fetch of what is left");
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: took >= 600i64 && took < 1700i64, what: "it waited for more: ${took} ms");
+    from = monotonicNow();
+    b = must(r: c.fetchNoWait(count: 5i64), what: "fetchNoWait");
+    failed = failed + same(got: drained(batch: b, ack: true), want: ".", what: "fetchNoWait of nothing");
+    took = from.elapsed().asMillis();
+    failed = failed + check(ok: took < 500i64, what: "it did not wait: ${took} ms");
+    fill(js: js, subject: "f.x", count: 3);
+    b = must(r: c.fetchNoWait(count: 2i64), what: "fetchNoWait");
+    failed = failed + same(got: drained(batch: b, ack: true), want: "m1 m2 .", what: "fetchNoWait of some");
+    Optional<Delivery> one = must(r: c.next(timeout: secs(n: 1i64)), what: "next");
+    match (give one) {
+        case Some(value: d): {
+            failed = failed + check(ok: d.stream() == "F" && d.consumer() == "c" && d.subject() == "f.x", what: "where a message is from");
+            failed = failed + check(ok: d.sequence() == 10ui64 && d.consumerSequence() == 10ui64 && d.deliveries() == 1i64 && d.pending() == 0i64, what: "a message's place");
+            failed = failed + check(ok: unixNow().durationSince(earlier: d.time()).asSecs() < 60i64, what: "a message's time");
+            Unit u = must(r: d.ackSync(timeout: secs(n: 2i64)), what: "ackSync");
+        }
+        case None: { failed = failed + check(ok: false, what: "next has a message"); }
+    };
+    info = must(r: c.info(), what: "info");
+    failed = failed + check(ok: info.ackPending() == 0ui64 && info.pending() == 0ui64 && info.ackedSequence() == 10ui64, what: "everything is acknowledged");
+    one = must(r: c.next(timeout: ms(n: 50i64)), what: "next");
+    failed = failed + check(ok: match (one) { case Some(value: d): false; case None: true; }, what: "next has none");
+
+    // By bytes: about 100 each.
+    int32 i = 0;
+    DynamicArray<uint8> big = DynamicArray.empty();
+    while (big.length() < 1000) { big.add(item: 120ui8); }
+    while (i < 5) { PubAck a = must(r: js.publish(subject: "f.b", data: big.view()), what: "publish"); i = i + 1; }
+    b = must(r: c.fetchBytes(bytes: 2500i64, wait: secs(n: 2i64)), what: "fetchBytes");
+    int32 n = 0;
+    while (true) {
+        Optional<Delivery> got = must(r: b.next(), what: "fetchBytes");
+        bool some = match (give got) { case Some(value: d): { Unit u = must(r: d.ack(), what: "ack"); := true; } case None: false; };
+        if (!some) { break; }
+        n = n + 1;
+    }
+    failed = failed + check(ok: n == 2, what: "2500 bytes are 2 messages, got ${n}");
+    b = must(r: c.fetchBytes(bytes: 100i64, wait: secs(n: 2i64)), what: "fetchBytes");
+    failed = failed + same(got: drained(batch: b, ack: false), want: "! the next message is larger than the bytes asked for", what: "bytes too few for one");
+
+    // A consumer deleted while it is read, and one that is not there.
+    b = must(r: c.fetchNoWait(count: 10i64), what: "fetchNoWait");
+    string rest = drained(batch: b, ack: true);
+    b = must(r: c.fetch(count: 5i64, wait: secs(n: 20i64)), what: "fetch");
+    from = monotonicNow();
+    // Until the server has the request.
+    sleep(d: ms(n: 200i64));
+    Unit u = must(r: js.deleteConsumer(stream: "F", name: "c"), what: "deleteConsumer");
+    string ended = drained(batch: b, ack: false);
+    failed = failed + check(ok: ended.contains(substring: "Consumer Deleted"), what: "a consumer deleted ends a fetch: ${ended}");
+    b = must(r: c.fetch(count: 5i64, wait: secs(n: 20i64)), what: "fetch");
+    ended = drained(batch: b, ack: false);
+    failed = failed + check(ok: ended.contains(substring: "10014"), what: "a fetch from no consumer: ${ended}");
+    failed = failed + check(ok: from.elapsed().asSecs() < 5i64, what: "and it did not wait to say so");
+    failed = failed + check(ok: match (c.fetch(count: 0i64, wait: secs(n: 1i64))) { case Ok(value: x): false; case Err(error: e): true; }, what: "a fetch of 0 is refused");
+
+    // A consumer's own limit on what may be asked.
+    ConsumerConfig small = ConsumerConfig.durable(name: "small");
+    small.setMaxBatch(messages: 10i64);
+    info = must(r: js.createConsumer(stream: "F", config: small), what: "createConsumer");
+    Consumer s = js.consumer(stream: "F", name: "small");
+    b = must(r: s.fetch(count: 11i64, wait: secs(n: 5i64)), what: "fetch");
+    ended = drained(batch: b, ack: false);
+    failed = failed + check(ok: ended.contains(substring: "MaxRequestBatch"), what: "more than a consumer allows: ${ended}");
+    u = must(r: js.deleteStream(name: "F"), what: "deleteStream");
+    return failed;
+}
+
+// Acknowledging, and what comes again.
+fn int32 settling(ref JetStream js) {
+    int32 failed = 0;
+    StreamInfo made = must(r: js.createStream(config: streamOf(name: "A", subject: "a.>")), what: "createStream");
+    ConsumerConfig config = ConsumerConfig.durable(name: "c");
+    config.setAckWait(wait: ms(n: 1000i64));
+    ConsumerInfo info = must(r: js.createConsumer(stream: "A", config: config), what: "createConsumer");
+    Consumer c = js.consumer(stream: "A", name: "c");
+    fill(js: js, subject: "a.x", count: 1);
+    Optional<Delivery> got = must(r: c.next(timeout: secs(n: 2i64)), what: "next");
+    match (give got) {
+        case Some(value: d): {
+            Unit u = must(r: d.nak(), what: "nak");
+            failed = failed + check(ok: d.isSettled() && outcome(r: d.ack()) == "the message has been acknowledged already" && outcome(r: d.ackSync(timeout: secs(n: 1i64))) != "ok" && outcome(r: d.inProgress()) != "ok", what: "a message is settled once");
+        }
+        case None: { failed = failed + check(ok: false, what: "a message to nak"); }
+    };
+    Instant from = monotonicNow();
+    got = must(r: c.next(timeout: secs(n: 2i64)), what: "next");
+    match (give got) {
+        case Some(value: d): {
+            failed = failed + check(ok: d.deliveries() == 2i64 && from.elapsed().asMillis() < 500i64, what: "a nak has it again at once");
+            Unit u = must(r: d.nakAfter(delay: ms(n: 500i64)), what: "nakAfter");
+        }
+        case None: { failed = failed + check(ok: false, what: "a message after nak"); }
+    };
+    from = monotonicNow();
+    got = must(r: c.next(timeout: secs(n: 3i64)), what: "next");
+    int64 took = from.elapsed().asMillis();
+    match (give got) {
+        case Some(value: d): {
+            failed = failed + check(ok: d.deliveries() == 3i64 && took >= 400i64, what: "nakAfter has it again after a while: ${took} ms");
+            // Still at it past the ack wait.
+            int32 i = 0;
+            while (i < 4) { sleep(d: ms(n: 400i64)); Unit u = must(r: d.inProgress(), what: "inProgress"); i = i + 1; }
+            Optional<Delivery> none = must(r: c.next(timeout: ms(n: 200i64)), what: "next");
+            failed = failed + check(ok: match (none) { case Some(value: x): false; case None: true; }, what: "a message in progress does not come again");
+        }
+        case None: { failed = failed + check(ok: false, what: "a message after nakAfter"); }
+    };
+    // Dropped without a word: it comes again after the ack wait.
+    got = must(r: c.next(timeout: secs(n: 4i64)), what: "next");
+    match (give got) {
+        case Some(value: d): { failed = failed + check(ok: d.deliveries() == 4i64, what: "a message nobody acknowledged comes again"); Unit u = must(r: d.termWith(reason: "no use"), what: "term"); }
+        case None: { failed = failed + check(ok: false, what: "a message after the ack wait"); }
+    };
+    got = must(r: c.next(timeout: ms(n: 1500i64)), what: "next");
+    failed = failed + check(ok: match (got) { case Some(value: x): false; case None: true; }, what: "a message ended does not come again");
+    Unit u = must(r: js.deleteStream(name: "A"), what: "deleteStream");
+    return failed;
+}
+
+// Read `count` messages and acknowledge them: how many came in order from m1.
+fn int32 readAll(ref Messages all, int32 count, bool ack) {
+    int32 n = 0;
+    while (n < count) {
+        Optional<Delivery> got = must(r: all.next(timeout: Optional::Some(value: secs(n: 10i64))), what: "messages");
+        Delivery d = match (give got) { case Some(value: x): give x; case None: { return n; } };
+        int32 want = n + 1;
+        if (must(r: d.text(), what: "text") != "m${want}") { return n; }
+        if (ack) { Unit u = must(r: d.ack(), what: "ack"); }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn int32 consuming(ref JetStream js) {
+    int32 failed = 0;
+    StreamInfo made = must(r: js.createStream(config: streamOf(name: "M", subject: "m.>")), what: "createStream");
+    fill(js: js, subject: "m.x", count: 5000);
+    int32 round = 0;
+    while (round < 4) {
+        ConsumerConfig config = ConsumerConfig.durable(name: "c${round}");
+        config.setMaxAckPending(count: 10000i64);
+        ConsumerInfo info = must(r: js.createConsumer(stream: "M", config: config), what: "createConsumer");
+        ConsumeOptions options = ConsumeOptions.make();
+        int32 most = 5000;
+        if (round == 1) { _ = options.setMaxMessages(count: 1i64); most = 500; }
+        if (round == 2) { _ = options.setMaxMessages(count: 7i64); }
+        if (round == 3) { _ = options.setMaxBytes(count: 4096i64); }
+        Consumer c = js.consumer(stream: "M", name: "c${round}");
+        Messages all = must(r: c.messagesWith(options: options), what: "messages");
+        int32 n = readAll(all: all, count: most, ack: true);
+        failed = failed + check(ok: n == most, what: "messages, round ${round}: ${n} of ${most} came in order");
+        if (most == 5000) {
+            Optional<Delivery> none = must(r: all.next(timeout: Optional::Some(value: ms(n: 100i64))), what: "messages");
+            failed = failed + check(ok: match (none) { case Some(value: x): false; case None: true; }, what: "messages has no more, round ${round}");
+            // It goes on with what comes later.
+            PubAck a = must(r: js.publishText(subject: "m.x", text: "later"), what: "publish");
+            Optional<Delivery> late = must(r: all.next(timeout: Optional::Some(value: secs(n: 5i64))), what: "messages");
+            failed = failed + check(ok: match (late) { case Some(value: d): d.sequence() == a.sequence(); case None: false; }, what: "messages goes on, round ${round}");
+            Unit u = must(r: js.deleteMessage(stream: "M", sequence: a.sequence(), erase: false), what: "deleteMessage");
+        }
+        all.stop();
+        string end = "";
+        while (end.length() == 0) { end = match (all.next(timeout: Optional::Some(value: secs(n: 5i64)))) { case Ok(value: o): match (o) { case Some(value: d): ""; case None: "nothing"; }; case Err(error: e): e.message(); }; }
+        failed = failed + same(got: give end, want: "the subscription has ended", what: "messages ends after stop, round ${round}");
+        round = round + 1;
+    }
+    // A consumer deleted under it.
+    Consumer c = js.consumer(stream: "M", name: "c0");
+    Messages all = must(r: c.messages(), what: "messages");
+    sleep(d: ms(n: 200i64));
+    Unit u = must(r: js.deleteConsumer(stream: "M", name: "c0"), what: "deleteConsumer");
+    string end = match (all.next(timeout: Optional::Some(value: secs(n: 5i64)))) { case Ok(value: o): "nothing"; case Err(error: e): e.message(); };
+    failed = failed + check(ok: end.contains(substring: "Consumer Deleted"), what: "a consumer deleted ends its messages: ${end}");
+    Messages none = must(r: c.messages(), what: "messages");
+    int32 code = match (none.next(timeout: Optional::Some(value: secs(n: 5i64)))) { case Ok(value: o): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10014, what: "messages of no consumer: ${code}");
+    // Too large for what may come.
+    ConsumeOptions tiny = ConsumeOptions.make();
+    _ = tiny.setMaxBytes(count: 10i64);
+    Consumer c2 = js.consumer(stream: "M", name: "c2");
+    ConsumerConfig narrow = ConsumerConfig.durable(name: "narrow");
+    ConsumerInfo info = must(r: js.createConsumer(stream: "M", config: narrow), what: "createConsumer");
+    Messages small = must(r: js.consumer(stream: "M", name: "narrow").messagesWith(options: tiny), what: "messages");
+    end = match (small.next(timeout: Optional::Some(value: secs(n: 5i64)))) { case Ok(value: o): "something"; case Err(error: e): e.message(); };
+    failed = failed + check(ok: end.contains(substring: "larger than"), what: "a message larger than setMaxBytes: ${end}");
+    u = must(r: js.deleteStream(name: "M"), what: "deleteStream");
+    return failed;
+}
+
+fn void work(Messages all, Sender<uint64> done) {
+    while (true) {
+        Result<Optional<Delivery>, NatsError> got = all.next(timeout: Optional::Some(value: secs(n: 2i64)));
+        Optional<Delivery> o = match (give got) { case Ok(value: x): give x; case Err(error: e): Optional::None; };
+        Delivery d = match (give o) { case Some(value: x): give x; case None: { return; } };
+        _ = d.ack();
+        _ = done.send(item: d.sequence());
+    }
+}
+
+// Isolates that share one consumer have each message once between them.
+fn int32 sharing(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "W", subject: "w");
+    config.setRetention(policy: Retention::WorkQueue);
+    StreamInfo made = must(r: js.createStream(config: config), what: "createStream");
+    ConsumerInfo info = must(r: js.createConsumer(stream: "W", config: ConsumerConfig.durable(name: "c")), what: "createConsumer");
+    Consumer c = js.consumer(stream: "W", name: "c");
+    ConsumeOptions options = ConsumeOptions.make();
+    _ = options.setMaxMessages(count: 20i64);
+    Channel<uint64> ch = Channel.bounded(capacity: 4096);
+    Receiver<uint64> inbox = ch.receiver();
+    DynamicArray<Isolate> workers = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 4) {
+        Messages mine = must(r: c.messagesWith(options: options), what: "messages");
+        Isolate worker = spawn work(all: give mine, done: ch.sender());
+        workers.add(item: give worker);
+        i = i + 1;
+    }
+    fill(js: js, subject: "w", count: 2000);
+    DynamicArray<uint8> seen = DynamicArray.empty();
+    i = 0;
+    while (i <= 2000) { seen.add(item: 0ui8); i = i + 1; }
+    int32 n = 0;
+    int32 twice = 0;
+    while (n < 2000) {
+        uint64 s = match (inbox.recvTimeout(timeout: secs(n: 5i64))) { case Ok(value: x): x; case Err(error: e): { break; } };
+        isize at = cast<isize>(s);
+        if (seen[at] != 0ui8) { twice = twice + 1; }
+        seen[at] = 1ui8;
+        n = n + 1;
+    }
+    failed = failed + check(ok: n == 2000 && twice == 0, what: "4 isolates had ${n} of 2000 messages, ${twice} twice");
+    workers.clear();
+    uint64 left = must(r: js.streamInfo(name: "W"), what: "streamInfo").state().messages;
+    failed = failed + check(ok: left == 0ui64, what: "a work queue is empty when all is acknowledged, not ${left}");
+    Unit u = must(r: js.deleteStream(name: "W"), what: "deleteStream");
+    return failed;
+}
+
+fn int32 readOrdered(ref OrderedMessages all, uint64 from, int32 count) {
+    int32 n = 0;
+    while (n < count) {
+        Optional<Delivery> got = must(r: all.next(timeout: Optional::Some(value: secs(n: 10i64))), what: "ordered");
+        Delivery d = match (give got) { case Some(value: x): give x; case None: { return n; } };
+        if (d.sequence() != from + cast<uint64>(n)) { return n; }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn int32 ordering(ref JetStream js) {
+    int32 failed = 0;
+    StreamInfo made = must(r: js.createStream(config: streamOf(name: "O", subject: "o.>")), what: "createStream");
+    fill(js: js, subject: "o.x", count: 3000);
+    OrderedMessages all = must(r: js.ordered(stream: "O", subject: ""), what: "ordered");
+    failed = failed + check(ok: all.pending() == 3000ui64, what: "an ordered reader knows how many there are");
+    int32 n = readOrdered(all: all, from: 1ui64, count: 1000);
+    failed = failed + check(ok: n == 1000, what: "ordered messages: ${n} of 1000");
+    // Its consumer goes away, twice, and it goes on where it was.
+    int32 round = 0;
+    while (round < 2) {
+        DynamicArray<string> names = must(r: js.consumerNames(stream: "O"), what: "consumerNames");
+        failed = failed + check(ok: names.length() == 1, what: "an ordered reader has one consumer");
+        foreach (const ref string name in names) { Unit u = must(r: js.deleteConsumer(stream: "O", name: name), what: "deleteConsumer"); }
+        n = readOrdered(all: all, from: cast<uint64>(1001 + round * 1000), count: 1000);
+        failed = failed + check(ok: n == 1000, what: "ordered messages after its consumer was deleted: ${n} of 1000");
+        round = round + 1;
+    }
+    // Only what is new, through a deletion before anything came.
+    ConsumerConfig latest = ConsumerConfig.ephemeral();
+    latest.setDeliver(from: Deliver::New);
+    latest.setFilter(subject: "o.new");
+    {
+        OrderedMessages fresh = must(r: js.orderedWith(stream: "O", config: latest), what: "ordered");
+        Optional<Delivery> none = must(r: fresh.next(timeout: Optional::Some(value: ms(n: 50i64))), what: "ordered");
+        failed = failed + check(ok: match (none) { case Some(value: d): false; case None: true; }, what: "nothing is new");
+        DynamicArray<string> names = must(r: js.consumerNames(stream: "O"), what: "consumerNames");
+        foreach (const ref string name in names) { Unit u = must(r: js.deleteConsumer(stream: "O", name: name), what: "deleteConsumer"); }
+        PubAck a = must(r: js.publishText(subject: "o.new", text: "n1"), what: "publish");
+        n = readOrdered(all: fresh, from: a.sequence(), count: 1);
+        failed = failed + check(ok: n == 1, what: "what was published while it had no consumer is new");
+    }
+    ConsumerConfig last = ConsumerConfig.ephemeral();
+    last.setDeliver(from: Deliver::LastPerSubject);
+    last.setFilter(subject: "o.>");
+    OrderedMessages tops = must(r: js.orderedWith(stream: "O", config: last), what: "ordered");
+    failed = failed + check(ok: tops.pending() == 2ui64, what: "the last of each subject");
+    // The stream goes away.
+    Unit u = must(r: js.deleteStream(name: "O"), what: "deleteStream");
+    int32 code = 0;
+    while (code == 0) { code = match (all.next(timeout: Optional::Some(value: secs(n: 10i64)))) { case Ok(value: o): match (o) { case Some(value: d): 0; case None: -1; }; case Err(error: e): e.apiCode(); }; }
+    failed = failed + check(ok: code == 10059, what: "an ordered reader of a stream deleted: ${code}");
+    return failed;
+}
+
+fn int32 consumers(ref JetStream js) {
+    int32 failed = 0;
+    StreamInfo made = must(r: js.createStream(config: streamOf(name: "C", subject: "c.>")), what: "createStream");
+    fill(js: js, subject: "c.a", count: 5);
+    fill(js: js, subject: "c.b", count: 5);
+    ConsumerConfig config = ConsumerConfig.durable(name: "d");
+    config.setDescription(text: "reads");
+    config.setFilter(subject: "c.b");
+    config.setMaxDeliver(times: 3i64);
+    ConsumerInfo info = must(r: js.createConsumer(stream: "C", config: config), what: "createConsumer");
+    failed = failed + check(ok: info.name() == "d" && info.stream() == "C" && info.pending() == 5ui64, what: "a consumer's report");
+    failed = failed + check(ok: info.config().isDurable() && info.config().maxDeliver() == 3i64 && info.config().ackPolicy() == AckPolicy::Explicit && !info.config().isPush(), what: "a consumer's configuration comes back");
+    ConsumerInfo again = must(r: js.createConsumer(stream: "C", config: config), what: "createConsumer again");
+    ConsumerConfig other = copy config;
+    other.setDescription(text: "reads more");
+    int32 code = match (js.createConsumer(stream: "C", config: other)) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10148 || code == 10105, what: "a consumer's name in use is 10148, got ${code}");
+    again = must(r: js.updateConsumer(stream: "C", config: other), what: "updateConsumer");
+    failed = failed + same(got: again.config().description(), want: "reads more", what: "a consumer is updated");
+    code = match (js.updateConsumer(stream: "C", config: ConsumerConfig.durable(name: "nobody"))) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10149, what: "updating no consumer is 10149, got ${code}");
+    // From a place; of several subjects.
+    ConsumerConfig from = ConsumerConfig.ephemeral();
+    from.setDeliver(from: Deliver::BySequence(sequence: 4ui64));
+    DynamicArray<string> both = DynamicArray.empty();
+    both.add(item: "c.a"); both.add(item: "c.b");
+    from.setFilters(subjects: both);
+    info = must(r: js.createOrUpdateConsumer(stream: "C", config: from), what: "createOrUpdateConsumer");
+    failed = failed + check(ok: info.pending() == 7ui64 && !info.config().isDurable() && info.name().length() > 0, what: "a consumer from the 4th message");
+    ConsumerConfig since = ConsumerConfig.ephemeral();
+    since.setDeliver(from: Deliver::ByTime(time: unixNow() + secs(n: -3600i64)));
+    info = must(r: js.createConsumer(stream: "C", config: since), what: "createConsumer by time");
+    failed = failed + check(ok: info.pending() == 10ui64, what: "a consumer from an hour ago");
+    failed = failed + check(ok: must(r: js.consumerNames(stream: "C"), what: "consumerNames").length() == 3 && must(r: js.consumers(stream: "C"), what: "consumers").length() == 3, what: "all consumers");
+    if (versionAtLeast(minor: 11)) {
+        Unit u = must(r: js.pauseConsumer(stream: "C", name: "d", time: unixNow() + secs(n: 3600i64)), what: "pauseConsumer");
+        info = must(r: js.consumerInfo(stream: "C", name: "d"), what: "consumerInfo");
+        failed = failed + check(ok: info.isPaused() && info.pauseRemaining().asSecs() > 3500i64, what: "a consumer is paused");
+        Consumer d = js.consumer(stream: "C", name: "d");
+        failed = failed + check(ok: match (must(r: d.next(timeout: ms(n: 200i64)), what: "next")) { case Some(value: x): false; case None: true; }, what: "a paused consumer gives nothing");
+        u = must(r: js.resumeConsumer(stream: "C", name: "d"), what: "resumeConsumer");
+        failed = failed + check(ok: match (must(r: d.next(timeout: secs(n: 2i64)), what: "next")) { case Some(value: x): true; case None: false; }, what: "a consumer resumed gives again");
+    }
+    Unit u = must(r: js.deleteStream(name: "C"), what: "deleteStream");
+    return failed;
+}
+
+// A server without JetStream.
+fn int32 absent() {
+    Server server = Server.start(config: "");
+    Connection conn = connectTo(url: server.url());
+    JetStream js = JetStream.of(client: conn.client());
+    int32 code = match (js.accountInfo()) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    return check(ok: code == 10076, what: "no JetStream is 10076, got ${code}");
+}
+
+// A server that allows no large requests: what this package chooses by itself stays within them.
+fn int32 smallRequests() {
+    Server server = Server.start(config: "jetstream: { max_mem: 64M, max_file: 64M, limits: { max_request_batch: 20 } }");
+    Connection conn = connectTo(url: server.url());
+    JetStream js = JetStream.of(client: conn.client());
+    StreamInfo made = must(r: js.createStream(config: streamOf(name: "N", subject: "n.>")), what: "createStream");
+    fill(js: js, subject: "n.x", count: 300);
+    OrderedMessages all = must(r: js.ordered(stream: "N", subject: ""), what: "ordered");
+    int32 n = readOrdered(all: all, from: 1ui64, count: 300);
+    int32 failed = check(ok: n == 300, what: "ordered messages, twenty to a request: ${n} of 300");
+    // A size that the application chose is its own to correct.
+    ConsumerInfo info = must(r: js.createConsumer(stream: "N", config: ConsumerConfig.durable(name: "c")), what: "createConsumer");
+    Messages mine = must(r: js.consumer(stream: "N", name: "c").messages(), what: "messages");
+    string words = match (mine.next(timeout: Optional::Some(value: secs(n: 5i64)))) { case Ok(value: o): "no error"; case Err(error: e): e.message(); };
+    failed = failed + check(ok: words.contains(substring: "Exceeded MaxRequestBatch of 20"), what: "a request larger than the server allows: ${words}");
+    return failed;
+}
+
+// The connection is lost and the server is not: what it sent to the old one after that is gone, and it does not know.
+// Frozen, it is given messages by another connection, and only when it goes on does it find that this one has left.
+fn int32 cut() {
+    int32 failed = 0;
+    Server server = Server.start(config: JS_CONFIG);
+    Connection steady = connectTo(url: server.url());
+    JetStream writer = JetStream.of(client: steady.client());
+    StreamInfo made = must(r: writer.createStream(config: streamOf(name: "C", subject: "c.>")), what: "createStream");
+    ConsumerConfig cc = ConsumerConfig.durable(name: "c");
+    cc.setAckWait(wait: secs(n: 1i64));
+    ConsumerInfo info = must(r: writer.createConsumer(stream: "C", config: cc), what: "createConsumer");
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    _ = config.setPing(interval: ms(n: 100i64), outstanding: 2);
+    _ = config.setConnectTimeout(timeout: ms(n: 300i64));
+    Connection conn = connectWith(config: config, what: "cut");
+    Client client = conn.client();
+    Events events = client.events();
+    JetStream js = JetStream.of(client: copy client);
+    OrderedMessages ordered = must(r: js.ordered(stream: "C", subject: ""), what: "ordered");
+    Messages all = must(r: js.consumer(stream: "C", name: "c").messages(), what: "messages");
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    uint64 at = 0ui64;
+    int32 round = 0;
+    while (round < 3) {
+        fill(js: writer, subject: "c.x", count: 10);
+        int32 n = readOrdered(all: ordered, from: at + 1ui64, count: 10);
+        failed = failed + check(ok: n == 10, what: "ordered before the connection is lost: ${n} of 10, round ${round}");
+        server.freeze();
+        DynamicArray<PendingAck> waiting = DynamicArray.empty();
+        int32 i = 0;
+        while (i < 40) { waiting.add(item: must(r: writer.startPublish(subject: "c.x", headers: none, options: plain, data: "f".bytes()), what: "startPublish")); i = i + 1; }
+        string down = awaitEvent(events: events, kind: EventKind::Disconnected);
+        server.thaw();
+        isize k = 0;
+        while (k < waiting.length()) { PubAck a = must(r: waiting[k].wait(timeout: secs(n: 10i64)), what: "a publish's ack"); k = k + 1; }
+        string up = awaitEvent(events: events, kind: EventKind::Reconnected);
+        Instant from = monotonicNow();
+        n = readOrdered(all: ordered, from: at + 11ui64, count: 40);
+        int64 took = from.elapsed().asMillis();
+        failed = failed + check(ok: n == 40 && took < 4000i64, what: "ordered after the connection is lost: ${n} of 40 after ${took} ms, round ${round}");
+        at = at + 50ui64;
+        round = round + 1;
+    }
+    DynamicArray<uint8> seen = DynamicArray.empty();
+    while (seen.length() < 150) { seen.add(item: 0ui8); }
+    int32 left = 150;
+    Instant from = monotonicNow();
+    while (left > 0 && from.elapsed().asSecs() < 15i64) {
+        Optional<Delivery> got = must(r: all.next(timeout: Optional::Some(value: secs(n: 1i64))), what: "messages");
+        match (give got) {
+            case Some(value: d): {
+                _ = d.ack();
+                isize k = cast<isize>(d.sequence() - 1ui64);
+                if (seen[k] == 0ui8) { left = left - 1; seen[k] = 1ui8; }
+            }
+            case None: { }
+        };
+    }
+    failed = failed + check(ok: left == 0, what: "messages of a consumer whose connection was lost: ${left} of 150 missing");
+    conn.close();
+    return failed;
+}
+
+// The server is killed and comes back while a consumer is read, in every way of reading.
+fn int32 restarted() {
+    int32 failed = 0;
+    Server server = Server.start(config: JS_CONFIG);
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    Connection conn = connectWith(config: config, what: "restarted");
+    Client client = conn.client();
+    Events events = client.events();
+    JetStream js = JetStream.of(client: copy client);
+    StreamConfig sc = StreamConfig.make(name: "R");
+    sc.addSubject(subject: "r.>");
+    StreamInfo made = must(r: js.createStream(config: sc), what: "createStream");
+    ConsumerConfig cc = ConsumerConfig.durable(name: "c");
+    cc.setAckWait(wait: secs(n: 2i64));
+    ConsumerInfo info = must(r: js.createConsumer(stream: "R", config: cc), what: "createConsumer");
+    cc = ConsumerConfig.durable(name: "f");
+    info = must(r: js.createConsumer(stream: "R", config: cc), what: "createConsumer");
+    Messages all = must(r: js.consumer(stream: "R", name: "c").messages(), what: "messages");
+    OrderedMessages ordered = must(r: js.ordered(stream: "R", subject: ""), what: "ordered");
+    uint64 at = 0ui64;
+    int32 round = 0;
+    while (round < 3) {
+        fill(js: js, subject: "r.x", count: 100);
+        // Half is read when the server dies.
+        DynamicArray<uint8> seen = DynamicArray.empty();
+        int32 i = 0;
+        while (i < 100) { seen.add(item: 0ui8); i = i + 1; }
+        int32 left = 100;
+        Batch waiting = must(r: js.consumer(stream: "R", name: "f").fetch(count: 1000i64, wait: secs(n: 8i64)), what: "fetch");
+        int32 n = readOrdered(all: ordered, from: at + 1ui64, count: 50);
+        failed = failed + check(ok: n == 50, what: "ordered before a restart: ${n} of 50, round ${round}");
+        Instant from = monotonicNow();
+        while (left > 0 && from.elapsed().asSecs() < 15i64) {
+            Optional<Delivery> got = must(r: all.next(timeout: Optional::Some(value: secs(n: 1i64))), what: "messages");
+            match (give got) {
+                case Some(value: d): {
+                    _ = d.ack();
+                    // A server that is killed forgets the last acknowledgements, so some of an earlier round come again.
+                    if (d.sequence() <= at) { continue; }
+                    isize k = cast<isize>(d.sequence() - at - 1ui64);
+                    if (seen[k] == 0ui8) { left = left - 1; seen[k] = 1ui8; }
+                    if (left == 50) {
+                        server.kill();
+                        string down = awaitEvent(events: events, kind: EventKind::Disconnected);
+                        server.launch();
+                        string up = awaitEvent(events: events, kind: EventKind::Reconnected);
+                    }
+                }
+                case None: { }
+            };
+        }
+        int64 took = from.elapsed().asMillis();
+        failed = failed + check(ok: left == 0, what: "messages through a restart: ${left} missing after ${took} ms, round ${round}");
+        n = readOrdered(all: ordered, from: at + 51ui64, count: 50);
+        failed = failed + check(ok: n == 50, what: "ordered after a restart: ${n} of 50, round ${round}");
+        // The fetch began before the restart, and goes on after it.
+        PubAck a = must(r: js.publishText(subject: "r.x", text: "last"), what: "publish");
+        bool found = false;
+        while (true) {
+            Optional<Delivery> got = must(r: waiting.next(), what: "a fetch through a restart");
+            Delivery d = match (give got) { case Some(value: x): give x; case None: { break; } };
+            _ = d.ack();
+            if (d.sequence() == a.sequence()) { found = true; break; }
+        }
+        failed = failed + check(ok: found, what: "a fetch goes on after a restart, round ${round}");
+        n = readOrdered(all: ordered, from: a.sequence(), count: 1);
+        bool went = false;
+        while (true) {
+            Optional<Delivery> extra = must(r: all.next(timeout: Optional::Some(value: secs(n: 5i64))), what: "messages");
+            Delivery d = match (give extra) { case Some(value: x): give x; case None: { break; } };
+            _ = d.ack();
+            if (d.sequence() == a.sequence()) { went = true; break; }
+        }
+        failed = failed + check(ok: went, what: "messages goes on after a restart, round ${round}");
+        at = a.sequence();
+        round = round + 1;
+    }
+    conn.close();
+    return failed;
+}

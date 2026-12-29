@@ -1,0 +1,138 @@
+import { std::time::Duration, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::Status, nats::Subscription,
+         nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::CONSUMER_GONE, nats::wire::STREAM_GONE };
+export { Pull, Word, wordOf, unspent };
+
+// nats::wire — asking a pull consumer for messages. One subscription receives what every request of one reader brings:
+// messages, whose reply subject is where to acknowledge them, and status messages, about the requests themselves.
+
+comptime int64 ROOM = 1099511627776i64;
+
+// What a status message says.
+type enum Word {
+    // The server is there, and has nothing to give now.
+    Beat,
+    // A request is over: it had its fill, its time, or there was nothing.
+    Spent,
+    // A request is over because the next message is larger than the bytes it had left.
+    TooLarge,
+    // The server cannot serve the request now, and may in a moment.
+    Later,
+    // Nobody serves the consumer: it was deleted, or has no leader now.
+    Absent,
+    // The request will never be served.
+    Fatal(NatsError error);
+}
+
+// What a message says of the requests; None when it is a stream's message, which always has an acknowledgement subject.
+fn Optional<Word> wordOf(const ref Message m) {
+    int32 code = m.status();
+    if (code == 0) { return Optional::None; }
+    bool delivered = match (m.reply()) { case Some(value: r): r.startsWith(prefix: "$JS.ACK."); case None: false; };
+    if (delivered) { return Optional::None; }
+    string words = m.statusText().toLower();
+    if (code == 100) { return Optional::Some(value: Word::Beat); }
+    if (code == 404 || code == 408) { return Optional::Some(value: Word::Spent); }
+    if (code == 503) { return Optional::Some(value: Word::Absent); }
+    if (code == 409) {
+        if (words.contains(substring: "batch completed")) { return Optional::Some(value: Word::Spent); }
+        if (words.contains(substring: "message size exceeds")) { return Optional::Some(value: Word::TooLarge); }
+        if (words.contains(substring: "exceeded maxwaiting") || words.contains(substring: "leadership change") || words.contains(substring: "server shutdown")) { return Optional::Some(value: Word::Later); }
+    }
+    return Optional::Some(value: Word::Fatal(error: NatsError::Api(error: ApiError.make(code: code, errorCode: 0, description: copy m.statusText()))));
+}
+
+// How much of a request a status message leaves unspent: a header's number, None when it has none.
+fn Optional<int64> unspent(const ref Message m, const ref string name) {
+    Optional<string> h = m.header(name: name);
+    string t = match (give h) { case Some(value: s): give s; case None: { return Optional::None; } };
+    if (t.length() == 0 || t.length() > 18) { return Optional::None; }
+    int64 n = 0i64;
+    foreach (uint8 b in t) {
+        if (b < 48ui8 || b > 57ui8) { return Optional::None; }
+        n = n * 10i64 + cast<int64>(b - 48ui8);
+    }
+    return Optional::Some(value: n);
+}
+
+type resource Pull implements Sendable {
+    Api api;
+    Client nc;
+    Subscription sub;
+    string stream;
+    string consumer;
+    string subject;
+    string inbox;
+    // The connection the last request went to, by how often it was made again before; -1 for none.
+    int64 epoch = -1i64;
+
+    public ctor Result<Pull, NatsError> open(Api api, string stream, string consumer) {
+        Client c = api.client();
+        string to = c.newInbox();
+        Result<Subscription, NatsError> made = c.subscribe(subject: to);
+        Subscription s = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        // What comes is what was asked for, so the requests are its limit.
+        _ = s.setLimits(messages: ROOM, bytes: ROOM);
+        return Result::Ok(value: Pull.make(api: give api, client: give c, sub: give s, stream: give stream, consumer: give consumer, inbox: give to));
+    }
+    // Have what is asked from now on brought to a new inbox, and nothing more to the one before. A request outlives the
+    // connection it went to when that is made again quickly, or was not written yet: asking twice from one inbox would then
+    // bring everything twice.
+    public fn Result<Unit, NatsError> renew() {
+        string to = this.nc.newInbox();
+        Result<Subscription, NatsError> made = this.nc.subscribe(subject: to);
+        Subscription s = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        _ = s.setLimits(messages: ROOM, bytes: ROOM);
+        this.sub = give s; this.inbox = give to;
+        return Result::Ok(value: Unit::Unit);
+    }
+    ctor make(Api api, Client client, Subscription sub, string stream, string consumer, string inbox) {
+        this.subject = api.subject(verb: "CONSUMER.MSG.NEXT.".concat(other: stream).concat(other: ".").concat(other: consumer));
+        this.api = give api; this.nc = give client; this.sub = give sub; this.stream = give stream; this.consumer = give consumer; this.inbox = give inbox;
+    }
+
+    // Ask for messages: up to `messages`, and `bytes` of them unless it is 0. The request lives for `expires`, or with
+    // `noWait` only for what there is now. `heartbeat` zero is none. A request belongs to the connection it went to, so ask
+    // only when there is one (`isUp`), and again once it is another (`lost`).
+    public fn Result<Unit, NatsError> ask(int64 messages, int64 bytes, Duration expires, Duration heartbeat, bool noWait) {
+        JsonObject o = JsonObject.make();
+        o.number(name: "batch", value: messages);
+        o.numberIf(name: "max_bytes", value: bytes);
+        o.numberIf(name: "expires", value: expires.asNanos());
+        o.numberIf(name: "idle_heartbeat", value: heartbeat.asNanos());
+        o.flagIf(name: "no_wait", value: noWait);
+        string body = give o.finish();
+        this.epoch = this.nc.stats().reconnects;
+        return this.nc.publishWith(subject: this.subject, headers: Headers.empty(), reply: Optional::Some(value: copy this.inbox), data: body.bytes());
+    }
+
+    // The next message of any kind; None when there is none in time, or when the connection was made again meanwhile.
+    public fn Result<Optional<Message>, NatsError> take(Duration timeout) { return this.sub.step(timeout: timeout); }
+    // How many messages wait to be taken.
+    public fn int64 held() { return this.sub.pending(); }
+
+    // Whether no request stands: none was made, or the connection it went to is gone and the server forgot it.
+    public fn bool lost() { return this.nc.stats().reconnects > this.epoch; }
+    public const fn bool wasAsked() { return this.epoch >= 0i64; }
+    public fn bool isUp() { return this.nc.status() == Status::Connected; }
+
+    // Whether the server knows the consumer: its refusal when it does not, None when it does or cannot be asked now.
+    public fn Optional<NatsError> gone(Duration limit) {
+        return match (this.known(limit: limit)) {
+            case Ok(value: u): Optional::None;
+            case Err(error: e): {
+                int32 why = e.apiCode();
+                if (why == CONSUMER_GONE || why == STREAM_GONE) { return Optional::Some(value: give e); }
+                := Optional::None;
+            }
+        };
+    }
+
+    // `Ok` when the consumer answers for itself.
+    public fn Result<Unit, NatsError> known(Duration limit) {
+        Result<Fields, NatsError> asked = this.api.callWithin(verb: "CONSUMER.INFO.".concat(other: this.stream).concat(other: ".").concat(other: this.consumer), body: "", limit: limit);
+        return match (give asked) { case Ok(value: f): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // Take no more. What was received can still be taken, and then the end.
+    public fn void stop() { this.sub.unsubscribe(); }
+}

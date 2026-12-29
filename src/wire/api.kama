@@ -1,0 +1,69 @@
+import { std::time::Duration, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::wire::Fields };
+export { Api, apiFailure, checkName, JS_OFF, CONSUMER_GONE, STREAM_GONE, NO_MESSAGE };
+
+// JetStream's own numbers for what this package acts on.
+comptime int32 JS_OFF = 10076;
+comptime int32 CONSUMER_GONE = 10014;
+comptime int32 STREAM_GONE = 10059;
+comptime int32 NO_MESSAGE = 10037;
+
+// nats::wire — JetStream's API: JSON requests to subjects under a prefix, each answered with JSON that has an `error` in
+// it or has not.
+type resource Api implements Sendable, Copyable<This>(bare: give) {
+    Client nc;
+    string root;
+    Duration span;
+
+    // `prefix` with its last dot: "$JS.API.".
+    public ctor make(Client client, string prefix, Duration limit) { this.nc = give client; this.root = give prefix; this.span = limit; }
+    public ctor copy(ref Api source) { this.nc = copy source.nc; this.root = copy source.root; this.span = source.span; }
+
+    public fn Client client() { return copy this.nc; }
+    public const fn Duration limit() { return this.span; }
+    public fn void setLimit(Duration limit) { this.span = limit; }
+    public const fn string subject(const ref string verb) { return this.root.concat(other: verb); }
+
+    // Ask, and have the answer's fields. A refusal is `Api`; so is having nobody to ask, for JetStream itself says it in
+    // the same words when an account has not got it.
+    public fn Result<Fields, NatsError> call(const ref string verb, const ref string body) { return this.callWithin(verb: verb, body: body, limit: this.span); }
+    public fn Result<Fields, NatsError> callWithin(const ref string verb, const ref string body, Duration limit) {
+        Result<Message, NatsError> asked = this.nc.requestText(subject: this.subject(verb: verb), text: body, timeout: limit);
+        Message m = match (give asked) {
+            case Ok(value: x): give x;
+            case Err(error: e): {
+                bool nobody = match (e) { case NoResponders: true; case _: false; };
+                if (nobody) { return Result::Err(error: NatsError::Api(error: ApiError.make(code: 503, errorCode: JS_OFF, description: "JetStream is not enabled, or has no leader"))); }
+                return Result::Err(error: give e);
+            }
+        };
+        Result<Fields, NatsError> parsed = Fields.parse(bytes: m.data());
+        Fields f = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Optional<NatsError> wrong = apiFailure(answer: f);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return Result::Ok(value: give f);
+    }
+
+    // Ask, and do not wait to hear: for a clean-up that the server would do by itself in time.
+    public fn void tell(const ref string verb, const ref string body) {
+        Headers none = Headers.empty();
+        _ = this.nc.startRequest(subject: this.subject(verb: verb), headers: none, data: body.bytes());
+    }
+}
+
+// JetStream's own error in an answer, when it has one.
+fn Optional<NatsError> apiFailure(const ref Fields answer) {
+    if (!answer.has(name: "error")) { return Optional::None; }
+    Fields e = answer.inner(name: "error");
+    return Optional::Some(value: NatsError::Api(error: ApiError.make(code: e.small(name: "code"), errorCode: e.small(name: "err_code"), description: e.text(name: "description"))));
+}
+
+// A stream's, a consumer's or a bucket's name is one token of a subject, and a file's name on the server.
+fn Optional<NatsError> checkName(const ref string what, const ref string name) {
+    bool bad = name.length() == 0;
+    foreach (uint8 b in name) {
+        // Blanks and control characters; . * > / and the backslash.
+        if (b <= 32ui8 || b == 127ui8 || b == 46ui8 || b == 42ui8 || b == 62ui8 || b == 47ui8 || b == 92ui8) { bad = true; }
+    }
+    if (!bad) { return Optional::None; }
+    return Optional::Some(value: NatsError::Usage(detail: what.concat(other: " cannot be named \"").concat(other: name).concat(other: "\": a name is not empty, and has no blanks and none of . * > / \\")));
+}

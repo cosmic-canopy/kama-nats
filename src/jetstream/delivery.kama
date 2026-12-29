@@ -1,0 +1,123 @@
+import { std::collections::ConstView, std::time::Duration, std::time::Timestamp, nats::NatsError, nats::Client, nats::Message, nats::Headers };
+export { Delivery };
+
+// A message from a stream, as a consumer delivered it: the message, its place in the stream, and how to acknowledge it.
+// Unless the consumer's policy is AckPolicy::None, a message that is not acknowledged in the consumer's ack wait is
+// delivered again, to whoever asks then: do the work first, then `ack`.
+type resource Delivery implements Sendable {
+    Message m;
+    Client nc;
+    string ackTo;
+    // Where the names start in `ackTo`: after "$JS.ACK.", and after a domain and an account when it has them.
+    isize names;
+    int64 times;
+    uint64 inStream;
+    uint64 inConsumer;
+    int64 at;
+    int64 left;
+    bool settled = false;
+
+    // `Protocol` when the message's reply subject is not one that acknowledges.
+    public ctor Result<Delivery, NatsError> read(Message message, Client client) {
+        Optional<string> r = message.reply();
+        string to = match (give r) { case Some(value: s): give s; case None: ""; };
+        // $JS.ACK.<stream>.<consumer>.<times>.<stream seq>.<consumer seq>.<time>.<pending>, or with <domain>.<account>
+        // before the stream and, it may be, a token at the end.
+        isize dots = 0;
+        foreach (uint8 b in to) { if (b == 46ui8) { dots = dots + 1; } }
+        if (!to.startsWith(prefix: "$JS.ACK.") || (dots != 8 && dots < 10)) { return Result::Err(error: NatsError::Protocol(detail: "a stream's message has no acknowledgement subject")); }
+        isize first = 2;
+        if (dots >= 10) { first = 4; }
+        isize names = tokenAt(s: to, index: first);
+        Delivery d = Delivery.make(message: give message, client: give client, ackTo: copy to, names: names,
+            times: number(s: to, index: first + 2), inStream: number(s: to, index: first + 3), inConsumer: number(s: to, index: first + 4),
+            at: number(s: to, index: first + 5), left: number(s: to, index: first + 6));
+        return Result::Ok(value: give d);
+    }
+    ctor make(Message message, Client client, string ackTo, isize names, uint64 times, uint64 inStream, uint64 inConsumer, uint64 at, uint64 left) {
+        this.m = give message; this.nc = give client; this.ackTo = give ackTo; this.names = names;
+        this.times = wide(n: times); this.inStream = inStream; this.inConsumer = inConsumer; this.at = wide(n: at); this.left = wide(n: left);
+    }
+
+    public const fn const ref Message message() { return this.m; }
+    // The message alone, once it needs no acknowledging any more.
+    public give fn Message intoMessage() { return give this.m; }
+    public const fn const ref string subject() { return this.m.subject(); }
+    public const fn ConstView<uint8> data() { return this.m.data(); }
+    public const fn Result<string, NatsError> text() { return this.m.text(); }
+    public const fn const ref Headers headers() { return this.m.headers(); }
+    public const fn Optional<string> header(const ref string name) { return this.m.header(name: name); }
+
+    // Its place in the stream.
+    public const fn uint64 sequence() { return this.inStream; }
+    // Which of the consumer's deliveries it is, and which delivery of this message: 1 the first time.
+    public const fn uint64 consumerSequence() { return this.inConsumer; }
+    public const fn int64 deliveries() { return this.times; }
+    // How many messages were still to come for this consumer when it was sent.
+    public const fn int64 pending() { return this.left; }
+    // When the stream took it.
+    public const fn Timestamp time() { return Timestamp.fromUnixNanos(n: this.at); }
+    public const fn string stream() { return tokenFrom(s: this.ackTo, at: this.names); }
+    public const fn string consumer() { return tokenFrom(s: this.ackTo, at: this.names + tokenFrom(s: this.ackTo, at: this.names).length() + 1); }
+
+    // Done: do not deliver it again. The acknowledgement goes out with whatever is published, and nothing says it arrived;
+    // when that matters, `ackSync` waits until the server has it.
+    //
+    // A message is settled once: after `ack`, `nak` or `term`, another of them is `Usage`.
+    public fn Result<Unit, NatsError> ack() { return this.settle(word: "+ACK"); }
+    public fn Result<Unit, NatsError> ackSync(Duration timeout) {
+        if (this.settled) { return twice(); }
+        Result<Message, NatsError> heard = this.nc.requestText(subject: this.ackTo, text: "+ACK", timeout: timeout);
+        match (give heard) { case Ok(value: x): { this.settled = true; } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Unit::Unit);
+    }
+    // Not done: deliver it again, now or after a while.
+    public fn Result<Unit, NatsError> nak() { return this.settle(word: "-NAK"); }
+    public fn Result<Unit, NatsError> nakAfter(Duration delay) {
+        int64 n = delay.asNanos();
+        if (n <= 0i64) { return this.nak(); }
+        return this.settle(word: "-NAK {\"delay\": ${n}}");
+    }
+    // Never to be done: do not deliver it again, whatever is left of its deliveries. The reason is in the advisory the
+    // server publishes.
+    public fn Result<Unit, NatsError> term() { return this.settle(word: "+TERM"); }
+    public fn Result<Unit, NatsError> termWith(const ref string reason) { return this.settle(word: "+TERM ".concat(other: reason)); }
+    // Still at it: start the ack wait again. As often as need be.
+    public fn Result<Unit, NatsError> inProgress() {
+        if (this.settled) { return twice(); }
+        return this.nc.publishText(subject: this.ackTo, text: "+WPI");
+    }
+    public const fn bool isSettled() { return this.settled; }
+
+    fn Result<Unit, NatsError> settle(const ref string word) {
+        if (this.settled) { return twice(); }
+        Result<Unit, NatsError> sent = this.nc.publishText(subject: this.ackTo, text: word);
+        match (sent) { case Ok(value: u): { this.settled = true; } case Err(error: e): { } };
+        return give sent;
+    }
+}
+
+fn Result<Unit, NatsError> twice() { return Result::Err(error: NatsError::Usage(detail: "the message has been acknowledged already")); }
+
+fn int64 wide(uint64 n) { return truncate<int64>(n); }
+
+// Where the token `index`, counted from 0, starts.
+fn isize tokenAt(const ref string s, isize index) {
+    isize i = 0;
+    isize seen = 0;
+    while (i < s.length() && seen < index) { if (s[i] == 46ui8) { seen = seen + 1; } i = i + 1; }
+    return i;
+}
+fn string tokenFrom(const ref string s, isize at) {
+    isize end = at;
+    while (end < s.length() && s[end] != 46ui8) { end = end + 1; }
+    return s.substring(start: at, end: end);
+}
+// A token's digits, up to 18 of them.
+fn uint64 number(const ref string s, isize index) {
+    isize i = tokenAt(s: s, index: index);
+    isize stop = i + 19;
+    uint64 n = 0ui64;
+    while (i < s.length() && i < stop && s[i] >= 48ui8 && s[i] <= 57ui8) { n = n * 10ui64 + cast<uint64>(s[i] - 48ui8); i = i + 1; }
+    return n;
+}

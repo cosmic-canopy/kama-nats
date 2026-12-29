@@ -1,0 +1,160 @@
+import { std::collections::DynamicArray, std::fs::readFile, std::io::IoError, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Message, nats::NatsError, nats::TlsSettings, nats::TlsVerify, nats::EventKind, nats::Events,
+         check, same, ms, secs, freePort, Server, configFor, connectWith, subscribeTo, heard, failureOf, certDir, awaitEvent };
+export { tlsTests, tlsClusterTests };
+
+fn string cert(string name) { return certDir().concat(other: "/").concat(other: name); }
+fn string tlsBlock(string name, string more) {
+    string c = cert(name: name.concat(other: ".crt"));
+    string k = cert(name: name.concat(other: ".key"));
+    return "tls { cert_file: \"${c}\", key_file: \"${k}\", timeout: 5, ${more} }\n";
+}
+fn TlsSettings trusting() { TlsSettings t = TlsSettings.required(); t.setTrustFile(path: cert(name: "ca.crt")); return give t; }
+fn string failureWith(const ref string url, const ref TlsSettings tls) { Config c = configFor(url: url); c.setTls(settings: copy tls); return failureOf(config: c); }
+fn string byName(const ref Server s) { uint16 p = s.port(); return "tls://localhost:${p}"; }
+
+fn DynamicArray<uint8> contents(string name) {
+    Result<DynamicArray<uint8>, IoError> r = readFile(path: cert(name: give name));
+    return match (give r) { case Ok(value: b): give b; case Err(error: e): { panic(msg: "cannot read a certificate"); } };
+}
+
+fn int32 tlsTests() {
+    int32 failed = 0;
+    failed = failed + ordinary();
+    failed = failed + first();
+    failed = failed + clientCertificates();
+    failed = failed + mismatches();
+    return failed;
+}
+
+fn int32 ordinary() {
+    Server server = Server.start(config: tlsBlock(name: "server", more: ""));
+    TlsSettings trust = trusting();
+    int32 failed = same(got: failureWith(url: server.url(), tls: trust), want: "connected", what: "TLS by address");
+    failed = failed + same(got: failureWith(url: byName(s: server), tls: trust), want: "connected", what: "TLS by name");
+    TlsSettings pem = TlsSettings.required();
+    pem.setTrustPem(pem: contents(name: "ca.crt"));
+    failed = failed + same(got: failureWith(url: byName(s: server), tls: pem), want: "connected", what: "a CA from memory");
+    // nats:// becomes TLS when the server requires it, and then the system's roots do not know this CA.
+    Config plain = configFor(url: server.url());
+    string words = failureOf(config: plain);
+    failed = failed + check(ok: words.contains(substring: "the TLS handshake failed: certificate verify failed"), what: "a CA nobody told of: ${words}");
+    TlsSettings other = TlsSettings.required();
+    other.setTrustFile(path: cert(name: "other-ca.crt"));
+    failed = failed + check(ok: failureWith(url: byName(s: server), tls: other).contains(substring: "certificate verify failed"), what: "another CA");
+    TlsSettings missing = TlsSettings.required();
+    missing.setTrustFile(path: "/nowhere/ca.crt");
+    failed = failed + check(ok: failureWith(url: byName(s: server), tls: missing).contains(substring: "the trusted certificates \"/nowhere/ca.crt\" cannot be used"), what: "a CA file that is not there");
+    TlsSettings named = trusting();
+    named.setServerName(name: "elsewhere.example");
+    failed = failed + check(ok: failureWith(url: server.url(), tls: named).contains(substring: "certificate verify failed"), what: "a name the certificate does not have");
+    named.setVerify(mode: TlsVerify::Chain);
+    failed = failed + same(got: failureWith(url: server.url(), tls: named), want: "connected", what: "TlsVerify::Chain does not check the name");
+    // Messages of every size, records apart, and a restart.
+    Config config = configFor(url: byName(s: server));
+    config.setTls(settings: copy trust);
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    Connection conn = connectWith(config: config, what: "TLS");
+    Client c = conn.client();
+    Events events = c.events();
+    Subscription sub = subscribeTo(client: c, subject: "t");
+    _ = sub.setLimits(messages: 100000i64, bytes: 1000000000i64);
+    DynamicArray<uint8> body = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 900000) { body.add(item: cast<uint8>(i % 251)); i = i + 1; }
+    int64 want = 0i64;
+    isize size = 1;
+    while (size < 900000) { _ = c.publish(subject: "t", data: body.slice(from: 0, count: size)); want = want + cast<int64>(size); size = size * 3; }
+    i = 0;
+    while (i < 20) { _ = c.publish(subject: "t", data: body.view()); want = want + 900000i64; i = i + 1; }
+    int64 got = 0i64;
+    bool right = true;
+    while (got < want) {
+        Result<Optional<Message>, NatsError> r = sub.next(timeout: Optional::Some(value: secs(n: 5i64)));
+        Optional<Message> o = match (give r) { case Ok(value: x): give x; case Err(error: e): Optional::None; };
+        Message m = match (give o) { case Some(value: x): give x; case None: { break; } };
+        isize last = m.data().length() - 1;
+        if (m.data()[last] != cast<uint8>(last % 251)) { right = false; }
+        got = got + cast<int64>(m.data().length());
+    }
+    failed = failed + check(ok: got == want && right, what: "messages of every size over TLS: ${got} of ${want} bytes");
+    server.kill();
+    server.launch();
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Reconnected) != "-", what: "TLS again after a restart");
+    _ = c.publishText(subject: "t", text: "again");
+    failed = failed + same(got: heard(sub: sub, wait: secs(n: 5i64)), want: "again", what: "and it carries messages");
+    return failed;
+}
+
+fn int32 first() {
+    Server server = Server.start(config: tlsBlock(name: "server", more: "handshake_first: true"));
+    TlsSettings tls = trusting();
+    tls.setFirst(on: true);
+    int32 failed = same(got: failureWith(url: server.url(), tls: tls), want: "connected", what: "the handshake first");
+    Config wrong = configFor(url: server.url());
+    wrong.setTls(settings: trusting());
+    _ = wrong.setConnectTimeout(timeout: ms(n: 500i64));
+    return failed + check(ok: failureOf(config: wrong).startsWith(prefix: "could not connect: "), what: "and not so to a server that wants it first");
+}
+
+fn int32 clientCertificates() {
+    string ca = cert(name: "ca.crt");
+    Server server = Server.start(config: tlsBlock(name: "server", more: "ca_file: \"${ca}\", verify: true"));
+    TlsSettings none = trusting();
+    string words = failureWith(url: server.url(), tls: none);
+    int32 failed = check(ok: words.startsWith(prefix: "could not connect: ") && words != "connected", what: "no certificate for a server that verifies: ${words}");
+    TlsSettings files = trusting();
+    files.setIdentityFiles(certificate: cert(name: "client.crt"), key: cert(name: "client.key"), password: "");
+    failed = failed + same(got: failureWith(url: server.url(), tls: files), want: "connected", what: "a client certificate");
+    TlsSettings locked = trusting();
+    locked.setIdentityFiles(certificate: cert(name: "client.crt"), key: cert(name: "client-enc.key"), password: "kn_client_key_pw");
+    failed = failed + same(got: failureWith(url: server.url(), tls: locked), want: "connected", what: "a client certificate with an encrypted key");
+    TlsSettings memory = trusting();
+    memory.setIdentityPem(certificate: contents(name: "client.crt"), key: contents(name: "client.key"), password: "");
+    failed = failed + same(got: failureWith(url: server.url(), tls: memory), want: "connected", what: "a client certificate from memory");
+    TlsSettings stranger = trusting();
+    stranger.setIdentityFiles(certificate: cert(name: "other-client.crt"), key: cert(name: "other-client.key"), password: "");
+    failed = failed + check(ok: failureWith(url: server.url(), tls: stranger) != "connected", what: "a client certificate of another CA");
+    return failed;
+}
+
+fn int32 mismatches() {
+    Server plain = Server.start(config: "");
+    int32 failed = check(ok: failureWith(url: plain.url(), tls: trusting()).endsWith(suffix: "TLS was asked for, and this server does not offer it"), what: "TLS asked of a server without");
+    Server wrong = Server.start(config: tlsBlock(name: "wronghost", more: ""));
+    failed = failed + check(ok: failureWith(url: byName(s: wrong), tls: trusting()).contains(substring: "certificate verify failed"), what: "a certificate for another host");
+    TlsSettings blind = TlsSettings.required();
+    blind.setVerify(mode: TlsVerify::None);
+    return failed + same(got: failureWith(url: byName(s: wrong), tls: blind), want: "connected", what: "TlsVerify::None checks nothing");
+}
+
+// Nothing here asks for TLS: a nats:// address, and a server that requires it, whose certificate the system trusts
+// (tools/test-integration.sh names this CA in SSL_CERT_FILE for this group). The other server of its cluster offers none,
+// and the connection must not go there in the clear when the first one is gone.
+fn int32 tlsClusterTests() {
+    uint16 ra = freePort();
+    uint16 rb = freePort();
+    string routes = "routes: [\"nats://127.0.0.1:${ra}\", \"nats://127.0.0.1:${rb}\"] }\n";
+    Server safe = Server.start(config: tlsBlock(name: "server", more: "").concat(other: "cluster { name: test, listen: \"127.0.0.1:${ra}\", ").concat(other: routes));
+    Server open = Server.start(config: "cluster { name: test, listen: \"127.0.0.1:${rb}\", ".concat(other: routes));
+    Config config = configFor(url: safe.url());
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    Connection conn = connectWith(config: config, what: "TLS by the system's trust");
+    Client c = conn.client();
+    Events events = c.events();
+    Instant from = monotonicNow();
+    while (c.serverInfo().connectUrls().length() < 2 && from.elapsed().asMillis() < 10000i64) { sleep(d: ms(n: 50i64)); }
+    int32 failed = check(ok: c.serverInfo().connectUrls().length() == 2, what: "a server tells of the other");
+    safe.kill();
+    string refused = "";
+    from = monotonicNow();
+    while (refused.length() == 0 && from.elapsed().asMillis() < 5000i64) {
+        string words = awaitEvent(events: events, kind: EventKind::ConnectFailed);
+        if (words.contains(substring: open.address())) { refused = copy words; }
+    }
+    failed = failed + check(ok: refused.endsWith(suffix: "TLS was asked for, and this server does not offer it"), what: "a server learnt over TLS is not used without: ${refused}");
+    safe.launch();
+    failed = failed + same(got: awaitEvent(events: events, kind: EventKind::Reconnected), want: "reconnected to ".concat(other: safe.address()), what: "the first is used again");
+    conn.close();
+    return failed;
+}

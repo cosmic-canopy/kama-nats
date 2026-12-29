@@ -1,0 +1,69 @@
+import { std::collections::DynamicArray };
+export { ServerInfo };
+
+// What a server says about itself in INFO, when a connection opens and again whenever it changes. A key it leaves out
+// keeps the value below, so an older server reads too; a key this client does not know is skipped.
+@generate(Deserializable)
+type resource ServerInfo implements Sendable, Copyable<This>(bare: give) {
+    @field(name: "server_id", default) string idText = "";
+    @field(name: "server_name", default) string nameText = "";
+    @field(name: "version", default) string versionText = "";
+    @field(name: "cluster", default) string clusterText = "";
+    @field(name: "domain", default) string domainText = "";
+    @field(name: "proto", default) int32 protocolNumber = 0;
+    @field(name: "headers", default) bool takesHeaders = false;
+    @field(name: "auth_required", default) bool wantsAuth = false;
+    @field(name: "tls_required", default) bool needsTls = false;
+    @field(name: "tls_verify", default) bool verifiesClient = false;
+    @field(name: "tls_available", default) bool offersTls = false;
+    @field(name: "max_payload", default) int64 payloadLimit = 1048576i64;
+    @field(name: "jetstream", default) bool hasJetStream = false;
+    @field(name: "client_id", default) uint64 clientNumber = 0ui64;
+    @field(name: "client_ip", default) string clientAddress = "";
+    @field(name: "nonce", default) string challenge = "";
+    @field(name: "connect_urls") Optional<DynamicArray<string>> others = Optional::None;
+    @field(name: "ldm", default) bool leaving = false;
+
+    public ctor none() { }
+    public ctor copy(ref ServerInfo source) {
+        this.idText = copy source.idText; this.nameText = copy source.nameText; this.versionText = copy source.versionText;
+        this.clusterText = copy source.clusterText; this.domainText = copy source.domainText;
+        this.protocolNumber = source.protocolNumber; this.takesHeaders = source.takesHeaders; this.wantsAuth = source.wantsAuth;
+        this.needsTls = source.needsTls; this.verifiesClient = source.verifiesClient; this.offersTls = source.offersTls;
+        this.payloadLimit = source.payloadLimit; this.hasJetStream = source.hasJetStream; this.clientNumber = source.clientNumber;
+        this.clientAddress = copy source.clientAddress; this.challenge = copy source.challenge; this.others = copy source.others;
+        this.leaving = source.leaving;
+    }
+
+    // The server's own id, new each time it starts, and the name it was given.
+    public const fn const ref string id() { return this.idText; }
+    public const fn const ref string name() { return this.nameText; }
+    // "2.15.4".
+    public const fn const ref string version() { return this.versionText; }
+    // Its cluster and JetStream domain; "" for none.
+    public const fn const ref string cluster() { return this.clusterText; }
+    public const fn const ref string domain() { return this.domainText; }
+    // The largest message it takes, headers and payload together.
+    public const fn int64 maxPayload() { return this.payloadLimit; }
+    // Whether it takes headers, which requests rely on to learn at once that nobody answers.
+    public const fn bool headers() { return this.takesHeaders; }
+    public const fn bool authRequired() { return this.wantsAuth; }
+    public const fn bool tlsRequired() { return this.needsTls; }
+    public const fn bool tlsAvailable() { return this.offersTls; }
+    // Whether it verifies a certificate the client sends.
+    public const fn bool tlsVerify() { return this.verifiesClient; }
+    public const fn bool jetStream() { return this.hasJetStream; }
+    // The number it gave this connection, and the address it sees it come from.
+    public const fn uint64 clientId() { return this.clientNumber; }
+    public const fn const ref string clientIp() { return this.clientAddress; }
+    // Whether it is about to stop, and asks its clients to go elsewhere.
+    public const fn bool lameDuck() { return this.leaving; }
+    // The cluster's servers a client can connect to, as host:port.
+    public const fn DynamicArray<string> connectUrls() {
+        return match (this.others) { case Some(value: u): copy u; case None: DynamicArray.empty(); };
+    }
+
+    // The bytes to sign; "" when it asks for no signature.
+    const fn const ref string nonce() { return this.challenge; }
+    friend nats::wire::nonceOf[nonce];
+}

@@ -1,0 +1,454 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::base64::decode as unbase64, std::encoding::base64::DecodeError, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error, std::time::Duration, std::time::sleep,
+         std::time::Timestamp, std::time::TimeError, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::PendingReply, nats::Nuid,
+         nats::readHeaders, nats::checkPattern, nats::checkSubject,
+         nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::Deadline, nats::wire::checkName, nats::wire::NO_MESSAGE, nats::wire::STREAM_GONE, nats::wire::CONSUMER_GONE,
+         StreamConfig, StreamInfo, ConsumerConfig, ConsumerInfo, AckPolicy, Deliver, Consumer, OrderedMessages, PubAck, PublishOptions, PendingAck };
+export { JetStream, StoredMessage, AccountInfo, Purge };
+
+// nats::jetstream — streams: messages that the server keeps, and consumers that read them at their own pace and
+// acknowledge them.
+//
+//     JetStream js = JetStream.of(client: conn.client());
+//     StreamConfig orders = StreamConfig.make(name: "ORDERS");
+//     orders.addSubject(subject: "orders.>");
+//     … js.createOrUpdateStream(config: orders) … js.publishText(subject: "orders.new", text: "42") …
+//
+// It is a client with a place to ask: copy it, and give one to each isolate.
+type resource JetStream implements Sendable, Copyable<This>(bare: give) {
+    Client nc;
+    Api api;
+    Duration span;
+
+    // The account's own JetStream. Each call waits 5 s for its answer (`setTimeout`).
+    public ctor of(Client client) { this.span = Duration.fromSecs(s: 5i64); this.api = Api.make(client: copy client, prefix: "$JS.API.", limit: this.span); this.nc = give client; }
+    // The JetStream of a domain: a leaf node's, or the hub's from a leaf.
+    public ctor Result<JetStream, NatsError> inDomain(Client client, string domain) {
+        Optional<NatsError> wrong = checkName(what: "a domain", name: domain);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return JetStream.withPrefix(client: give client, prefix: "$JS.".concat(other: domain).concat(other: ".API"));
+    }
+    // Another account's, imported with a prefix of its own in place of `$JS.API`.
+    public ctor Result<JetStream, NatsError> withPrefix(Client client, string prefix) {
+        Optional<NatsError> wrong = checkSubject(s: prefix);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return Result::Ok(value: JetStream.under(client: give client, prefix: prefix.concat(other: ".")));
+    }
+    ctor under(Client client, string prefix) { this.span = Duration.fromSecs(s: 5i64); this.api = Api.make(client: copy client, prefix: give prefix, limit: this.span); this.nc = give client; }
+    public ctor copy(ref JetStream source) { this.nc = copy source.nc; this.api = copy source.api; this.span = source.span; }
+
+    public fn Result<Unit, NatsError> setTimeout(Duration limit) {
+        if (limit.asNanos() <= 0i64) { return Result::Err(error: NatsError::Usage(detail: "a call must wait longer than nothing for its answer")); }
+        this.span = limit; this.api.setLimit(limit: limit);
+        return Result::Ok(value: Unit::Unit);
+    }
+    public const fn Duration timeout() { return this.span; }
+    // The connection it asks over.
+    public fn Client client() { return copy this.nc; }
+
+    // What a subject starts with to reach a stream of another domain: that domain's API carries it there. Nothing for the
+    // account's own.
+    const fn string writePrefix() { string p = this.api.subject(verb: ""); if (p == "$JS.API.") { return ""; } return give p; }
+    friend nats::kv::Bucket::over[writePrefix];
+
+    // ---- Publish ----
+
+    // Publish a message, and wait until a stream has kept it. `NoResponders` when no stream takes the subject; `Timeout` when
+    // no answer came, and then it may have been kept: with an id (`PublishOptions.setId`) it can be published again safely.
+    public fn Result<PubAck, NatsError> publish(const ref string subject, ConstView<uint8> data) {
+        Headers none = Headers.empty();
+        PublishOptions plain = PublishOptions.make();
+        return this.publishWith(subject: subject, headers: none, options: plain, data: data);
+    }
+    public fn Result<PubAck, NatsError> publishText(const ref string subject, const ref string text) { return this.publish(subject: subject, data: text.bytes()); }
+    public fn Result<PubAck, NatsError> publishWith(const ref string subject, const ref Headers headers, const ref PublishOptions options, ConstView<uint8> data) {
+        Deadline until = Deadline.after(span: this.span);
+        int32 left = options.tryCount();
+        while (true) {
+            Result<PendingAck, NatsError> sent = this.startPublish(subject: subject, headers: headers, options: options, data: data);
+            PendingAck pending = match (give sent) { case Ok(value: p): give p; case Err(error: e): { return Result::Err(error: give e); } };
+            Result<PubAck, NatsError> got = pending.wait(timeout: until.remaining());
+            left = left - 1;
+            bool nobody = match (got) { case Ok(value: a): false; case Err(error: e): match (e) { case NoResponders: true; case _: false; }; };
+            if (!nobody || left <= 0 || until.remaining().asNanos() <= options.tryWait().asNanos()) { return give got; }
+            sleep(d: options.tryWait());
+        }
+    }
+    // Publish, and go on: `PendingAck.wait` has the stream's answer, later. This is how one isolate publishes fast: send some
+    // hundreds, then wait for each. It is tried once.
+    public fn Result<PendingAck, NatsError> startPublish(const ref string subject, const ref Headers headers, const ref PublishOptions options, ConstView<uint8> data) {
+        Headers all = copy headers;
+        isize n = options.headers().length();
+        isize i = 0;
+        while (i < n) {
+            Result<Unit, NatsError> set = all.set(name: copy options.headers().nameAt(index: i), value: copy options.headers().valueAt(index: i));
+            match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+            i = i + 1;
+        }
+        Result<PendingReply, NatsError> sent = this.nc.startRequest(subject: subject, headers: all, data: data);
+        return match (give sent) { case Ok(value: r): Result::Ok(value: PendingAck.of(reply: give r)); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // ---- Streams ----
+
+    // Make a stream. One of the same name and configuration is no error; one that differs is (`Api`, 10058).
+    public fn Result<StreamInfo, NatsError> createStream(const ref StreamConfig config) { return this.sendStream(verb: "STREAM.CREATE.", config: config); }
+    // Change a stream to this configuration, the whole of it: start from `StreamInfo.config`.
+    public fn Result<StreamInfo, NatsError> updateStream(const ref StreamConfig config) { return this.sendStream(verb: "STREAM.UPDATE.", config: config); }
+    public fn Result<StreamInfo, NatsError> createOrUpdateStream(const ref StreamConfig config) {
+        Result<StreamInfo, NatsError> updated = this.updateStream(config: config);
+        bool missing = match (updated) { case Ok(value: i): false; case Err(error: e): e.apiCode() == STREAM_GONE; };
+        if (!missing) { return give updated; }
+        return this.createStream(config: config);
+    }
+    fn Result<StreamInfo, NatsError> sendStream(const ref string verb, const ref StreamConfig config) {
+        string name = config.name();
+        Optional<NatsError> wrong = checkName(what: "a stream", name: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return streamIn(got: this.api.call(verb: verb.concat(other: name), body: config.json()));
+    }
+    // A stream as the server has it now. `Api` 10059 when there is none.
+    public fn Result<StreamInfo, NatsError> streamInfo(const ref string name) { return this.askStream(name: name, body: ""); }
+    // With how many messages each subject has, for those that match `filter` (`StreamInfo.subjects`). A server gives 100,000
+    // of them at most.
+    public fn Result<StreamInfo, NatsError> streamInfoWith(const ref string name, const ref string filter) {
+        JsonObject o = JsonObject.make();
+        o.text(name: "subjects_filter", value: filter);
+        return this.askStream(name: name, body: give o.finish());
+    }
+    fn Result<StreamInfo, NatsError> askStream(const ref string name, const ref string body) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return streamIn(got: this.api.call(verb: "STREAM.INFO.".concat(other: name), body: body));
+    }
+    // Delete a stream, its messages and its consumers.
+    public fn Result<Unit, NatsError> deleteStream(const ref string name) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return done(got: this.api.call(verb: "STREAM.DELETE.".concat(other: name), body: ""));
+    }
+    // Delete messages of a stream, all of them or as `what` says, and have how many.
+    public fn Result<uint64, NatsError> purgeStream(const ref string name, const ref Purge what) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<Fields, NatsError> got = this.api.call(verb: "STREAM.PURGE.".concat(other: name), body: what.json());
+        return match (give got) { case Ok(value: f): Result::Ok(value: f.count(name: "purged")); case Err(error: e): Result::Err(error: give e); };
+    }
+    // The names of the streams; of those that keep a subject matching `subject`, unless it is "".
+    public fn Result<DynamicArray<string>, NatsError> streamNames(const ref string subject) {
+        DynamicArray<string> all = DynamicArray.empty();
+        while (true) {
+            Result<Fields, NatsError> got = this.api.call(verb: "STREAM.NAMES", body: page(offset: all.length(), subject: subject));
+            Fields f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            DynamicArray<string> some = f.texts(name: "streams");
+            if (some.length() == 0) { return Result::Ok(value: give all); }
+            foreach (const ref string s in some) { all.add(item: copy s); }
+            if (cast<int64>(all.length()) >= f.number(name: "total")) { return Result::Ok(value: give all); }
+        }
+    }
+    public fn Result<DynamicArray<StreamInfo>, NatsError> streams(const ref string subject) {
+        DynamicArray<StreamInfo> all = DynamicArray.empty();
+        while (true) {
+            Result<Fields, NatsError> got = this.api.call(verb: "STREAM.LIST", body: page(offset: all.length(), subject: subject));
+            Fields f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            DynamicArray<Fields> some = f.inners(name: "streams");
+            if (some.length() == 0) { return Result::Ok(value: give all); }
+            foreach (const ref Fields s in some) { all.add(item: StreamInfo.of(fields: copy s)); }
+            if (cast<int64>(all.length()) >= f.number(name: "total")) { return Result::Ok(value: give all); }
+        }
+    }
+    // What the account uses of JetStream, and what it may.
+    public fn Result<AccountInfo, NatsError> accountInfo() {
+        Result<Fields, NatsError> got = this.api.call(verb: "INFO", body: "");
+        return match (give got) { case Ok(value: f): Result::Ok(value: AccountInfo.of(fields: give f)); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // ---- Messages ----
+
+    // One message of a stream, by its place. `Api` 10037 when there is none.
+    public fn Result<StoredMessage, NatsError> getMessage(const ref string stream, uint64 sequence) {
+        JsonObject o = JsonObject.make();
+        o.raw(name: "seq", json: "${sequence}");
+        return this.stored(stream: stream, body: give o.finish());
+    }
+    // The last message of a subject; with wildcards, of any that matches.
+    public fn Result<StoredMessage, NatsError> getLastMessage(const ref string stream, const ref string subject) {
+        JsonObject o = JsonObject.make();
+        o.text(name: "last_by_subj", value: subject);
+        return this.stored(stream: stream, body: give o.finish());
+    }
+    // The first message at `sequence` or after whose subject matches.
+    public fn Result<StoredMessage, NatsError> getNextMessage(const ref string stream, uint64 sequence, const ref string subject) {
+        JsonObject o = JsonObject.make();
+        o.raw(name: "seq", json: "${sequence}");
+        o.text(name: "next_by_subj", value: subject);
+        return this.stored(stream: stream, body: give o.finish());
+    }
+    fn Result<StoredMessage, NatsError> stored(const ref string stream, const ref string body) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<Fields, NatsError> got = this.api.call(verb: "STREAM.MSG.GET.".concat(other: stream), body: body);
+        Fields f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        return StoredMessage.read(f: f.inner(name: "message"));
+    }
+    // The same from any replica, or from a mirror: quicker, and it may be behind what was just published. The stream must
+    // allow it (`StreamConfig.setAllowDirect`), or nobody answers.
+    public fn Result<StoredMessage, NatsError> getMessageDirect(const ref string stream, uint64 sequence) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return this.direct(verb: "DIRECT.GET.".concat(other: stream), body: "{\"seq\":${sequence}}");
+    }
+    public fn Result<StoredMessage, NatsError> getLastMessageDirect(const ref string stream, const ref string subject) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        bool wild = subject.contains(substring: "*") || subject.contains(substring: ">");
+        if (wild) {
+            // It cannot be part of the subject asked, which is where a permission may look for it.
+            JsonObject o = JsonObject.make();
+            o.text(name: "last_by_subj", value: subject);
+            string body = give o.finish();
+            return this.direct(verb: "DIRECT.GET.".concat(other: stream), body: body);
+        }
+        return this.direct(verb: "DIRECT.GET.".concat(other: stream).concat(other: ".").concat(other: subject), body: "");
+    }
+    fn Result<StoredMessage, NatsError> direct(const ref string verb, const ref string body) {
+        Result<Message, NatsError> got = this.nc.requestText(subject: this.api.subject(verb: verb), text: body, timeout: this.span);
+        Message m = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        int32 code = m.status();
+        // A stored message may have a status line of its own; an answer about none has no sequence.
+        if (code != 0 && !m.headers().has(name: "Nats-Sequence")) {
+            int32 fine = 0;
+            if (code == 404) { fine = NO_MESSAGE; }
+            return Result::Err(error: NatsError::Api(error: ApiError.make(code: code, errorCode: fine, description: copy m.statusText())));
+        }
+        return StoredMessage.direct(m: give m);
+    }
+    // Delete one message. With `erase` its bytes are overwritten on disk, which takes longer.
+    public fn Result<Unit, NatsError> deleteMessage(const ref string stream, uint64 sequence, bool erase) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        JsonObject o = JsonObject.make();
+        o.raw(name: "seq", json: "${sequence}");
+        o.flagIf(name: "no_erase", value: !erase);
+        return done(got: this.api.call(verb: "STREAM.MSG.DELETE.".concat(other: stream), body: give o.finish()));
+    }
+
+    // ---- Consumers ----
+
+    // Make a consumer. One of the same name and configuration is no error; one that differs is (`Api`, 10148).
+    public fn Result<ConsumerInfo, NatsError> createConsumer(const ref string stream, const ref ConsumerConfig config) { return this.sendConsumer(stream: stream, config: config, action: "create"); }
+    // Change one that is there.
+    public fn Result<ConsumerInfo, NatsError> updateConsumer(const ref string stream, const ref ConsumerConfig config) { return this.sendConsumer(stream: stream, config: config, action: "update"); }
+    public fn Result<ConsumerInfo, NatsError> createOrUpdateConsumer(const ref string stream, const ref ConsumerConfig config) { return this.sendConsumer(stream: stream, config: config, action: ""); }
+    fn Result<ConsumerInfo, NatsError> sendConsumer(const ref string stream, const ref ConsumerConfig config, const ref string action) {
+        ConsumerConfig c = copy config;
+        // The server would name it, and answer by a path of its own; a name of ours keeps to one.
+        if (c.name().length() == 0) { Nuid ids = Nuid.make(); c.setName(name: ids.next()); }
+        string name = c.name();
+        Optional<NatsError> wrong = bothNames(stream: stream, consumer: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        JsonObject o = JsonObject.make();
+        o.text(name: "stream_name", value: stream);
+        o.raw(name: "config", json: c.json());
+        o.textIf(name: "action", value: action);
+        return consumerIn(got: this.api.call(verb: "CONSUMER.CREATE.".concat(other: stream).concat(other: ".").concat(other: name), body: give o.finish()));
+    }
+    public fn Result<ConsumerInfo, NatsError> consumerInfo(const ref string stream, const ref string name) {
+        Optional<NatsError> wrong = bothNames(stream: stream, consumer: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return consumerIn(got: this.api.call(verb: "CONSUMER.INFO.".concat(other: stream).concat(other: ".").concat(other: name), body: ""));
+    }
+    public fn Result<Unit, NatsError> deleteConsumer(const ref string stream, const ref string name) {
+        Optional<NatsError> wrong = bothNames(stream: stream, consumer: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return done(got: this.api.call(verb: "CONSUMER.DELETE.".concat(other: stream).concat(other: ".").concat(other: name), body: ""));
+    }
+    fn void dropConsumer(const ref string stream, const ref string name) { this.api.tell(verb: "CONSUMER.DELETE.".concat(other: stream).concat(other: ".").concat(other: name), body: ""); }
+    friend OrderedMessages::leave[dropConsumer];
+    friend OrderedMessages::renew[dropConsumer];
+    // Have a consumer deliver nothing until `time`; `resumeConsumer` ends it. From nats-server 2.11.
+    public fn Result<Unit, NatsError> pauseConsumer(const ref string stream, const ref string name, Timestamp time) {
+        JsonObject o = JsonObject.make();
+        o.text(name: "pause_until", value: "${time}");
+        return this.pausing(stream: stream, name: name, body: give o.finish());
+    }
+    public fn Result<Unit, NatsError> resumeConsumer(const ref string stream, const ref string name) { return this.pausing(stream: stream, name: name, body: ""); }
+    fn Result<Unit, NatsError> pausing(const ref string stream, const ref string name, const ref string body) {
+        Optional<NatsError> wrong = bothNames(stream: stream, consumer: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return done(got: this.api.call(verb: "CONSUMER.PAUSE.".concat(other: stream).concat(other: ".").concat(other: name), body: body));
+    }
+    public fn Result<DynamicArray<string>, NatsError> consumerNames(const ref string stream) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        DynamicArray<string> all = DynamicArray.empty();
+        while (true) {
+            Result<Fields, NatsError> got = this.api.call(verb: "CONSUMER.NAMES.".concat(other: stream), body: page(offset: all.length(), subject: ""));
+            Fields f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            DynamicArray<string> some = f.texts(name: "consumers");
+            if (some.length() == 0) { return Result::Ok(value: give all); }
+            foreach (const ref string s in some) { all.add(item: copy s); }
+            if (cast<int64>(all.length()) >= f.number(name: "total")) { return Result::Ok(value: give all); }
+        }
+    }
+    public fn Result<DynamicArray<ConsumerInfo>, NatsError> consumers(const ref string stream) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        DynamicArray<ConsumerInfo> all = DynamicArray.empty();
+        while (true) {
+            Result<Fields, NatsError> got = this.api.call(verb: "CONSUMER.LIST.".concat(other: stream), body: page(offset: all.length(), subject: ""));
+            Fields f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            DynamicArray<Fields> some = f.inners(name: "consumers");
+            if (some.length() == 0) { return Result::Ok(value: give all); }
+            foreach (const ref Fields s in some) { all.add(item: ConsumerInfo.of(fields: copy s)); }
+            if (cast<int64>(all.length()) >= f.number(name: "total")) { return Result::Ok(value: give all); }
+        }
+    }
+    // A consumer to read. Nothing is asked: one that is not there says so when it is read.
+    public const fn Consumer consumer(const ref string stream, const ref string name) { return Consumer.make(api: copy this.api, stream: copy stream, name: copy name); }
+
+    // A stream's messages in order, each once, without acknowledging: from its first message on, those matching `subject`, or
+    // all of them when it is "".
+    public fn Result<OrderedMessages, NatsError> ordered(const ref string stream, const ref string subject) {
+        ConsumerConfig c = ConsumerConfig.ephemeral();
+        if (subject.length() > 0) { c.setFilter(subject: copy subject); }
+        return this.orderedWith(stream: stream, config: c);
+    }
+    // The same from where `config` says, and of what it filters. How it acknowledges and where it is kept are not its to
+    // say.
+    public fn Result<OrderedMessages, NatsError> orderedWith(const ref string stream, const ref ConsumerConfig config) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        ConsumerConfig c = copy config;
+        c.unname();
+        c.setAckPolicy(policy: AckPolicy::None);
+        c.setMaxDeliver(times: 1i64);
+        c.setMemoryStorage(on: true);
+        c.setReplicas(count: 1);
+        c.setInactiveThreshold(time: Duration.fromSecs(s: 300i64));
+        OrderedMessages all = OrderedMessages.make(js: copy this, stream: copy stream, config: give c);
+        Result<Unit, NatsError> begun = all.renew();
+        return match (give begun) { case Ok(value: u): Result::Ok(value: give all); case Err(error: e): { OrderedMessages unused = give all; := Result::Err(error: give e); } };
+    }
+}
+
+fn Optional<NatsError> bothNames(const ref string stream, const ref string consumer) {
+    Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+    bool bad = match (wrong) { case Some(value: e): true; case None: false; };
+    if (bad) { return give wrong; }
+    return checkName(what: "a consumer", name: consumer);
+}
+fn Result<StreamInfo, NatsError> streamIn(Result<Fields, NatsError> got) {
+    return match (give got) { case Ok(value: f): Result::Ok(value: StreamInfo.of(fields: give f)); case Err(error: e): Result::Err(error: give e); };
+}
+fn Result<ConsumerInfo, NatsError> consumerIn(Result<Fields, NatsError> got) {
+    return match (give got) { case Ok(value: f): Result::Ok(value: ConsumerInfo.of(fields: give f)); case Err(error: e): Result::Err(error: give e); };
+}
+fn Result<Unit, NatsError> done(Result<Fields, NatsError> got) {
+    return match (give got) { case Ok(value: f): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
+}
+fn string page(isize offset, const ref string subject) {
+    JsonObject o = JsonObject.make();
+    o.number(name: "offset", value: cast<int64>(offset));
+    o.textIf(name: "subject", value: subject);
+    return give o.finish();
+}
+
+// What to delete of a stream (`JetStream.purgeStream`).
+type resource Purge implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    public ctor all() { this.f = Fields.empty(); }
+    public ctor copy(ref Purge source) { this.f = copy source.f; }
+    // Only messages whose subject matches.
+    public fn void setFilter(string subject) { this.f.setText(name: "filter", value: subject); }
+    // Only those before this sequence; or all but this many of the last. One or the other.
+    public fn void setBefore(uint64 sequence) { this.f.unset(name: "keep"); this.f.setCount(name: "seq", value: sequence); }
+    public fn void setKeep(uint64 count) { this.f.unset(name: "seq"); this.f.setCount(name: "keep", value: count); }
+    const fn string json() { return this.f.json(); }
+    friend JetStream::purgeStream[json];
+}
+
+// A message as a stream keeps it (`JetStream.getMessage`).
+type resource StoredMessage implements Sendable, Copyable<This>(bare: give) {
+    string subjectText;
+    uint64 seq;
+    Optional<Timestamp> at;
+    Headers head;
+    DynamicArray<uint8> body;
+
+    ctor make(string subject, uint64 sequence, Optional<Timestamp> time, Headers headers, DynamicArray<uint8> data) {
+        this.subjectText = give subject; this.seq = sequence; this.at = time; this.head = give headers; this.body = give data;
+    }
+    public ctor copy(ref StoredMessage source) {
+        this.subjectText = copy source.subjectText; this.seq = source.seq; this.at = source.at; this.head = copy source.head; this.body = copy source.body;
+    }
+    // From the API's JSON, where headers and payload are base64.
+    ctor Result<StoredMessage, NatsError> read(Fields f) {
+        Result<DynamicArray<uint8>, NatsError> payload = unpacked(text: f.text(name: "data"));
+        DynamicArray<uint8> data = match (give payload) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<DynamicArray<uint8>, NatsError> packed = unpacked(text: f.text(name: "hdrs"));
+        DynamicArray<uint8> block = match (give packed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Headers headers = Headers.empty();
+        if (block.length() > 0) {
+            Result<StatusLine, NatsError> parsed = readHeaders(block: block.view(), into: headers);
+            match (give parsed) { case Ok(value: s): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        return Result::Ok(value: StoredMessage.make(subject: f.text(name: "subject"), sequence: f.count(name: "seq"), time: f.time(name: "time"), headers: give headers, data: give data));
+    }
+    // From a direct answer, which is the message itself, with where it was in headers.
+    ctor Result<StoredMessage, NatsError> direct(Message m) {
+        Headers h = copy m.headers();
+        string subject = match (h.get(name: "Nats-Subject")) { case Some(value: s): give s; case None: ""; };
+        string place = match (h.get(name: "Nats-Sequence")) { case Some(value: s): give s; case None: ""; };
+        string when = match (h.get(name: "Nats-Time-Stamp")) { case Some(value: s): give s; case None: ""; };
+        if (subject.length() == 0 || place.length() == 0) { return Result::Err(error: NatsError::Value(detail: "the answer is not a stream's message")); }
+        uint64 seq = 0ui64;
+        foreach (uint8 b in place) {
+            if (b < 48ui8 || b > 57ui8 || seq > 1844674407370955160ui64) { return Result::Err(error: NatsError::Value(detail: "the answer's sequence is not a number")); }
+            seq = seq * 10ui64 + cast<uint64>(b - 48ui8);
+        }
+        Result<Timestamp, TimeError> parsed = Timestamp.parse(text: when);
+        Optional<Timestamp> time = match (parsed) { case Ok(value: t): Optional::Some(value: t); case Err(error: e): Optional::None; };
+        _ = h.remove(name: "Nats-Stream"); _ = h.remove(name: "Nats-Subject"); _ = h.remove(name: "Nats-Sequence"); _ = h.remove(name: "Nats-Time-Stamp");
+        return Result::Ok(value: StoredMessage.make(subject: give subject, sequence: seq, time: time, headers: give h, data: give m.intoData()));
+    }
+    friend JetStream::stored[read];
+    friend JetStream::direct[direct];
+
+    public const fn const ref string subject() { return this.subjectText; }
+    public const fn uint64 sequence() { return this.seq; }
+    // When the stream took it.
+    public const fn Optional<Timestamp> time() { return this.at; }
+    public const fn const ref Headers headers() { return this.head; }
+    public const fn Optional<string> header(const ref string name) { return this.head.get(name: name); }
+    public const fn ConstView<uint8> data() { return this.body.view(); }
+    public give fn DynamicArray<uint8> intoData() { return give this.body; }
+    public const fn Result<string, NatsError> text() {
+        Result<string, Utf8Error> t = decode(bytes: this.body.view());
+        return match (give t) { case Ok(value: s): Result::Ok(value: give s); case Err(error: e): Result::Err(error: NatsError::Value(detail: "the payload is not text: ".concat(other: e.message()))); };
+    }
+}
+
+fn Result<DynamicArray<uint8>, NatsError> unpacked(const ref string text) {
+    Result<DynamicArray<uint8>, DecodeError> r = unbase64(text: text);
+    return match (give r) { case Ok(value: b): Result::Ok(value: give b); case Err(error: e): Result::Err(error: NatsError::Value(detail: "a stored message is not base64")); };
+}
+
+// What an account uses of JetStream.
+type resource AccountInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    public ctor of(Fields fields) { this.f = give fields; }
+    public ctor copy(ref AccountInfo source) { this.f = copy source.f; }
+    // Bytes in memory and on disk, reservations included; streams and consumers.
+    public const fn uint64 memory() { return this.f.count(name: "memory"); }
+    public const fn uint64 storage() { return this.f.count(name: "storage"); }
+    public const fn uint64 streams() { return this.f.count(name: "streams"); }
+    public const fn uint64 consumers() { return this.f.count(name: "consumers"); }
+    // The most it may use; -1 is without limit.
+    public const fn int64 maxMemory() { return this.f.inner(name: "limits").number(name: "max_memory"); }
+    public const fn int64 maxStorage() { return this.f.inner(name: "limits").number(name: "max_storage"); }
+    public const fn int64 maxStreams() { return this.f.inner(name: "limits").number(name: "max_streams"); }
+    public const fn int64 maxConsumers() { return this.f.inner(name: "limits").number(name: "max_consumers"); }
+    public const fn string domain() { return this.f.text(name: "domain"); }
+    // The whole report, as the server's JSON.
+    public const fn string json() { return this.f.json(); }
+}

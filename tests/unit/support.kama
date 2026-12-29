@@ -1,0 +1,29 @@
+import { core::println, std::collections::ConstView, std::collections::DynamicArray, std::encoding::utf8::decodeLossy, nats::NatsError };
+export { check, same, why, textOf, joined, words, some, failing };
+
+fn int32 check(bool ok, string what) {
+    if (!ok) { println(s: "  FAIL ${what}"); return 1; }
+    return 0;
+}
+// Two texts that must be the same, both shown when they are not.
+fn int32 same(string got, string want, string what) {
+    if (got == want) { return 0; }
+    println(s: "  FAIL ${what}: got \"${got}\", want \"${want}\"");
+    return 1;
+}
+// An error's words, or "ok".
+fn string why(Optional<NatsError> e) { return match (e) { case Some(value: x): x.message(); case None: "ok"; }; }
+// Whether there is a value; whether a call failed.
+fn bool some<T>(const ref Optional<T> o) { return match (o) { case Some(value: x): true; case None: false; }; }
+fn bool failing<T>(const ref Result<T, NatsError> r) { return match (r) { case Ok(value: x): false; case Err(error: e): true; }; }
+fn DynamicArray<string> words(const ref string text, const ref string separator) {
+    DynamicArray<string> all = DynamicArray.empty();
+    foreach (string p in text.split(separator: separator)) { all.add(item: give p); }
+    return give all;
+}
+fn string textOf(ConstView<uint8> bytes) { return decodeLossy(bytes: bytes); }
+fn string joined(const ref DynamicArray<string> all) {
+    string s = "";
+    foreach (const ref string x in all) { s = s.concat(other: x).concat(other: ","); }
+    return give s;
+}

@@ -1,0 +1,57 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error,
+         nats::NatsError, nats::Headers, nats::StatusLine };
+export { Message };
+
+// A message received. It owns everything in it, so it may be kept, sent to another isolate, or copied.
+type resource Message implements Sendable, Copyable<This>(bare: give) {
+    string subjectText;
+    string replyText;
+    Headers head;
+    StatusLine line;
+    DynamicArray<uint8> body;
+    isize wire;
+
+    public ctor make(string subject, string reply, Headers headers, StatusLine status, DynamicArray<uint8> data, isize wireSize) {
+        this.subjectText = give subject; this.replyText = give reply; this.head = give headers; this.line = give status;
+        this.body = give data; this.wire = wireSize;
+    }
+    public ctor copy(ref Message source) {
+        this.subjectText = copy source.subjectText; this.replyText = copy source.replyText; this.head = copy source.head;
+        this.line = copy source.line; this.body = copy source.body; this.wire = source.wire;
+    }
+
+    // The subject it was published to; through a wildcard subscription, the whole subject.
+    public const fn const ref string subject() { return this.subjectText; }
+    // Where its publisher wants an answer; None when it wants none.
+    public const fn Optional<string> reply() {
+        if (this.replyText.length() == 0) { return Optional::None; }
+        return Optional::Some(value: copy this.replyText);
+    }
+    // The payload.
+    public const fn ConstView<uint8> data() { return this.body.view(); }
+    // The payload as text; `Value` when it is not UTF-8.
+    public const fn Result<string, NatsError> text() {
+        Result<string, Utf8Error> t = decode(bytes: this.body.view());
+        return match (give t) {
+            case Ok(value: s): Result::Ok(value: give s);
+            case Err(error: e): Result::Err(error: NatsError::Value(detail: "the payload is not text: ".concat(other: e.message())));
+        };
+    }
+    // The payload, moved out: for a large one kept without its message.
+    public give fn DynamicArray<uint8> intoData() { return give this.body; }
+    public const fn const ref Headers headers() { return this.head; }
+    // The first value of a header.
+    public const fn Optional<string> header(const ref string name) { return this.head.get(name: name); }
+
+    // A status message's code, 0 for an ordinary message: the server (503, no responders) and JetStream (404, 408, 409,
+    // 100) answer with one, a message with no payload and its meaning in the header's first line.
+    public const fn int32 status() { return this.line.code(); }
+    // A status message's words.
+    public const fn const ref string statusText() { return this.line.text(); }
+
+    // What it counts for against a subscription's limit in bytes: its subject, reply subject, headers and payload.
+    public const fn isize size() { return this.subjectText.length() + this.replyText.length() + this.wire; }
+    // The headers and the payload alone, as the server counts them.
+    const fn isize wireSize() { return this.wire; }
+    friend nats::wire::Core::deliver[wireSize];
+}

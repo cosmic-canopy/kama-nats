@@ -1,0 +1,67 @@
+import { std::time::Duration, nats::NatsError, nats::Client, nats::wire::Api, nats::wire::Fields, nats::wire::Pull,
+         Batch, Messages, ConsumeOptions, ConsumerInfo, Delivery };
+export { Consumer };
+
+// A consumer of a stream, to read messages through (`JetStream.consumer`, `createConsumer`). It is only a name: any
+// number of these, in any number of isolates and processes, may read the same consumer, and share its messages.
+//
+//     Batch some = …consumer.fetch(count: 10, wait: Duration.fromSecs(s: 5i64));   // ten, or what comes in 5 s
+//     Messages all = …consumer.messages();                                         // every one there will be
+type resource Consumer implements Sendable, Copyable<This>(bare: give) {
+    Api api;
+    string inStream;
+    string called;
+
+    ctor make(Api api, string stream, string name) { this.api = give api; this.inStream = give stream; this.called = give name; }
+    friend JetStream::consumer[make];
+    friend JetStream::sendConsumer[make];
+    public ctor copy(ref Consumer source) { this.api = copy source.api; this.inStream = copy source.inStream; this.called = copy source.called; }
+
+    public const fn const ref string stream() { return this.inStream; }
+    public const fn const ref string name() { return this.called; }
+    // How far it has come, as the server has it now.
+    public fn Result<ConsumerInfo, NatsError> info() {
+        Result<Fields, NatsError> got = this.api.call(verb: "CONSUMER.INFO.".concat(other: this.inStream).concat(other: ".").concat(other: this.called), body: "");
+        return match (give got) { case Ok(value: f): Result::Ok(value: ConsumerInfo.of(fields: give f)); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // Up to `count` messages, each handed out as it comes, waiting `wait` in all for them.
+    public fn Result<Batch, NatsError> fetch(int64 count, Duration wait) { return this.start(count: count, bytes: 0i64, wait: wait, noWait: false); }
+    // Up to `count` messages of those there are now.
+    public fn Result<Batch, NatsError> fetchNoWait(int64 count) { return this.start(count: count, bytes: 0i64, wait: this.api.limit(), noWait: true); }
+    // As many messages as fit in `bytes`, each counted with its subjects and headers. When not even the next one does, that
+    // is an error (`Usage`).
+    public fn Result<Batch, NatsError> fetchBytes(int64 bytes, Duration wait) {
+        if (bytes < 1i64) { return Result::Err(error: NatsError::Usage(detail: "at least one byte must be asked for")); }
+        return this.start(count: 1000000i64, bytes: bytes, wait: wait, noWait: false);
+    }
+    // The next message, or None when there is none in time. To read many, `fetch` and `messages` cost much less.
+    public fn Result<Optional<Delivery>, NatsError> next(Duration timeout) {
+        Result<Batch, NatsError> started = this.fetch(count: 1i64, wait: timeout);
+        Batch one = match (give started) { case Ok(value: b): give b; case Err(error: e): { return Result::Err(error: give e); } };
+        return one.next();
+    }
+
+    // Every message, now and from now on.
+    public fn Result<Messages, NatsError> messages() { return this.messagesWith(options: ConsumeOptions.make()); }
+    public fn Result<Messages, NatsError> messagesWith(ConsumeOptions options) {
+        Result<Pull, NatsError> opened = Pull.open(api: copy this.api, stream: copy this.inStream, consumer: copy this.called);
+        Pull p = match (give opened) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Messages all = Messages.make(pull: give p, client: this.api.client(), options: options);
+        Result<Unit, NatsError> asked = all.top();
+        return match (give asked) { case Ok(value: u): Result::Ok(value: give all); case Err(error: e): { Messages unused = give all; := Result::Err(error: give e); } };
+    }
+
+    fn Result<Batch, NatsError> start(int64 count, int64 bytes, Duration wait, bool noWait) {
+        if (count < 1i64) { return Result::Err(error: NatsError::Usage(detail: "at least one message must be asked for")); }
+        if (wait.asNanos() < 1000000i64) { return Result::Err(error: NatsError::Usage(detail: "a fetch must wait at least 1 ms; fetchNoWait takes what there is now")); }
+        Result<Pull, NatsError> opened = Pull.open(api: copy this.api, stream: copy this.inStream, consumer: copy this.called);
+        Pull p = match (give opened) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        // A long wait has a heartbeat, to notice a server that has forgotten the request.
+        Duration beat = Duration.zero();
+        if (!noWait && wait.asNanos() >= 10000000000i64) { beat = Duration.fromSecs(s: 5i64); }
+        Batch some = Batch.make(pull: give p, client: this.api.client(), messages: count, bytes: bytes, wait: wait, beat: beat, noWait: noWait);
+        Result<Unit, NatsError> asked = some.begin();
+        return match (give asked) { case Ok(value: u): Result::Ok(value: give some); case Err(error: e): { Batch unused = give some; := Result::Err(error: give e); } };
+    }
+}

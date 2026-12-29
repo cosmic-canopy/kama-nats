@@ -1,0 +1,321 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::io::IoError, std::io::IoErrorKind, std::memory::Owned, std::net::Interest,
+         std::random::Rng, std::random::shuffle, std::time::Duration, tls::TlsConfig,
+         nats::Config, nats::NatsError, nats::ServerUrl, nats::ServerInfo, nats::Transport, nats::SystemDialer, nats::Dialer, nats::Watch, nats::Ready,
+         nats::Login, nats::ConnectError, nats::ConnectAttempt, nats::secure::prepareTls, nats::secure::TlsTransport,
+         nats::wire::Reader, nats::wire::Frame, nats::wire::Deadline, nats::wire::Halt, nats::wire::JsonObject };
+export { Opener, Link, Pool, connectLine };
+
+// nats::wire — getting to a server: which one, and everything from its name to the first PONG. Internal.
+//
+// The first connect runs this in the caller's isolate, so its error is the caller's; a reconnect runs the same code in
+// the driver's. Every wait is on the connection's one `Watch`, with the deadline of the server being tried, and ends
+// when the connection is closed meanwhile.
+
+// This client's name and version, as monitoring shows them. The version is kama.json's: tools/test.sh compares them.
+comptime string LANG = "kama";
+comptime string VERSION = "0.1.0";
+
+comptime isize READ_BYTES = 32768;
+
+// A server reached, and logged in to.
+type resource Link implements Sendable {
+    Owned<Transport> transport;
+    Reader reader;
+    ServerInfo info;
+    bool secure;
+    public ctor make(Owned<Transport> transport, Reader reader, ServerInfo info, bool secure) { this.transport = give transport; this.reader = give reader; this.info = give info; this.secure = secure; }
+    // Whether it runs over TLS.
+    public const fn bool isSecure() { return this.secure; }
+    public const fn ServerInfo server() { return copy this.info; }
+
+    public unsafe fn Result<isize, IoError> write(ConstView<uint8> bytes) { return this.transport.write(bytes: bytes); }
+    public unsafe fn Result<bool, IoError> flush() { return this.transport.flush(); }
+    public unsafe fn bool hasBufferedInput() { return this.transport.hasBufferedInput(); }
+    public unsafe fn void shutdown() { this.transport.shutdown(); }
+    public unsafe fn NatsError failure(IoError error) { return failure(stream: this.transport, error: error); }
+    // Read once what has come, into the reader: the count, 0 at the end of the stream.
+    public unsafe fn Result<isize, IoError> fill() {
+        Result<isize, IoError> r = this.transport.read(into: this.reader.spare(minimum: READ_BYTES));
+        match (r) { case Ok(value: n): { this.reader.commit(count: n); } case Err(error: e): { } };
+        return r;
+    }
+    public unsafe fn Frame next() { return this.reader.next(); }
+}
+
+// The servers there are to try: those configured, and those a server told of. The one tried last is the last to be tried
+// again.
+type resource Pool implements Sendable {
+    DynamicArray<ServerUrl> urls;
+    DynamicArray<bool> told;        // whether a server told of it, rather than the configuration
+    bool ordered;
+    Rng rng;
+
+    public unsafe ctor make(const ref Config config) {
+        this.urls = DynamicArray.empty(); this.told = DynamicArray.empty();
+        this.ordered = config.isOrdered();
+        this.rng = Rng.fromEntropy();
+        isize i = 0;
+        while (i < config.serverCount()) { this.urls.add(item: copy config.server(index: i)); this.told.add(item: false); i = i + 1; }
+        if (!this.ordered) { shuffle(items: this.urls.viewMut(), rng: this.rng); }
+    }
+
+    public const fn isize length() { return this.urls.length(); }
+    // The next one to try, which goes to the end.
+    public fn ServerUrl next() {
+        ServerUrl u = this.urls.remove(index: 0);
+        bool t = this.told.remove(index: 0);
+        ServerUrl again = copy u;
+        this.urls.add(item: give u);
+        this.told.add(item: t);
+        return give again;
+    }
+
+    // Take in what a server says of its cluster: the servers it names that are not here are added, and those another
+    // server had named that it does not are removed. `by` is the server itself, which stays, last.
+    public fn void learn(const ref ServerInfo info, const ref ServerUrl by) {
+        DynamicArray<string> named = info.connectUrls();
+        if (named.length() == 0) { return; }
+        isize i = 0;
+        while (i < this.urls.length()) {
+            string a = this.urls[i].address();
+            if (this.told[i] && !named.contains(item: a) && a != by.address()) {
+                ServerUrl gone = this.urls.remove(index: i);
+                bool t = this.told.remove(index: i);
+            } else { i = i + 1; }
+        }
+        foreach (const ref string name in named) {
+            Result<ServerUrl, NatsError> read = ServerUrl.discovered(address: name, by: by);
+            match (give read) {
+                case Ok(value: u): {
+                    if (this.has(address: u.address())) { ServerUrl known = give u; }
+                    else {
+                        isize at = this.urls.length() - 1;
+                        if (at < 0) { at = 0; }
+                        if (!this.ordered && at > 0) { at = this.rng.below(n: at + 1); }
+                        this.urls.insertAt(index: at, item: give u);
+                        this.told.insertAt(index: at, item: true);
+                    }
+                }
+                case Err(error: e): { }   // not an address this client can use
+            };
+        }
+    }
+    const fn bool has(const ref string address) {
+        isize i = 0;
+        while (i < this.urls.length()) { if (this.urls[i].address() == address) { return true; } i = i + 1; }
+        return false;
+    }
+}
+
+// An IoError in this client's terms: the transport's own account of it, when it has one.
+unsafe fn NatsError failure(Transport stream, IoError error) {
+    Optional<NatsError> better = stream.explain(error: error);
+    return match (give better) { case Some(value: e): give e; case None: NatsError::Io(error: error); };
+}
+
+type resource Opener implements Sendable {
+    Config config;
+    public ctor make(Config config) { this.config = give config; }
+    public const fn const ref Config settings() { return this.config; }
+
+    // Connect and log in to one server.
+    public unsafe fn Result<Link, NatsError> openOne(const ref ServerUrl url, ref Watch watch, ref Halt halt) {
+        Deadline deadline = Deadline.after(span: this.config.connectTimeout());
+        if (this.config.dialer().length() == 0) { Owned<Dialer> tcp = new SystemDialer.make(); this.config.setDialer(dialer: give tcp); }
+        Result<Owned<Transport>, NatsError> dialed = this.config.dialer()[0].dial(host: url.host(), port: url.port(), timeout: this.config.connectTimeout());
+        Owned<Transport> stream = match (give dialed) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<Unit, IoError> attached = watch.attach(handle: stream.handle(), interest: Interest::Read);
+        match (attached) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
+        Result<Link, NatsError> done = this.greet(url: url, stream: give stream, watch: watch, deadline: deadline, halt: halt);
+        bool failed = match (done) { case Ok(value: l): false; case Err(error: e): true; };
+        if (failed) { watch.detach(); }
+        return give done;
+    }
+
+    unsafe fn Result<Link, NatsError> greet(const ref ServerUrl url, Owned<Transport> stream, ref Watch watch, Deadline deadline, ref Halt halt) {
+        bool first = this.config.tls().isFirst();
+        Owned<Transport> plain = give stream;
+        if (first) {
+            Result<Owned<Transport>, NatsError> up = this.secure(url: url, stream: give plain, watch: watch, deadline: deadline, halt: halt);
+            Owned<Transport> safe = match (give up) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
+            plain = give safe;
+        }
+        Reader reader = Reader.make(largest: this.config.maxMessage());
+        Result<ServerInfo, NatsError> said = awaitInfo(stream: plain, reader: reader, watch: watch, deadline: deadline, halt: halt);
+        ServerInfo info = match (give said) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+        bool wanted = url.tls() || this.config.tls().isRequired();
+        if (!first && (wanted || info.tlsRequired())) {
+            if (!info.tlsRequired() && !info.tlsAvailable()) { return Result::Err(error: NatsError::Config(detail: "TLS was asked for, and this server does not offer it")); }
+            // The server says nothing more until the handshake. What came with INFO was put there by someone between, to be
+            // taken for the server's own words once the connection is trusted.
+            if (reader.hasLeftover()) { return Result::Err(error: NatsError::Protocol(detail: "the server sent more than INFO before the TLS handshake")); }
+            Result<Owned<Transport>, NatsError> up = this.secure(url: url, stream: give plain, watch: watch, deadline: deadline, halt: halt);
+            Owned<Transport> safe = match (give up) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
+            plain = give safe;
+        }
+        Result<Login, NatsError> who = this.loginFor(url: url, nonce: nonceOf(info: info));
+        Login login = match (give who) { case Ok(value: l): give l; case Err(error: e): { return Result::Err(error: give e); } };
+        bool secured = first || wanted || info.tlsRequired();
+        string hello = connectLine(config: this.config, info: info, login: login, tls: secured);
+        Result<Unit, NatsError> sent = writeAll(stream: plain, bytes: hello.bytes(), watch: watch, deadline: deadline, halt: halt);
+        match (give sent) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: this.refusalOr(stream: plain, reader: reader, deadline: deadline, error: give e)); } };
+        while (true) {
+            Result<Frame, NatsError> got = nextFrame(stream: plain, reader: reader, watch: watch, deadline: deadline, halt: halt);
+            Frame f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            match (give f) {
+                case Pong: { return Result::Ok(value: Link.make(transport: give plain, reader: give reader, info: give info, secure: secured)); }
+                case Refused(error: e): { return Result::Err(error: NatsError::Server(error: give e)); }
+                case Info(info: i): { info = give i; }
+                case Ping: {
+                    Result<Unit, NatsError> p = writeAll(stream: plain, bytes: "PONG\r\n".bytes(), watch: watch, deadline: deadline, halt: halt);
+                    match (give p) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+                }
+                case Okay: { }
+                case Invalid(error: e): { return Result::Err(error: give e); }
+                case _: { return Result::Err(error: NatsError::Protocol(detail: "the server sent a message before it answered CONNECT")); }
+            };
+        }
+    }
+
+    // A server that refuses a connection says why and closes it, which a write may find first: its words are better.
+    unsafe fn NatsError refusalOr(Transport stream, ref Reader reader, Deadline deadline, NatsError error) {
+        while (!deadline.hasPassed()) {
+            Result<isize, IoError> r = stream.read(into: reader.spare(minimum: 4096));
+            isize n = match (r) { case Ok(value: x): x; case Err(error: e): 0; };
+            if (n == 0) { return give error; }
+            reader.commit(count: n);
+            Frame f = reader.next();
+            match (give f) { case Refused(error: e): { NatsError unused = give error; return NatsError::Server(error: give e); } case _: { } };
+        }
+        return give error;
+    }
+
+    unsafe fn Result<Owned<Transport>, NatsError> secure(const ref ServerUrl url, Owned<Transport> stream, ref Watch watch, Deadline deadline, ref Halt halt) {
+        Result<TlsConfig, NatsError> made = prepareTls(settings: this.config.tls());
+        TlsConfig tls = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+        string name = copy this.config.tls().serverName();
+        if (name.length() == 0) { name = copy url.tlsName(); }
+        Result<Owned<TlsTransport>, NatsError> started = new TlsTransport.start(link: give stream, config: tls, name: name);
+        Owned<TlsTransport> t = match (give started) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<Unit, NatsError> shaken = t.handshake(watch: watch, deadline: deadline, halt: halt);
+        match (give shaken) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        Owned<Transport> up = give t;
+        return Result::Ok(value: give up);
+    }
+
+    unsafe fn Result<Login, NatsError> loginFor(const ref ServerUrl url, const ref string nonce) {
+        Optional<string> user = url.user();
+        match (give user) {
+            case Some(value: u): {
+                Optional<string> password = url.password();
+                return match (give password) { case Some(value: p): Result::Ok(value: Login.password(user: give u, password: give p)); case None: Result::Ok(value: Login.token(token: give u)); };
+            }
+            case None: { }
+        };
+        if (this.config.credentials().length() > 0) { return this.config.credentials()[0].login(nonce: nonce); }
+        return Result::Ok(value: Login.none());
+    }
+}
+
+// CONNECT, and the PING whose PONG says that the server took it.
+unsafe fn string connectLine(const ref Config config, const ref ServerInfo info, const ref Login login, bool tls) {
+    JsonObject o = JsonObject.make();
+    o.flag(name: "verbose", value: false);
+    o.flag(name: "pedantic", value: config.pedantic());
+    o.flag(name: "tls_required", value: tls);
+    o.textIf(name: "name", value: config.name());
+    o.text(name: "lang", value: LANG);
+    o.text(name: "version", value: VERSION);
+    o.number(name: "protocol", value: 1i64);
+    o.flag(name: "echo", value: config.echo());
+    o.flag(name: "headers", value: info.headers());
+    o.flag(name: "no_responders", value: info.headers());
+    o.textIf(name: "user", value: login.user());
+    o.textIf(name: "pass", value: login.secret());
+    o.textIf(name: "auth_token", value: login.authToken());
+    o.textIf(name: "jwt", value: login.userJwt());
+    o.textIf(name: "nkey", value: login.userKey());
+    o.textIf(name: "sig", value: login.signature());
+    string json = give o.finish();
+    return "CONNECT ".concat(other: json).concat(other: "\r\nPING\r\n");
+}
+
+fn string nonceOf(const ref ServerInfo info) { return copy info.nonce(); }
+
+unsafe fn Result<ServerInfo, NatsError> awaitInfo(Transport stream, ref Reader reader, ref Watch watch, Deadline deadline, ref Halt halt) {
+    Result<Frame, NatsError> got = nextFrame(stream: stream, reader: reader, watch: watch, deadline: deadline, halt: halt);
+    Frame f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    return match (give f) {
+        case Info(info: i): Result::Ok(value: give i);
+        case Refused(error: e): Result::Err(error: NatsError::Server(error: give e));
+        case Invalid(error: e): Result::Err(error: give e);
+        case _: Result::Err(error: NatsError::Protocol(detail: "this is not a NATS server: it did not begin with INFO"));
+    };
+}
+
+// The next frame, waiting for its bytes.
+unsafe fn Result<Frame, NatsError> nextFrame(Transport stream, ref Reader reader, ref Watch watch, Deadline deadline, ref Halt halt) {
+    while (true) {
+        // Here too, not only where it waits: a server may send without end.
+        if (halt.raised()) { return Result::Err(error: NatsError::Closed); }
+        if (deadline.hasPassed()) { return Result::Err(error: NatsError::Timeout); }
+        Frame f = reader.next();
+        bool more = match (f) { case Incomplete: true; case _: false; };
+        if (!more) { return Result::Ok(value: give f); }
+        Result<isize, IoError> r = stream.read(into: reader.spare(minimum: 4096));
+        bool wait = false;
+        match (r) {
+            case Ok(value: n): {
+                if (n == 0) { return Result::Err(error: NatsError::Io(error: IoError.make(kind: IoErrorKind::UnexpectedEof))); }
+                reader.commit(count: n);
+            }
+            case Err(error: e): {
+                match (e.kind()) { case WouldBlock: { wait = true; } case Interrupted: { } case _: { return Result::Err(error: failure(stream: stream, error: e)); } };
+            }
+        };
+        if (wait) {
+            // What a TLS session still has to send must go, or its answer never comes.
+            Interest want = Interest::Read;
+            Result<bool, IoError> flushed = stream.flush();
+            bool clear = match (flushed) { case Ok(value: b): b; case Err(error: e): true; };
+            if (!clear) { want = Interest::ReadWrite; }
+            Optional<NatsError> stop = pause(watch: watch, want: want, deadline: deadline, halt: halt);
+            match (give stop) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        }
+    }
+}
+
+unsafe fn Result<Unit, NatsError> writeAll(Transport stream, ConstView<uint8> bytes, ref Watch watch, Deadline deadline, ref Halt halt) {
+    isize sent = 0;
+    while (true) {
+        bool wait = false;
+        if (sent < bytes.length()) {
+            Result<isize, IoError> w = stream.write(bytes: bytes.slice(from: sent, count: bytes.length() - sent));
+            match (w) {
+                case Ok(value: n): { sent = sent + n; if (n == 0) { wait = true; } }
+                case Err(error: e): {
+                    match (e.kind()) { case WouldBlock: { wait = true; } case Interrupted: { } case _: { return Result::Err(error: failure(stream: stream, error: e)); } };
+                }
+            };
+        } else {
+            Result<bool, IoError> f = stream.flush();
+            match (f) {
+                case Ok(value: clear): { if (clear) { return Result::Ok(value: Unit::Unit); } wait = true; }
+                case Err(error: e): { return Result::Err(error: failure(stream: stream, error: e)); }
+            };
+        }
+        if (wait) {
+            Optional<NatsError> stop = pause(watch: watch, want: Interest::Write, deadline: deadline, halt: halt);
+            match (give stop) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        }
+    }
+}
+
+// Wait for the socket. An error ends the attempt: the time passed, or the connection was closed meanwhile.
+unsafe fn Optional<NatsError> pause(ref Watch watch, Interest want, Deadline deadline, ref Halt halt) {
+    Result<Ready, IoError> waited = watch.wait(interest: want, timeoutMs: deadline.remainingMs());
+    Ready r = match (waited) { case Ok(value: x): x; case Err(error: e): { return Optional::Some(value: NatsError::Io(error: e)); } };
+    if (r.woken && halt.raised()) { return Optional::Some(value: NatsError::Closed); }
+    if (!r.readable && !r.writable && deadline.hasPassed()) { return Optional::Some(value: NatsError::Timeout); }
+    return Optional::None;
+}

@@ -1,0 +1,178 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::utf8::adopt, std::encoding::utf8::Utf8BytesError, std::net::parseIp,
+         nats::NatsError };
+export { ServerUrl, parseServers };
+
+// A server's address, as every NATS client takes one:
+//
+//   nats://[user:password@|token@]host[:port]     tls://…     host[:port]
+//
+// The scheme is nats when there is none, and the port 4222. tls:// says the connection must be TLS; nats:// becomes TLS
+// anyway when the server requires it. A user without a password is a token. A user, a password and a token are
+// percent-decoded; the '@' that ends them is the last one. An IPv6 address goes in brackets. Nothing follows the port
+// but a '/': NATS has no path and no query. ws:// and wss:// are refused by name (docs/ROADMAP.md).
+type resource ServerUrl implements Sendable, Copyable<This>(bare: give) {
+    string hostText;
+    uint16 portNumber;
+    bool secure;
+    Optional<string> userText;
+    Optional<string> passwordText;
+    string tlsText;
+
+    ctor make(string host, uint16 port, bool secure, Optional<string> user, Optional<string> password) {
+        this.hostText = give host; this.portNumber = port; this.secure = secure;
+        this.userText = give user; this.passwordText = give password; this.tlsText = "";
+    }
+    public ctor copy(ref ServerUrl source) {
+        this.hostText = copy source.hostText; this.portNumber = source.portNumber; this.secure = source.secure;
+        this.userText = copy source.userText; this.passwordText = copy source.passwordText; this.tlsText = copy source.tlsText;
+    }
+
+    public ctor Result<ServerUrl, NatsError> parse(const ref string text) {
+        string t = text.trim();
+        string scheme = "nats";
+        isize at = 0;
+        Optional<isize> mark = t.find(substring: "://");
+        match (mark) { case Some(value: i): { scheme = t.substring(start: 0, end: i).toLower(); at = i + 3; } case None: { } };
+        bool secure = scheme == "tls";
+        if (scheme == "ws" || scheme == "wss") { return refused(why: "a WebSocket URL is not supported: connect with nats:// or tls://"); }
+        if (!secure && scheme != "nats") { return refused(why: "a server's URL must start with nats:// or tls://"); }
+
+        isize stop = t.length();
+        while (stop > at && t[stop - 1] == 47ui8) { stop = stop - 1; }
+        isize i = at;
+        isize login = -1;
+        while (i < stop) {
+            uint8 c = t[i];
+            if (c == 64ui8) { login = i; }
+            i = i + 1;
+        }
+        Optional<string> user = Optional::None;
+        Optional<string> password = Optional::None;
+        if (login >= 0) {
+            isize colon = at;
+            while (colon < login && t[colon] != 58ui8) { colon = colon + 1; }
+            Result<string, NatsError> u = decoded(b: t.bytes().slice(from: at, count: colon - at));
+            string name = match (give u) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            if (colon < login) {
+                Result<string, NatsError> p = decoded(b: t.bytes().slice(from: colon + 1, count: login - colon - 1));
+                password = match (give p) { case Ok(value: x): Optional::Some(value: give x); case Err(error: e): { return Result::Err(error: give e); } };
+            }
+            if (name.length() == 0) { return refused(why: "a server's URL has an '@' with no user or token before it"); }
+            user = Optional::Some(value: give name);
+            at = login + 1;
+        }
+
+        isize hostEnd = at;
+        isize portFrom = -1;
+        string host = "";
+        if (at < stop && t[at] == 91ui8) {
+            while (hostEnd < stop && t[hostEnd] != 93ui8) { hostEnd = hostEnd + 1; }
+            if (hostEnd == stop) { return refused(why: "a server's IPv6 address does not close its bracket"); }
+            host = t.substring(start: at + 1, end: hostEnd);
+            if (hostEnd + 1 < stop) {
+                if (t[hostEnd + 1] != 58ui8) { return refused(why: "a server's address has something after its ']' that is not a port"); }
+                portFrom = hostEnd + 2;
+            }
+        } else {
+            while (hostEnd < stop && t[hostEnd] != 58ui8) { hostEnd = hostEnd + 1; }
+            host = t.substring(start: at, end: hostEnd);
+            if (hostEnd < stop) { portFrom = hostEnd + 1; }
+        }
+        if (host.length() == 0) { return refused(why: "a server's URL has no host"); }
+        foreach (uint8 c in host) {
+            if (c <= 32ui8 || c == 127ui8 || c == 47ui8 || c == 63ui8 || c == 35ui8) { return refused(why: "a server's host has a character no host has; NATS URLs have no path and no query"); }
+        }
+        uint16 port = 4222ui16;
+        if (portFrom >= 0 && portFrom < stop) {
+            int32 n = 0;
+            isize k = portFrom;
+            while (k < stop) {
+                uint8 c = t[k];
+                if (c < 48ui8 || c > 57ui8 || n > 6553) { return refused(why: "a server's port must be a number from 1 to 65535"); }
+                n = n * 10 + cast<int32>(c - 48ui8);
+                k = k + 1;
+            }
+            if (n < 1 || n > 65535) { return refused(why: "a server's port must be a number from 1 to 65535"); }
+            port = cast<uint16>(n);
+        }
+        return Result::Ok(value: ServerUrl.make(host: give host, port: port, secure: secure, user: give user, password: give password));
+    }
+
+    // Another server of the same cluster, as INFO names one ("10.0.0.2:4222"). It is reached with the login of the server
+    // that named it, and over TLS when that connection is, or this client asked for it. When it is a bare address, its
+    // certificate is checked against the name that server went by, since a certificate seldom has the address.
+    public ctor Result<ServerUrl, NatsError> discovered(const ref string address, const ref ServerUrl by) {
+        Result<ServerUrl, NatsError> read = ServerUrl.parse(text: address);
+        ServerUrl u = match (give read) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        u.secure = by.secure;
+        u.userText = copy by.userText;
+        u.passwordText = copy by.passwordText;
+        bool numeric = match (parseIp(text: u.hostText)) { case Some(value: a): true; case None: false; };
+        if (numeric) { u.tlsText = copy by.tlsName(); }
+        return Result::Ok(value: give u);
+    }
+
+    // Take no connection without TLS from here on.
+    fn void demandTls() { this.secure = true; }
+    friend nats::wire::Driver::adopt[demandTls];
+
+    public const fn const ref string host() { return this.hostText; }
+    public const fn uint16 port() { return this.portNumber; }
+    // Whether it was written tls://.
+    public const fn bool tls() { return this.secure; }
+    public const fn Optional<string> user() { return copy this.userText; }
+    // Without a password, the user is a token.
+    public const fn Optional<string> password() { return copy this.passwordText; }
+    public const fn bool hasLogin() { return match (this.userText) { case Some(value: u): true; case None: false; }; }
+    // The name its certificate must have.
+    public const fn const ref string tlsName() {
+        if (this.tlsText.length() > 0) { return this.tlsText; }
+        return this.hostText;
+    }
+    // "host:port", with an IPv6 address in brackets. Never the login.
+    public const fn string address() {
+        uint16 p = this.portNumber;
+        if (this.hostText.contains(substring: ":")) { return "[".concat(other: this.hostText).concat(other: "]:${p}"); }
+        return this.hostText.concat(other: ":${p}");
+    }
+}
+
+fn Result<ServerUrl, NatsError> refused(const ref string why) { return Result::Err(error: NatsError::Config(detail: copy why)); }
+
+// Servers separated by commas.
+fn Result<DynamicArray<ServerUrl>, NatsError> parseServers(const ref string text) {
+    DynamicArray<ServerUrl> all = DynamicArray.empty();
+    foreach (string part in text.split(separator: ",")) {
+        if (part.trim().length() == 0) { continue; }
+        Result<ServerUrl, NatsError> one = ServerUrl.parse(text: part);
+        match (give one) { case Ok(value: u): { all.add(item: give u); } case Err(error: e): { return Result::Err(error: give e); } };
+    }
+    if (all.length() == 0) { return Result::Err(error: NatsError::Config(detail: "there is no server's URL")); }
+    return Result::Ok(value: give all);
+}
+
+fn uint8 hexValue(uint8 c) {
+    if (c >= 48ui8 && c <= 57ui8) { return c - 48ui8; }
+    if (c >= 65ui8 && c <= 70ui8) { return c - 55ui8; }
+    if (c >= 97ui8 && c <= 102ui8) { return c - 87ui8; }
+    return 255ui8;
+}
+
+// A user's, a password's or a token's bytes, percent-decoded. The error does not repeat them.
+unsafe fn Result<string, NatsError> decoded(ConstView<uint8> b) {
+    DynamicArray<uint8> out = DynamicArray.empty();
+    isize n = b.length();
+    isize i = 0;
+    while (i < n) {
+        if (b[i] == 37ui8) {
+            uint8 hi = 255ui8;
+            uint8 lo = 255ui8;
+            if (i + 2 < n) { hi = hexValue(c: b[i + 1]); lo = hexValue(c: b[i + 2]); }
+            if (hi == 255ui8 || lo == 255ui8) { return Result::Err(error: NatsError::Config(detail: "a login in a server's URL has a '%' that is not an escape: write it %25")); }
+            out.add(item: (hi << 4) | lo);
+            i = i + 3;
+        } else { out.add(item: b[i]); i = i + 1; }
+    }
+    Result<string, Utf8BytesError> text = adopt(bytes: give out);
+    return match (give text) { case Ok(value: s): Result::Ok(value: give s); case Err(error: e): Result::Err(error: NatsError::Config(detail: "a login in a server's URL is not UTF-8")); };
+}

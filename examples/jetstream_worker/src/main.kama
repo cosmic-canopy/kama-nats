@@ -1,0 +1,65 @@
+// A stream that keeps orders, and a worker that handles each at least once: publish with an id, read, do the work,
+// acknowledge. The server needs JetStream (`nats-server -js`).
+import { core::println, core::env::envOr, std::collections::DynamicArray, std::time::Duration, nats::Connection, nats::Headers, nats::NatsError,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Retention, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo,
+         nats::jetstream::Consumer, nats::jetstream::Messages, nats::jetstream::Delivery, nats::jetstream::PublishOptions, nats::jetstream::PendingAck, nats::jetstream::PubAck };
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+
+    // A work queue: a message is gone once it is acknowledged.
+    StreamConfig stream = StreamConfig.make(name: "EXAMPLE_ORDERS");
+    stream.addSubject(subject: "example.orders.>");
+    stream.setRetention(policy: Retention::WorkQueue);
+    stream.setMaxAge(age: Duration.fromSecs(s: 86400i64));
+    Result<StreamInfo, NatsError> kept = js.createOrUpdateStream(config: stream);
+    match (give kept) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    ConsumerConfig worker = ConsumerConfig.durable(name: "worker");
+    worker.setAckWait(wait: Duration.fromSecs(s: 30i64));
+    worker.setMaxDeliver(times: 5i64);
+    Result<ConsumerInfo, NatsError> consumer = js.createOrUpdateConsumer(stream: "EXAMPLE_ORDERS", config: worker);
+    match (give consumer) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    // Publish without waiting for each, then see that all were kept. The id makes it safe to publish one again.
+    DynamicArray<PendingAck> waiting = DynamicArray.empty();
+    Headers none = Headers.empty();
+    int32 i = 0;
+    while (i < 500) {
+        PublishOptions once = PublishOptions.make();
+        _ = once.setId(id: "order-${i}");
+        Result<PendingAck, NatsError> sent = js.startPublish(subject: "example.orders.new", headers: none, options: once, data: "order ${i}".bytes());
+        match (give sent) { case Ok(value: p): { waiting.add(item: give p); } case Err(error: e): { return Result::Err(error: give e); } };
+        i = i + 1;
+    }
+    foreach (ref PendingAck p in waiting) {
+        Result<PubAck, NatsError> ack = p.wait(timeout: Duration.fromSecs(s: 5i64));
+        match (give ack) { case Ok(value: a): { } case Err(error: e): { return Result::Err(error: give e); } };
+    }
+
+    // Read them. `messages` goes on for ever, through lost connections and restarted servers; here it stops when idle.
+    Consumer orders = js.consumer(stream: "EXAMPLE_ORDERS", name: "worker");
+    Result<Messages, NatsError> begun = orders.messages();
+    Messages all = match (give begun) { case Ok(value: m): give m; case Err(error: e): { return Result::Err(error: give e); } };
+    int32 handled = 0;
+    while (true) {
+        Result<Optional<Delivery>, NatsError> got = all.next(timeout: Optional::Some(value: Duration.fromMillis(ms: 500i64)));
+        Optional<Delivery> came = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Delivery d = match (give came) { case Some(value: x): give x; case None: { break; } };
+        // … the work. A message whose work fails is `nak`ed, or left alone to come again after the ack wait …
+        Result<Unit, NatsError> acked = d.ack();
+        match (give acked) { case Ok(value: u): { handled = handled + 1; } case Err(error: e): { return Result::Err(error: give e); } };
+    }
+    println(s: "${handled} orders handled");
+    Result<Unit, NatsError> gone = js.deleteStream(name: "EXAMPLE_ORDERS");
+    match (give gone) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    if (handled != 500) { return Result::Err(error: NatsError::Value(detail: "500 orders were published")); }
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

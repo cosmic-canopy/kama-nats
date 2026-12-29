@@ -1,0 +1,172 @@
+import { std::collections::View, std::collections::ConstView, std::collections::DynamicArray, std::io::IoError, std::io::IoErrorKind,
+         std::net::TcpStream, std::net::SocketAddr, std::net::Poller, std::net::Interest, std::net::Event, std::net::Events,
+         std::net::Shutdown, std::net::resolve, std::concurrent::Waker, std::memory::Owned, std::time::Duration, nats::NatsError };
+export { Transport, Dialer, TcpTransport, SystemDialer, Watch, Ready };
+
+// The byte stream a connection runs over. It never blocks: `read` and `write` move what they can now, or answer
+// `WouldBlock`, and the connection waits on `handle` for more, beside everything else it waits for. TCP is
+// `TcpTransport`; a `Dialer` may open any other (a tunnel, a proxy).
+type contract Transport for resource implements Sendable {
+    // The bytes available now, up to `into`'s length: the count, or 0 when the peer has closed its side.
+    // `WouldBlock` when there are none.
+    fn Result<isize, IoError> read(View<uint8> into);
+    // As many of `bytes` as can be taken now: the count. `WouldBlock` when none can.
+    fn Result<isize, IoError> write(ConstView<uint8> bytes);
+    // Send on what `write` took and still holds: true once nothing is held. A transport that holds nothing back (TCP)
+    // answers true.
+    fn Result<bool, IoError> flush();
+    // Whether `read` has bytes to give that `handle` would not report, since they were already read from it.
+    fn bool hasBufferedInput();
+    // The descriptor that becomes readable and writable as this does.
+    const fn isize handle();
+    // Stop both directions. Called once; the transport is dropped later.
+    fn void shutdown();
+    // This transport's own account of a failure it reported, when it has a better one than the `IoError`.
+    fn Optional<NatsError> explain(IoError error);
+}
+
+// Opens the transport to a server, for a connection that goes through something else than TCP to the server's own
+// address: a tunnel, a proxy. Set with `Config.setDialer`. It is asked for each server tried, at the first connect
+// and at every reconnect, and is given the server as its URL or INFO names it: resolving the name is the dialer's.
+// TLS, when it is used, runs over the transport it returns.
+type contract Dialer for resource implements Sendable {
+    fn Result<Owned<Transport>, NatsError> dial(const ref string host, uint16 port, Duration timeout);
+    // Another dialer like this one, for another connection made from a copy of the configuration.
+    fn Owned<Dialer> fork();
+}
+
+// What a wait found. All false is the time passing.
+@generate(of)
+type value Ready implements Sendable {
+    public bool readable;
+    public bool writable;
+    // Another isolate asked for attention.
+    public bool woken;
+}
+
+comptime uint64 SOCKET = 0ui64;
+comptime uint64 WAKE = 1ui64;
+
+// One socket at a time, and a waker, waited for together. A connection keeps one for its whole life and moves it from
+// socket to socket as it reconnects, so the wakers handed out stay good.
+type resource Watch implements Sendable {
+    Poller poller;
+    Events events;
+    isize fd = -1;
+    Interest registered = Interest::Read;
+
+    ctor over(Poller poller) {
+        this.poller = give poller;
+        Events room = Events.withCapacity(capacity: 4);
+        this.events = give room;
+    }
+    public unsafe ctor Result<Watch, IoError> open() {
+        Result<Poller, IoError> made = Poller.open();
+        return match (give made) { case Ok(value: p): Result::Ok(value: Watch.over(poller: give p)); case Err(error: e): Result::Err(error: e); };
+    }
+
+    public unsafe fn Result<Waker, IoError> waker() { return this.poller.waker(token: WAKE); }
+
+    // Watch this socket from now on.
+    public unsafe fn Result<Unit, IoError> attach(isize handle, Interest interest) {
+        this.detach();
+        Result<Unit, IoError> added = this.poller.add(fd: handle, interest: interest, token: SOCKET);
+        match (added) { case Ok(value: u): { this.fd = handle; this.registered = interest; } case Err(error: e): { } };
+        return added;
+    }
+    // Watch no socket. Before the one watched is closed: its number may be another's the next moment.
+    public unsafe fn void detach() {
+        if (this.fd < 0) { return; }
+        _ = this.poller.remove(fd: this.fd);
+        this.fd = -1;
+    }
+
+    // Wait until the socket is ready for `interest`, the waker is used, or `timeoutMs` passes (< 0: no limit). With no
+    // socket attached, the waker or the time.
+    public unsafe fn Result<Ready, IoError> wait(Interest interest, int32 timeoutMs) {
+        if (this.fd >= 0 && interest != this.registered) {
+            Result<Unit, IoError> added = this.poller.add(fd: this.fd, interest: interest, token: SOCKET);
+            match (added) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: e); } };
+            this.registered = interest;
+        }
+        Result<int32, IoError> waited = this.poller.wait(events: ref this.events, timeoutMs: timeoutMs);
+        match (waited) {
+            case Ok(value: n): { }
+            case Err(error: e): {
+                bool interrupted = match (e.kind()) { case Interrupted: true; case _: false; };
+                if (!interrupted) { return Result::Err(error: e); }
+                return Result::Ok(value: Ready.of(readable: false, writable: false, woken: true));
+            }
+        };
+        bool readable = false;
+        bool writable = false;
+        bool woken = false;
+        foreach (Event e in this.events) {
+            if (e.token == WAKE) { woken = true; continue; }
+            if (e.readable) { readable = true; }
+            if (e.writable) { writable = true; }
+        }
+        return Result::Ok(value: Ready.of(readable: readable, writable: writable, woken: woken));
+    }
+}
+
+// TCP, non-blocking.
+type resource TcpTransport implements Transport, Sendable {
+    TcpStream stream;
+
+    ctor over(TcpStream stream) { this.stream = give stream; }
+
+    // Connect to `address` within `timeoutMs`. TCP_NODELAY is on: the connection writes whole batches, and Nagle's
+    // algorithm would only hold the last one back.
+    public unsafe ctor Result<TcpTransport, IoError> connect(const ref SocketAddr address, int32 timeoutMs) {
+        Result<TcpStream, IoError> started = TcpStream.connectToNonBlocking(address: address);
+        TcpStream stream = match (give started) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: e); } };
+        Result<Watch, IoError> opened = Watch.open();
+        Watch watch = match (give opened) { case Ok(value: w): give w; case Err(error: e): { return Result::Err(error: e); } };
+        Result<Unit, IoError> added = watch.attach(handle: stream.rawHandle(), interest: Interest::Write);
+        match (added) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: e); } };
+        Result<Ready, IoError> waited = watch.wait(interest: Interest::Write, timeoutMs: timeoutMs);
+        Ready ready = match (waited) { case Ok(value: r): r; case Err(error: e): { return Result::Err(error: e); } };
+        watch.detach();
+        if (!ready.readable && !ready.writable) { return Result::Err(error: IoError.make(kind: IoErrorKind::TimedOut)); }
+        Result<Unit, IoError> connected = stream.checkConnected();
+        match (connected) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: e); } };
+        Result<Unit, IoError> nodelay = stream.setNoDelay(on: true);
+        match (nodelay) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: e); } };
+        // So that a peer whose machine is gone is noticed even with PING turned off.
+        _ = stream.setKeepAlive(on: true);
+        return Result::Ok(value: TcpTransport.over(stream: give stream));
+    }
+
+    public unsafe fn Result<isize, IoError> read(View<uint8> into) { return this.stream.read(into: into); }
+    public unsafe fn Result<isize, IoError> write(ConstView<uint8> bytes) { return this.stream.write(bytes: bytes); }
+    public fn Result<bool, IoError> flush() { return Result::Ok(value: true); }
+    public fn bool hasBufferedInput() { return false; }
+    public const fn isize handle() { return this.stream.rawHandle(); }
+    public unsafe fn void shutdown() { _ = this.stream.shutdown(how: Shutdown::Both); }
+    public fn Optional<NatsError> explain(IoError error) { return Optional::None; }
+}
+
+// How a connection reaches a server when it has no dialer of the caller's: the name resolved by the operating system,
+// and each of its addresses tried in turn, the time shared among them.
+type resource SystemDialer implements Dialer, Sendable {
+    public ctor make() { }
+    public unsafe fn Result<Owned<Transport>, NatsError> dial(const ref string host, uint16 port, Duration timeout) {
+        Result<DynamicArray<SocketAddr>, IoError> found = resolve(host: host, port: port);
+        DynamicArray<SocketAddr> all = match (give found) { case Ok(value: a): give a; case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
+        if (all.length() == 0) { return Result::Err(error: NatsError::Io(error: IoError.make(kind: IoErrorKind::NotFound))); }
+        int64 share = timeout.asMillis() / cast<int64>(all.length());
+        if (share < 1i64) { share = 1i64; }
+        if (share > 2147483647i64) { share = 2147483647i64; }
+        IoError last = IoError.make(kind: IoErrorKind::TimedOut);
+        foreach (SocketAddr a in all) {
+            Result<Owned<TcpTransport>, IoError> opened = new TcpTransport.connect(address: a, timeoutMs: cast<int32>(share));
+            match (give opened) {
+                case Ok(value: t): { Owned<Transport> link = give t; return Result::Ok(value: give link); }
+                case Err(error: e): { last = e; }
+            };
+        }
+        return Result::Err(error: NatsError::Io(error: last));
+    }
+    public fn Owned<Dialer> fork() { Owned<Dialer> d = new SystemDialer.make(); return give d; }
+}

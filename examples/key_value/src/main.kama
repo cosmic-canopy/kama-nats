@@ -1,0 +1,72 @@
+// Settings in a key-value bucket: put, get, change without losing another's change, and watch. The server needs JetStream.
+import { core::println, core::env::envOr, std::time::Duration, nats::Connection, nats::NatsError, nats::jetstream::JetStream,
+         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, nats::kv::Operation };
+
+// Add one to a counter that others change too.
+fn Result<uint64, NatsError> increment(ref Bucket bucket, const ref string key) {
+    while (true) {
+        Result<Optional<Entry>, NatsError> got = bucket.get(key: key);
+        Optional<Entry> now = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        int32 n = 0;
+        uint64 revision = 0ui64;
+        match (now) {
+            case Some(value: e): {
+                revision = e.revision();
+                isize i = 0;
+                while (i < e.value().length()) { n = n * 10 + cast<int32>(e.value()[i] - 48ui8); i = i + 1; }
+            }
+            case None: { }
+        };
+        n = n + 1;
+        string text = "${n}";
+        Result<uint64, NatsError> wrote = Result::Err(error: NatsError::Timeout);
+        if (revision == 0ui64) { wrote = bucket.create(key: key, value: text.bytes()); } else { wrote = bucket.update(key: key, value: text.bytes(), revision: revision); }
+        // Somebody else was first: read it again.
+        bool lost = match (wrote) { case Ok(value: r): false; case Err(error: e): e.isConflict(); };
+        if (!lost) { return give wrote; }
+    }
+}
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+    BucketConfig config = BucketConfig.make(bucket: "example_settings");
+    config.setHistory(values: 5);
+    Result<Bucket, NatsError> opened = Bucket.makeOrUpdate(js: copy js, config: give config);
+    Bucket settings = match (give opened) { case Ok(value: b): give b; case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<uint64, NatsError> put = settings.putText(key: "app.theme", text: "dark");
+    match (give put) { case Ok(value: r): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    // A watch begins with what is there, says when that is all, and goes on with each change.
+    Result<Watcher, NatsError> watching = settings.watch(pattern: "app.*");
+    Watcher watcher = match (give watching) { case Ok(value: w): give w; case Err(error: e): { return Result::Err(error: give e); } };
+    int32 seen = 0;
+    while (seen < 3) {
+        Result<Optional<Change>, NatsError> got = watcher.next(timeout: Optional::Some(value: Duration.fromSecs(s: 5i64)));
+        Optional<Change> came = match (give got) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+        Change change = match (give came) { case Some(value: c): give c; case None: { return Result::Err(error: NatsError::Timeout); } };
+        match (give change) {
+            case UpToDate: {
+                println(s: "up to date");
+                Result<uint64, NatsError> next = increment(bucket: settings, key: "app.starts");
+                match (give next) { case Ok(value: r): { } case Err(error: e): { return Result::Err(error: give e); } };
+                Result<Unit, NatsError> removed = settings.remove(key: "app.theme");
+                match (give removed) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+            }
+            case Entry(entry: e): {
+                seen = seen + 1;
+                string key = copy e.key();
+                string value = match (e.text()) { case Ok(value: t): give t; case Err(error: x): "(bytes)"; };
+                if (e.operation() == Operation::Put) { println(s: "${key} = ${value}"); } else { println(s: "${key} is gone"); }
+            }
+        };
+    }
+    return Bucket::destroy(js: js, bucket: "example_settings");
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

@@ -1,0 +1,60 @@
+// A service that answers requests, and a client that asks it: one at a time, and many at once.
+import { core::println, core::env::envOr, std::collections::DynamicArray, std::concurrent::Isolate, std::time::Duration,
+         nats::Connection, nats::Client, nats::Subscription, nats::Message, nats::Headers, nats::PendingReply, nats::NatsError };
+
+// Answers until its subscription ends.
+fn void serve(Client client, Subscription requests) {
+    while (true) {
+        Result<Optional<Message>, NatsError> got = requests.next(timeout: Optional::None);
+        Optional<Message> came = match (give got) { case Ok(value: m): give m; case Err(error: e): Optional::None; };
+        Message m = match (give came) { case Some(value: x): give x; case None: { return; } };
+        string name = match (m.text()) { case Ok(value: t): give t; case Err(error: e): "stranger"; };
+        // `Usage` when the message asked for no answer; there is nobody to tell.
+        _ = client.respondText(to: m, text: "hello, ${name}");
+    }
+}
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+    // With a queue group, every instance of the service shares its requests.
+    Result<Subscription, NatsError> subscribed = client.queueSubscribe(subject: "greeter", queue: "greeters");
+    Subscription requests = match (give subscribed) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+    Isolate service = spawn serve(client: copy client, requests: give requests);
+
+    Result<Message, NatsError> answered = client.requestText(subject: "greeter", text: "joe", timeout: Duration.fromSecs(s: 2i64));
+    Message answer = match (give answered) { case Ok(value: m): give m; case Err(error: e): { conn.close(); return Result::Err(error: give e); } };
+    println(s: match (answer.text()) { case Ok(value: t): give t; case Err(error: e): e.message(); });
+
+    // Send them all, then wait for each.
+    DynamicArray<PendingReply> waiting = DynamicArray.empty();
+    Headers none = Headers.empty();
+    int32 i = 0;
+    while (i < 100) {
+        Result<PendingReply, NatsError> sent = client.startRequest(subject: "greeter", headers: none, data: "${i}".bytes());
+        match (give sent) { case Ok(value: p): { waiting.add(item: give p); } case Err(error: e): { conn.close(); return Result::Err(error: give e); } };
+        i = i + 1;
+    }
+    int32 answers = 0;
+    foreach (ref PendingReply p in waiting) {
+        Result<Message, NatsError> r = p.wait(timeout: Duration.fromSecs(s: 2i64));
+        match (r) { case Ok(value: m): { answers = answers + 1; } case Err(error: e): { println(s: e.message()); } };
+    }
+    println(s: "${answers} answers");
+
+    // Nobody there: the server says so at once.
+    Result<Message, NatsError> nobody = client.requestText(subject: "nobody", text: "?", timeout: Duration.fromSecs(s: 2i64));
+    bool alone = match (nobody) { case Err(error: e): match (e) { case NoResponders: true; case _: false; }; case Ok(value: m): false; };
+
+    // `service` is joined when this function ends, before `conn` closes, for locals are dropped last first. So end its
+    // subscription here: drain lets it finish what it has.
+    Result<Unit, NatsError> drained = conn.drain(timeout: Duration.fromSecs(s: 5i64));
+    if (answers != 100 || !alone) { return Result::Err(error: NatsError::Value(detail: "not what was expected")); }
+    return give drained;
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

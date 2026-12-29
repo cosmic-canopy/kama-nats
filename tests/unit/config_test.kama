@@ -1,0 +1,29 @@
+import { std::collections::DynamicArray, std::time::Duration, nats::NatsError, nats::Config, check, same, some };
+export { configTests };
+
+fn bool taken(Result<Unit, NatsError> r) { return match (r) { case Ok(value: u): true; case Err(error: e): false; }; }
+fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
+
+fn int32 configTests() {
+    int32 failed = 0;
+    Config c = match (Config.parse(url: "nats://a,b")) { case Ok(value: x): give x; case Err(error: e): { return 1; } };
+    // What README.md says the defaults are.
+    failed = failed + check(ok: c.serverCount() == 2 && c.connectTimeout().asMillis() == 5000i64 && c.reconnect() && !c.retryOnFailedConnect() && c.echo() && c.discovers() && !c.isOrdered() && !c.pedantic(), what: "defaults");
+    failed = failed + check(ok: !some(o: c.maxReconnects()) && c.reconnectWaitFrom().asMillis() == 100i64 && c.reconnectWaitTo().asMillis() == 8000i64, what: "defaults of reconnecting");
+    failed = failed + check(ok: c.pingInterval().asSecs() == 120i64 && c.maxPingsOut() == 2 && c.pendingLimit() == 8388608i64 && c.sendTimeout().asSecs() == 10i64, what: "defaults of sending");
+    failed = failed + check(ok: c.subscriptionMessages() == 65536i64 && c.subscriptionBytes() == 67108864i64 && c.maxMessage() == 67108864i64 && c.inboxPrefix() == "_INBOX", what: "defaults of receiving");
+
+    failed = failed + check(ok: taken(r: c.addServers(url: "c:1")) && c.serverCount() == 3 && !taken(r: c.addServers(url: "http://x")) && c.serverCount() == 3, what: "addServers");
+    failed = failed + check(ok: taken(r: c.setConnectTimeout(timeout: ms(n: 1i64))) && !taken(r: c.setConnectTimeout(timeout: Duration.zero())) && c.connectTimeout().asMillis() == 1i64, what: "setConnectTimeout");
+    failed = failed + check(ok: taken(r: c.setReconnectWait(from: ms(n: 5i64), to: ms(n: 5i64))) && !taken(r: c.setReconnectWait(from: ms(n: 5i64), to: ms(n: 4i64))) && !taken(r: c.setReconnectWait(from: Duration.zero(), to: ms(n: 4i64))), what: "setReconnectWait");
+    failed = failed + check(ok: taken(r: c.setMaxReconnects(rounds: Optional::Some(value: 1i64))) && !taken(r: c.setMaxReconnects(rounds: Optional::Some(value: 0i64))) && taken(r: c.setMaxReconnects(rounds: Optional::None)), what: "setMaxReconnects");
+    failed = failed + check(ok: taken(r: c.setPing(interval: ms(n: 1i64), outstanding: 1)) && !taken(r: c.setPing(interval: Duration.zero(), outstanding: 1)) && !taken(r: c.setPing(interval: ms(n: 1i64), outstanding: 0)), what: "setPing");
+    failed = failed + check(ok: taken(r: c.setPendingLimit(bytes: 1i64, timeout: Duration.zero())) && !taken(r: c.setPendingLimit(bytes: 0i64, timeout: Duration.zero())) && !taken(r: c.setPendingLimit(bytes: 1i64, timeout: ms(n: -1i64))), what: "setPendingLimit");
+    failed = failed + check(ok: taken(r: c.setSubscriptionLimits(messages: 1i64, bytes: 1i64)) && !taken(r: c.setSubscriptionLimits(messages: 0i64, bytes: 1i64)) && !taken(r: c.setSubscriptionLimits(messages: 1i64, bytes: 0i64)), what: "setSubscriptionLimits");
+    failed = failed + check(ok: taken(r: c.setMaxMessage(bytes: 1i64)) && !taken(r: c.setMaxMessage(bytes: 0i64)), what: "setMaxMessage");
+    failed = failed + check(ok: taken(r: c.setInboxPrefix(prefix: "_MINE.x")) && !taken(r: c.setInboxPrefix(prefix: "a.*")) && !taken(r: c.setInboxPrefix(prefix: "")) && c.inboxPrefix() == "_MINE.x", what: "setInboxPrefix");
+    failed = failed + check(ok: !taken(r: c.setNkeySeed(seed: "SUBADSEED".bytes())) && !taken(r: c.setCreds(contents: "nothing".bytes())), what: "credentials that are none");
+    Config d = copy c;
+    failed = failed + check(ok: d.serverCount() == 3 && d.maxMessage() == 1i64 && d.inboxPrefix() == "_MINE.x", what: "a copy has everything");
+    return failed;
+}

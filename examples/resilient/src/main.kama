@@ -1,0 +1,44 @@
+// What a long-running service sets, and how it learns what happens to its connection.
+import { core::println, core::env::envOr, std::concurrent::Isolate, std::time::Duration, nats::Connection, nats::Client, nats::Config, nats::Events, nats::Event, nats::NatsError };
+
+// Log what happens until the connection is closed for good.
+fn void log(Events events) {
+    while (true) {
+        Result<Optional<Event>, NatsError> got = events.next(timeout: Optional::None);
+        Optional<Event> came = match (give got) { case Ok(value: e): give e; case Err(error: e): Optional::None; };
+        Event e = match (give came) { case Some(value: x): give x; case None: { return; } };
+        println(s: e.message());
+    }
+}
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    // Several servers of one cluster are separated by commas; those the cluster tells of are added.
+    Result<Config, NatsError> parsed = Config.parse(url: url);
+    Config config = match (give parsed) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    _ = config.setName(name: "example-service");
+    // Start though no server answers yet, and find a dead one within about a minute.
+    config.setRetryOnFailedConnect(on: true);
+    _ = config.setPing(interval: Duration.fromSecs(s: 20i64), outstanding: 2);
+
+    Result<Connection, NatsError> made = Connection.connect(config: config);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+    Isolate logger = spawn log(events: client.events());
+
+    Result<Unit, NatsError> sent = client.publishText(subject: "example.status", text: "up");
+    match (give sent) { case Ok(value: u): { } case Err(error: e): { conn.close(); return Result::Err(error: give e); } };
+    // A publish does not wait for the server. When it matters that everything arrived, flush does.
+    Result<Unit, NatsError> arrived = client.flush(timeout: Duration.fromSecs(s: 5i64));
+    match (give arrived) { case Ok(value: u): { } case Err(error: e): { conn.close(); return Result::Err(error: give e); } };
+    int64 count = client.stats().messagesOut;
+    string server = client.server();
+    println(s: "${count} message to ${server}");
+    // Ends `logger` too: the last event is Closed.
+    conn.close();
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

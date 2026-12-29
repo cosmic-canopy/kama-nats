@@ -1,0 +1,257 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::concurrent::Locked, std::concurrent::Waker, std::concurrent::Channel,
+         std::concurrent::Receiver, std::concurrent::RecvError, std::time::Duration,
+         nats::NatsError, nats::Message, nats::Headers, nats::encodeHeaders, nats::checkSubject, nats::checkPattern, nats::checkQueue,
+         nats::ServerInfo, nats::Event, nats::Status, nats::Stats, nats::Subscription, nats::Events,
+         nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Deadline };
+export { Client, PendingReply };
+
+// A connection, as everyone but its owner uses it: publish, subscribe, request. `Connection.client` makes one, and
+// `copy client` another; each isolate takes its own, and all share the one connection. A client outlives nothing: once
+// the connection closes, every call on it is `Closed`.
+type resource Client implements Sendable, Copyable<This>(bare: give) {
+    Locked<Core> core;
+    Waker waker;
+    Duration sendLimit;
+    int64 subMessages;
+    int64 subBytes;
+
+    ctor make(Locked<Core> core, Waker waker, Duration sendLimit, int64 subMessages, int64 subBytes) {
+        this.core = give core; this.waker = give waker; this.sendLimit = sendLimit; this.subMessages = subMessages; this.subBytes = subBytes;
+    }
+    friend nats::Connection::client[make];
+    public ctor copy(ref Client source) {
+        this.core = copy source.core; this.waker = copy source.waker; this.sendLimit = source.sendLimit;
+        this.subMessages = source.subMessages; this.subBytes = source.subBytes;
+    }
+
+    // ---- Publish ----
+
+    // Publish a message. It is sent as soon as may be, with whatever else is published meanwhile, and nothing waits for
+    // the server: NATS delivers at most once, and says nothing of a message nobody received. `flush` waits until the
+    // server has everything; JetStream (nats::jetstream) keeps messages and acknowledges them.
+    //
+    // It waits only when the pending limit is reached (Config.setPendingLimit). While the connection is being made again
+    // what is published is kept, up to the same limit, and sent after.
+    public fn Result<Unit, NatsError> publish(const ref string subject, ConstView<uint8> data) {
+        DynamicArray<uint8> none = DynamicArray.empty();
+        return this.send(subject: subject, reply: "", headers: none.view(), data: data, most: this.sendLimit);
+    }
+    // A message of text.
+    public fn Result<Unit, NatsError> publishText(const ref string subject, const ref string text) { return this.publish(subject: subject, data: text.bytes()); }
+    // A message with headers, or one that asks for answers at the subject `reply`.
+    public fn Result<Unit, NatsError> publishWith(const ref string subject, const ref Headers headers, const ref Optional<string> reply, ConstView<uint8> data) {
+        DynamicArray<uint8> block = encodeHeaders(headers: headers);
+        string to = match (reply) { case Some(value: r): copy r; case None: ""; };
+        bool asked = match (reply) { case Some(value: r): true; case None: false; };
+        if (asked) {
+            Optional<NatsError> wrong = checkSubject(s: to);
+            match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        }
+        return this.send(subject: subject, reply: to, headers: block.view(), data: data, most: this.sendLimit);
+    }
+    // Answer a message at its reply subject. `Usage` when it asked for no answer.
+    public fn Result<Unit, NatsError> respond(const ref Message to, ConstView<uint8> data) {
+        Headers none = Headers.empty();
+        return this.respondWith(to: to, headers: none, data: data);
+    }
+    public fn Result<Unit, NatsError> respondText(const ref Message to, const ref string text) { return this.respond(to: to, data: text.bytes()); }
+    public fn Result<Unit, NatsError> respondWith(const ref Message to, const ref Headers headers, ConstView<uint8> data) {
+        Optional<string> asked = to.reply();
+        string subject = match (give asked) { case Some(value: r): give r; case None: { return Result::Err(error: NatsError::Usage(detail: "the message asks for no answer: it has no reply subject")); } };
+        return this.publishWith(subject: subject, headers: headers, reply: Optional::None, data: data);
+    }
+
+    // The checks, and the wait for room.
+    unsafe fn Result<Unit, NatsError> send(const ref string subject, const ref string reply, ConstView<uint8> headers, ConstView<uint8> data, Duration most) {
+        Optional<NatsError> wrong = checkSubject(s: subject);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Deadline deadline = Deadline.none();
+        while (true) {
+            Result<Put, NatsError> put = Result::Ok(value: Put::Quiet);
+            borrow this.core.lock().value() as c { put = c.publish(subject: subject, reply: reply, headers: headers, data: data); }
+            Put p = match (give put) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: give e); } };
+            if (p == Put::Wake) { this.waker.wake(); }
+            if (p != Put::Full) { return Result::Ok(value: Unit::Unit); }
+            if (!deadline.isBounded()) { deadline = Deadline.after(span: most); }
+            Duration left = deadline.remaining();
+            if (left.asNanos() <= 0i64) { return Result::Err(error: NatsError::PendingFull); }
+            Channel<Bell> ch = Channel.bounded(capacity: 1);
+            Receiver<Bell> room = ch.receiver();
+            borrow this.core.lock().value() as c { c.awaitRoom(bytes: cast<int64>(headers.length() + data.length()), bell: ch.sender()); }
+            // What is in the way may be another call's, which has not woken the driver yet.
+            this.waker.wake();
+            Result<Bell, RecvError> rung = room.recvTimeout(timeout: left);
+        }
+    }
+
+    // ---- Subscribe ----
+
+    // Receive what is published to `subject`, where a token may be `*` for any one token and the last `>` for any that
+    // follow. The server learns of it in the order of this client's calls: what this connection publishes after is seen.
+    // A subscription the server refuses says so when it is read.
+    public fn Result<Subscription, NatsError> subscribe(const ref string subject) { return this.subscribeWith(subject: subject, queue: ""); }
+    // As one of the queue group `queue`: each message goes to one of the group's subscriptions, on any connection.
+    public fn Result<Subscription, NatsError> queueSubscribe(const ref string subject, const ref string queue) {
+        Optional<NatsError> wrong = checkQueue(s: queue);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return this.subscribeWith(subject: subject, queue: queue);
+    }
+    unsafe fn Result<Subscription, NatsError> subscribeWith(const ref string subject, const ref string queue) {
+        Optional<NatsError> wrong = checkPattern(s: subject);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Channel<Bell> ch = Channel.bounded(capacity: 1);
+        Receiver<Bell> bell = ch.receiver();
+        Result<int64, NatsError> made = Result::Ok(value: 0i64);
+        borrow this.core.lock().value() as c {
+            made = c.subscribe(subject: copy subject, queue: copy queue, maxMessages: this.subMessages, maxBytes: this.subBytes, bell: ch.sender());
+        }
+        int64 sid = match (give made) { case Ok(value: s): s; case Err(error: e): { return Result::Err(error: give e); } };
+        this.waker.wake();
+        return Result::Ok(value: Subscription.make(core: copy this.core, waker: copy this.waker, bell: give bell, sid: sid));
+    }
+
+    // A subject nobody else uses, to receive answers at: subscribe to it, then publish with it as the reply.
+    public unsafe fn string newInbox() {
+        string s = "";
+        borrow this.core.lock().value() as c { s = c.newInbox(); }
+        return give s;
+    }
+
+    // ---- Request ----
+
+    // Publish a message and wait for its first answer. `NoResponders` at once when nobody is subscribed to the subject,
+    // `Timeout` when no answer came in time: the request may have been acted on all the same.
+    public fn Result<Message, NatsError> request(const ref string subject, ConstView<uint8> data, Duration timeout) {
+        Headers none = Headers.empty();
+        return this.requestWith(subject: subject, headers: none, data: data, timeout: timeout);
+    }
+    public fn Result<Message, NatsError> requestText(const ref string subject, const ref string text, Duration timeout) { return this.request(subject: subject, data: text.bytes(), timeout: timeout); }
+    public unsafe fn Result<Message, NatsError> requestWith(const ref string subject, const ref Headers headers, ConstView<uint8> data, Duration timeout) {
+        Deadline deadline = Deadline.after(span: timeout);
+        Duration most = this.sendLimit;
+        if (timeout.asNanos() < most.asNanos()) { most = timeout; }
+        Result<PendingReply, NatsError> started = this.ask(subject: subject, headers: headers, data: data, most: most);
+        PendingReply answer = match (give started) { case Ok(value: p): give p; case Err(error: e): { return Result::Err(error: give e); } };
+        return answer.wait(timeout: deadline.remaining());
+    }
+    // Send a request and go on: `PendingReply.wait` has its answer, later. For many requests at once from one isolate.
+    public fn Result<PendingReply, NatsError> startRequest(const ref string subject, const ref Headers headers, ConstView<uint8> data) {
+        return this.ask(subject: subject, headers: headers, data: data, most: this.sendLimit);
+    }
+    unsafe fn Result<PendingReply, NatsError> ask(const ref string subject, const ref Headers headers, ConstView<uint8> data, Duration most) {
+        Optional<NatsError> wrong = checkSubject(s: subject);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        DynamicArray<uint8> block = encodeHeaders(headers: headers);
+        Channel<Answer> ch = Channel.bounded(capacity: 1);
+        Result<string, NatsError> asked = Result::Ok(value: "");
+        borrow this.core.lock().value() as c { asked = c.expect(subject: subject, done: ch.sender()); }
+        string reply = match (give asked) { case Ok(value: r): give r; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<Unit, NatsError> sent = this.send(subject: subject, reply: reply, headers: block.view(), data: data, most: most);
+        // `expect` may have written the frame that subscribes to the answers, and then this publish found bytes before it.
+        this.waker.wake();
+        PendingReply pending = PendingReply.make(core: copy this.core, answer: ch.receiver(), reply: give reply);
+        return match (give sent) { case Ok(value: u): Result::Ok(value: give pending); case Err(error: e): { PendingReply unsent = give pending; := Result::Err(error: give e); } };
+    }
+
+    // ---- The connection ----
+
+    // Wait until the server has received everything this connection has published. While the connection is being made
+    // again it waits for that too. `Disconnected` when the connection was lost meanwhile: what was sent before it may not
+    // have arrived.
+    public unsafe fn Result<Unit, NatsError> flush(Duration timeout) {
+        Channel<Flushed> ch = Channel.bounded(capacity: 1);
+        Receiver<Flushed> done = ch.receiver();
+        borrow this.core.lock().value() as c { c.flush(done: ch.sender()); }
+        this.waker.wake();
+        Result<Flushed, RecvError> got = done.recvTimeout(timeout: timeout);
+        return match (got) {
+            case Ok(value: f): match (f) { case Done: Result::Ok(value: Unit::Unit); case Lost: Result::Err(error: NatsError::Disconnected); case Closed: Result::Err(error: NatsError::Closed); };
+            case Err(error: e): Result::Err(error: NatsError::Timeout);
+        };
+    }
+
+    // End every subscription of the connection, as `Subscription.drain` ends one, and take no new one. Publishing goes on,
+    // so what they received can still be answered. `Connection.drain` does this and then closes.
+    public unsafe fn void drain() {
+        borrow this.core.lock().value() as c { c.drain(); }
+        this.waker.wake();
+    }
+
+    // What happens to the connection from now on: lost, made again, refused something.
+    public unsafe fn Events events() {
+        Channel<Event> ch = Channel.bounded(capacity: 64);
+        borrow this.core.lock().value() as c { if (c.status() != Status::Closed) { c.listen(ear: ch.sender()); } }
+        return Events.make(inbox: ch.receiver());
+    }
+    public unsafe fn Status status() {
+        Status s = Status::Closed;
+        borrow this.core.lock().value() as c { s = c.status(); }
+        return s;
+    }
+    public unsafe fn Stats stats() {
+        Stats s = Stats.zero();
+        borrow this.core.lock().value() as c { s = c.stats(); }
+        return s;
+    }
+    // What the server last said of itself.
+    public unsafe fn ServerInfo serverInfo() {
+        ServerInfo i = ServerInfo.none();
+        borrow this.core.lock().value() as c { i = c.serverInfo(); }
+        return give i;
+    }
+    // The server connected to, or the last one, as host:port.
+    public unsafe fn string server() {
+        string s = "";
+        borrow this.core.lock().value() as c { s = c.server(); }
+        return give s;
+    }
+    // The bytes published and not yet taken by the operating system.
+    public unsafe fn int64 pendingBytes() {
+        int64 n = 0i64;
+        borrow this.core.lock().value() as c { n = c.pending(); }
+        return n;
+    }
+}
+
+// The answer to a request that was sent (`Client.startRequest`). Dropping it stops waiting for it.
+type resource PendingReply implements Sendable {
+    Locked<Core> core;
+    Receiver<Answer> answer;
+    string reply;
+    bool settled = false;
+
+    ctor make(Locked<Core> core, Receiver<Answer> answer, string reply) { this.core = give core; this.answer = give answer; this.reply = give reply; }
+    friend Client::ask[make];
+
+    // The first answer, waiting up to `timeout` for it. After `Timeout` it may be waited for again; any other answer is the
+    // last, and a wait after it is `Usage`.
+    public unsafe fn Result<Message, NatsError> wait(Duration timeout) {
+        if (this.settled) { return Result::Err(error: NatsError::Usage(detail: "this request has had its answer")); }
+        Result<Answer, RecvError> got = this.answer.recvTimeout(timeout: timeout);
+        Optional<RecvError> late = match (got) { case Ok(value: a): Optional::None; case Err(error: e): Optional::Some(value: e); };
+        match (late) {
+            case Some(value: e): {
+                if (e == RecvError::Empty) { return Result::Err(error: NatsError::Timeout); }
+                this.settled = true;
+                return Result::Err(error: NatsError::Closed);
+            }
+            case None: { }
+        };
+        this.settled = true;
+        return match (give got) {
+            case Err(error: e): Result::Err(error: NatsError::Timeout);
+            case Ok(value: a): match (give a) {
+                case Failed(error: e): Result::Err(error: give e);
+                case Got(message: m): {
+                    if (m.status() == 503 && m.data().length() == 0) { Message unused = give m; return Result::Err(error: NatsError::NoResponders); }
+                    := Result::Ok(value: give m);
+                }
+            };
+        };
+    }
+
+    unsafe ~PendingReply() {
+        if (this.settled) { return; }
+        borrow this.core.lock().value() as c { c.giveUp(reply: this.reply); }
+    }
+}

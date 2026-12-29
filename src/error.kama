@@ -1,0 +1,267 @@
+import { std::collections::DynamicArray, std::io::IoError, tls::TlsError };
+export { NatsError, ServerError, ServerErrorKind, ConnectError, ConnectAttempt, ApiError };
+
+// What can go wrong talking to NATS. Every failure is a value; a contract violation (an index out of range) panics, as
+// one does on a collection.
+//
+// It is `@nonExhaustive`: a later release may add a kind of failure, so a `match` on it outside this package has a
+// `case _:`, and adding one breaks no caller.
+@nonExhaustive
+type enum NatsError implements Error, Sendable {
+    // A setting that cannot be used: a URL that does not parse, a value out of range, a seed or a .creds file that is
+    // not one.
+    Config(string detail),
+    // A subject, a queue group or a header this client will not send. Nothing was sent.
+    Subject(string detail),
+    // A call that has no meaning in this state or this form. Nothing was sent.
+    Usage(string detail),
+    // The payload and its headers are larger than the server takes (INFO's max_payload). Nothing was sent: the server
+    // would have closed the connection.
+    MaxPayload(int64 size, int64 limit),
+    // The bytes waiting to be sent reached `Config.setPendingLimit` and the server did not take them in time, or the
+    // connection is down and there is no more room to hold what is published meanwhile. Nothing of this call was kept.
+    PendingFull,
+    // The time a call was given passed first. A request that timed out may have been received and acted on.
+    Timeout,
+    // Nobody is subscribed to the subject a request was sent to. The server says so at once.
+    NoResponders,
+    // The connection was lost while this call waited for its answer. What it sent may or may not have been received.
+    Disconnected,
+    // The server stopped answering PING: its machine, or the network to it, is gone without saying so.
+    Unresponsive,
+    // The connection is closed, for good: by `close`, by `drain`, or because it gave up reconnecting.
+    Closed,
+    // The subscription is over, and every message it received has been handed out: it was unsubscribed or drained, or it
+    // reached the number of messages it was limited to.
+    Ended,
+    // The socket failed.
+    Io(IoError error),
+    // The server sent bytes that are not the NATS protocol.
+    Protocol(string detail),
+    // The server refused something, with -ERR.
+    Server(ServerError error),
+    // No server in the list could be connected to. Each attempt is kept, with its own error.
+    Connect(ConnectError error),
+    // TLS failed: its settings would not load, or the handshake or the session failed. `cause` is @kama/tls's account.
+    Tls(string detail, TlsError cause),
+    // The credentials could not be had: a .creds file that cannot be read, or a `Credentials` provider that failed.
+    Credentials(string detail),
+    // A payload, a header or an answer that does not read as what was asked for.
+    Value(string detail),
+    // JetStream refused a request: its code, its finer error code, and its words.
+    Api(ApiError error);
+
+    public const fn string message() {
+        return match (this) {
+            case Config(detail: d): copy d;
+            case Subject(detail: d): copy d;
+            case Usage(detail: d): copy d;
+            case MaxPayload(size: s, limit: l): "the message is ${s} bytes, and the server takes at most ${l} (max_payload)";
+            case PendingFull: "too much is waiting to be sent: the pending limit is reached";
+            case Timeout: "timed out";
+            case NoResponders: "no responders are available for the request";
+            case Disconnected: "the connection was lost";
+            case Unresponsive: "the server stopped answering PING";
+            case Closed: "the connection is closed";
+            case Ended: "the subscription has ended";
+            case Io(error: e): ioMessage(e: e);
+            case Protocol(detail: d): "the server broke the protocol: ".concat(other: d);
+            case Server(error: e): e.message();
+            case Connect(error: e): e.message();
+            case Tls(detail: d, cause: c): copy d;
+            case Credentials(detail: d): copy d;
+            case Value(detail: d): copy d;
+            case Api(error: e): e.message();
+        };
+    }
+
+    // Which refusal this is, when the server sent it.
+    public const fn Optional<ServerErrorKind> serverKind() {
+        return match (this) { case Server(error: e): Optional::Some(value: e.kind()); case _: Optional::None; };
+    }
+
+    // The server's refusal, when this is one.
+    public const fn Optional<ServerError> serverError() {
+        return match (this) { case Server(error: e): Optional::Some(value: copy e); case _: Optional::None; };
+    }
+
+    // JetStream's finer error code (10059 is "stream not found"), when this is its refusal; 0 otherwise.
+    public const fn int32 apiCode() {
+        return match (this) { case Api(error: e): e.errorCode(); case _: 0; };
+    }
+    // Whether JetStream refused a message because its stream, or its key, is not at the sequence it was to follow: somebody
+    // else wrote first. (10071, and 10164 from a stream with replicas.)
+    public const fn bool isConflict() { int32 c = this.apiCode(); return c == 10071 || c == 10164; }
+    // Whether JetStream has no such stream, consumer or message (10059, 10014, 10037).
+    public const fn bool isNotFound() { int32 c = this.apiCode(); return c == 10059 || c == 10014 || c == 10037; }
+}
+
+fn string ioMessage(const ref IoError e) {
+    bool eof = match (e.kind()) { case UnexpectedEof: true; case _: false; };
+    if (eof) { return "the server closed the connection"; }
+    Optional<string> words = e.osMessage();
+    return match (give words) { case Some(value: w): give w; case None: e.message(); };
+}
+
+// What a -ERR means. The words are nats-server's own (its client.go, auth.go and errors.go), compared without case; a
+// server's words this client does not know are `Other`, and `ServerError.text()` has them as sent, whichever it is.
+@nonExhaustive
+type enum ServerErrorKind implements Sendable {
+    // The credentials were refused. The server closes the connection.
+    AuthorizationViolation,
+    // CONNECT did not come in time.
+    AuthenticationTimeout,
+    // The user's JWT expired while it was connected. The server closes the connection.
+    AuthenticationExpired,
+    // The account's JWT expired. The server closes the connection.
+    AccountExpired,
+    // The user was revoked. The server closes the connection.
+    AuthenticationRevoked,
+    // A publish or a subscription the user's permissions do not allow. The connection goes on.
+    PermissionsViolation,
+    // A payload larger than max_payload. The server closes the connection.
+    MaxPayload,
+    MaxConnections,
+    MaxAccountConnections,
+    // More subscriptions than the account may have. The connection goes on.
+    MaxSubscriptions,
+    // The client answered no PING for too long. The server closes the connection.
+    StaleConnection,
+    // The server takes only TLS connections.
+    TlsRequired,
+    InvalidSubject,
+    // The server is taking too many TLS connections at once; try again later.
+    Throttled,
+    // The client spoke something the server does not know, or a line longer than it takes.
+    ProtocolViolation,
+    Other;
+
+    // Whether the server goes on with the connection after it. For the rest it closes the connection.
+    public const fn bool survivable() {
+        return match (this) { case PermissionsViolation: true; case MaxSubscriptions: true; case InvalidSubject: true; case _: false; };
+    }
+
+    // Whether it is about who the client is: trying again with the same credentials gets the same answer.
+    public const fn bool isAuth() {
+        return match (this) {
+            case AuthorizationViolation: true; case AuthenticationExpired: true; case AccountExpired: true;
+            case AuthenticationRevoked: true; case _: false;
+        };
+    }
+}
+
+type resource ServerError implements Error, Sendable, Copyable<This>(bare: give) {
+    ServerErrorKind which;
+    string words;
+
+    // Read from -ERR's text, with or without its quotes.
+    public ctor parse(const ref string text) {
+        string t = text.trim();
+        isize n = t.length();
+        if (n >= 2 && t[0] == 39ui8 && t[n - 1] == 39ui8) { t = t.substring(start: 1, end: n - 1); }
+        this.which = kindOf(lower: t.toLower());
+        this.words = give t;
+    }
+    public ctor copy(ref ServerError source) { this.which = source.which; this.words = copy source.words; }
+
+    public const fn ServerErrorKind kind() { return this.which; }
+    // The server's words, without the quotes it puts around them.
+    public const fn const ref string text() { return this.words; }
+    public const fn string message() { return "the server says: ".concat(other: this.words); }
+
+    // For a permissions violation: whether it was about a publish (else a subscription).
+    public const fn bool aboutPublish() {
+        return this.words.startsWithIgnoringAsciiCase(prefix: "Permissions Violation for Publish");
+    }
+    // For a permissions violation: the subject it names; "" when it names none.
+    public const fn string subject() { return quotedAfter(text: this.words, mark: " to \""); }
+    // For a permissions violation on a queue subscription: the queue group; "" when it names none.
+    public const fn string queue() { return quotedAfter(text: this.words, mark: "using queue \""); }
+    // For a permissions violation on a subscription: which one, where the server says so (2.15 and later); "" otherwise.
+    public const fn string subscriptionId() { return quotedAfter(text: this.words, mark: "(sid \""); }
+}
+
+fn string quotedAfter(const ref string text, const ref string mark) {
+    Optional<isize> at = text.find(substring: mark);
+    isize from = match (at) { case Some(value: i): i + mark.length(); case None: -1; };
+    if (from < 0) { return ""; }
+    Optional<isize> close = text.findFrom(substring: "\"", start: from);
+    return match (close) { case Some(value: j): text.substring(start: from, end: j); case None: ""; };
+}
+
+fn ServerErrorKind kindOf(const ref string lower) {
+    if (lower.startsWith(prefix: "permissions violation")) { return ServerErrorKind::PermissionsViolation; }
+    if (lower.startsWith(prefix: "authorization violation")) { return ServerErrorKind::AuthorizationViolation; }
+    if (lower.startsWith(prefix: "authentication timeout")) { return ServerErrorKind::AuthenticationTimeout; }
+    if (lower.startsWith(prefix: "user authentication expired")) { return ServerErrorKind::AuthenticationExpired; }
+    if (lower.startsWith(prefix: "user authentication revoked")) { return ServerErrorKind::AuthenticationRevoked; }
+    if (lower.startsWith(prefix: "account authentication expired")) { return ServerErrorKind::AccountExpired; }
+    if (lower.startsWith(prefix: "maximum payload")) { return ServerErrorKind::MaxPayload; }
+    if (lower.startsWith(prefix: "maximum connections exceeded")) { return ServerErrorKind::MaxConnections; }
+    if (lower.startsWith(prefix: "maximum account active connections exceeded")) { return ServerErrorKind::MaxAccountConnections; }
+    if (lower.startsWith(prefix: "maximum subscriptions exceeded")) { return ServerErrorKind::MaxSubscriptions; }
+    if (lower.startsWith(prefix: "stale connection")) { return ServerErrorKind::StaleConnection; }
+    if (lower.startsWith(prefix: "secure connection - tls required")) { return ServerErrorKind::TlsRequired; }
+    if (lower.startsWith(prefix: "invalid publish subject") || lower.startsWith(prefix: "invalid subject")
+        || lower.startsWith(prefix: "invalid subscription")) { return ServerErrorKind::InvalidSubject; }
+    if (lower.startsWith(prefix: "connection throttling is active")) { return ServerErrorKind::Throttled; }
+    if (lower.startsWith(prefix: "unknown protocol operation") || lower.startsWith(prefix: "maximum control line exceeded")
+        || lower.startsWith(prefix: "invalid client protocol") || lower.startsWith(prefix: "no responders requires headers")
+        || lower.startsWith(prefix: "parser error")) { return ServerErrorKind::ProtocolViolation; }
+    return ServerErrorKind::Other;
+}
+
+// One server tried, and why it did not do.
+type resource ConnectAttempt implements Sendable, Copyable<This>(bare: give) {
+    string where;
+    string why;
+    public ctor make(string place, string reason) { this.where = give place; this.why = give reason; }
+    public ctor copy(ref ConnectAttempt source) { this.where = copy source.where; this.why = copy source.why; }
+    // The server, as host and port, and the address tried when the host has several.
+    public const fn const ref string place() { return this.where; }
+    public const fn const ref string reason() { return this.why; }
+}
+
+// Every attempt a connect made, in order.
+type resource ConnectError implements Error, Sendable, Copyable<This>(bare: give) {
+    DynamicArray<ConnectAttempt> tries;
+    public ctor make() { this.tries = DynamicArray.empty(); }
+    public ctor copy(ref ConnectError source) { this.tries = copy source.tries; }
+    public fn void add(ConnectAttempt attempt) { this.tries.add(item: give attempt); }
+    public const fn isize count() { return this.tries.length(); }
+    public const fn const ref ConnectAttempt attempt(isize index) { return this.tries[index]; }
+    public const fn string message() {
+        if (this.tries.length() == 0) { return "could not connect: there is no server to try"; }
+        string all = "could not connect";
+        isize i = 0;
+        while (i < this.tries.length()) {
+            string lead = "; ";
+            if (i == 0) { lead = ": "; }
+            all = all.concat(other: lead).concat(other: this.tries[i].place()).concat(other: ": ").concat(other: this.tries[i].reason());
+            i = i + 1;
+        }
+        return give all;
+    }
+}
+
+// JetStream's refusal of a request, as its API gives it: an HTTP-like code (404, 400, 503), a finer code that names the
+// reason (10059: stream not found; 10071: wrong last sequence), and the server's words.
+type resource ApiError implements Error, Sendable, Copyable<This>(bare: give) {
+    int32 status;
+    int32 fine;
+    string words;
+    public ctor make(int32 code, int32 errorCode, string description) {
+        this.status = code; this.fine = errorCode; this.words = give description;
+    }
+    public ctor copy(ref ApiError source) { this.status = source.status; this.fine = source.fine; this.words = copy source.words; }
+    public const fn int32 code() { return this.status; }
+    public const fn int32 errorCode() { return this.fine; }
+    public const fn const ref string description() { return this.words; }
+    public const fn string message() {
+        int32 c = this.status;
+        int32 f = this.fine;
+        string head = "JetStream refused: ".concat(other: this.words);
+        if (f == 0) { return head.concat(other: " (${c})"); }
+        return head.concat(other: " (${c}, error ${f})");
+    }
+}

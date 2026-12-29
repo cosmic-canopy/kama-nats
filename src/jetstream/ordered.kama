@@ -1,0 +1,182 @@
+import { std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, nats::NatsError, nats::Nuid, nats::wire::Api, nats::wire::Fields, nats::wire::Deadline, nats::wire::STREAM_GONE,
+         Messages, ConsumeOptions, ConsumerConfig, ConsumerInfo, Consumer, Delivery, Deliver, AckPolicy, JetStream, shorter };
+export { OrderedMessages };
+
+// How long to wait for a consumer that takes another's place, and how often, before giving one the full time. A server that
+// was killed is given one of three for 45 s and more (nats-server 2.12, a cluster of three), and then nobody answers:
+// asking again finds another server sooner than waiting does.
+comptime int64 QUICK_MS = 2000i64;
+comptime int32 QUICK_TRIES = 6;
+
+// A stream's messages in order, each exactly once, for one reader that keeps its own account of what it did with them: to
+// load a state, to replay, to watch (`JetStream.ordered`). Nothing is acknowledged. It reads through a consumer of its own,
+// and makes a new one from where it was whenever a message is missing, or the consumer is gone or silent. That consumer lives
+// on one server; when it dies, the next message is late by two missed heartbeats, 10 s, and by the making of another.
+type resource OrderedMessages implements Sendable {
+    JetStream js;
+    string stream;
+    ConsumerConfig config;
+    Optional<Messages> reading;
+    string consumer;
+    // Where to go on from: after `last`, once `placed`; before that, wherever the configuration says.
+    uint64 last;
+    bool placed = false;
+    // Whether there ever was a consumer.
+    bool begun = false;
+    // How many the present consumer gave, and since when it is there.
+    uint64 given = 0ui64;
+    Instant since;
+    uint64 waiting = 0ui64;
+    // How many were handed out in all, and how many that must be to have caught up with what was there when the present
+    // consumer was made.
+    uint64 handed = 0ui64;
+    uint64 goal = 0ui64;
+    int32 failures = 0;
+    bool telling = false;
+    bool over = false;
+
+    ctor make(JetStream js, string stream, ConsumerConfig config) {
+        this.js = give js; this.stream = give stream; this.config = give config; this.reading = Optional::None; this.consumer = ""; this.last = 0ui64;
+        this.since = monotonicNow();
+    }
+    friend JetStream::orderedWith[make, renew];
+
+    // The next message, waiting for it: up to `timeout`, or for as long as it takes with None. No message in time is
+    // `Ok(None)`. An error is the end: `Closed` with the connection, `Api` when the stream is gone.
+    public fn Result<Optional<Delivery>, NatsError> next(Optional<Duration> timeout) {
+        if (this.over) { return Result::Err(error: NatsError::Ended); }
+        Deadline until = match (timeout) { case Some(value: d): Deadline.after(span: d); case None: Deadline.none(); };
+        while (true) {
+            bool none = match (this.reading) { case Some(value: r): false; case None: true; };
+            if (none) {
+                Result<Unit, NatsError> made = this.renew();
+                match (give made) {
+                    case Ok(value: u): { if (this.telling) { return Result::Ok(value: Optional::None); } }
+                    case Err(error: e): {
+                        if (lasting(e: e)) { this.over = true; return Result::Err(error: give e); }
+                        // No leader, no connection; or no answer, and then it has waited already.
+                        bool waited = match (e) { case Timeout: true; case _: false; };
+                        if (waited) { this.failures = this.failures + 1; } else { this.rest(until: until); }
+                        if (until.hasPassed()) { return Result::Ok(value: Optional::None); }
+                        continue;
+                    }
+                };
+            }
+            Optional<Duration> left = Optional::None;
+            if (until.isBounded()) { left = Optional::Some(value: until.remaining()); }
+            Result<Optional<Delivery>, NatsError> got = Result::Ok(value: Optional::None);
+            match (this.reading) { case Some(value: r): { got = r.next(timeout: left); } case None: { } };
+            Optional<Delivery> came = Optional::None;
+            match (give got) {
+                case Ok(value: x): { came = give x; }
+                case Err(error: e): {
+                    bool end = match (e) { case Closed: true; case Ended: true; case _: false; };
+                    if (end || lasting(e: e)) { this.over = true; return Result::Err(error: give e); }
+                    // One that ended before it gave anything, or lasted: the next may do no better.
+                    bool early = this.given == 0ui64 && this.since.elapsed().asSecs() < 30i64;
+                    this.leave();
+                    if (early) { this.rest(until: until); }
+                    if (until.hasPassed()) { return Result::Ok(value: Optional::None); }
+                    continue;
+                }
+            };
+            Delivery d = match (give came) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::None); } };
+            if (d.consumerSequence() != this.given + 1ui64) {
+                // One was lost on its way.
+                this.leave();
+                continue;
+            }
+            this.given = this.given + 1ui64;
+            this.handed = this.handed + 1ui64;
+            this.failures = 0;
+            this.last = d.sequence();
+            this.placed = true;
+            this.waiting = wideOf(n: d.pending());
+            return Result::Ok(value: Optional::Some(value: give d));
+        }
+    }
+
+    // How many messages were still to come when the last one was sent; before the first, when it began.
+    public const fn uint64 pending() { return this.waiting; }
+
+    // For a watcher: have `next` answer None, too, when there is another consumer; and whether all that was there when the
+    // present one was made has been handed out.
+    fn void tellRenewals() { this.telling = true; }
+    const fn bool isLevel() { return this.handed >= this.goal; }
+    friend nats::kv::Watcher::make[tellRenewals, isLevel];
+    friend nats::kv::Watcher::next[isLevel];
+
+    // Wait before the next try: longer each time, up to 5 s.
+    fn void rest(const ref Deadline until) {
+        this.failures = this.failures + 1;
+        int64 ms = 250i64 * cast<int64>(this.failures);
+        if (ms > 5000i64) { ms = 5000i64; this.failures = 20; }
+        Duration pause = Duration.fromMillis(ms: ms);
+        if (until.isBounded()) { pause = shorter(a: pause, b: until.remaining()); }
+        sleep(d: pause);
+    }
+
+    // A consumer from where this is.
+    fn Result<Unit, NatsError> renew() {
+        ConsumerConfig c = copy this.config;
+        if (this.placed) { c.setDeliver(from: Deliver::BySequence(sequence: plus(a: this.last, b: 1ui64))); }
+        Nuid ids = Nuid.make();
+        string name = ids.next();
+        c.setName(name: copy name);
+        JetStream asking = copy this.js;
+        if (this.begun && this.failures < QUICK_TRIES) { _ = asking.setTimeout(limit: shorter(a: this.js.timeout(), b: Duration.fromMillis(ms: QUICK_MS))); }
+        Result<ConsumerInfo, NatsError> made = asking.createConsumer(stream: this.stream, config: c);
+        ConsumerInfo info = match (give made) {
+            case Ok(value: i): give i;
+            case Err(error: e): {
+                // It may be there all the same.
+                bool unknown = match (e) { case Timeout: true; case _: false; };
+                if (unknown) { this.js.dropConsumer(stream: this.stream, name: name); }
+                return Result::Err(error: give e);
+            }
+        };
+        this.begun = true;
+        this.consumer = info.name();
+        this.given = 0ui64;
+        this.since = monotonicNow();
+        this.waiting = info.pending();
+        this.goal = plus(a: this.handed, b: this.waiting);
+        // When there is nothing to begin with, or only what is new is wanted, the next consumer must start where this one
+        // does, though nothing came yet: 0 in an empty stream.
+        if (!this.placed && (this.waiting == 0ui64 || this.config.field(name: "deliver_policy") == "\"new\"")) { this.last = info.deliveredSequence(); this.placed = true; }
+        Consumer reader = this.js.consumer(stream: this.stream, name: this.consumer);
+        ConsumeOptions options = ConsumeOptions.make();
+        // No more than a request may ask for, which the server's own configuration may limit.
+        Duration life = Duration.fromSecs(s: 30i64);
+        Duration most = info.config().maxExpires();
+        if (most.asNanos() > 0i64) { life = shorter(a: life, b: most); }
+        _ = options.setExpires(life: life, heartbeat: shorter(a: Duration.fromSecs(s: 5i64), b: Duration.fromNanos(n: life.asNanos() / 2i64)));
+        int64 batch = info.config().maxBatch();
+        if (batch > 0i64 && batch < 500i64) { _ = options.setMaxMessages(count: batch); }
+        Result<Messages, NatsError> read = reader.messagesWith(options: give options);
+        match (give read) { case Ok(value: m): { m.doubt(); this.reading = Optional::Some(value: give m); } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Unit::Unit);
+    }
+    // The server deletes it by itself, after a while.
+    fn void leave() {
+        this.reading = Optional::None;
+        if (this.consumer.length() > 0) { this.js.dropConsumer(stream: this.stream, name: this.consumer); this.consumer = ""; }
+    }
+
+    ~OrderedMessages() { this.leave(); }
+}
+
+// Whether trying again is of no use.
+fn bool lasting(const ref NatsError e) {
+    if (e.apiCode() == STREAM_GONE) { return true; }
+    return match (e) {
+        case Closed: true;
+        case Api(error: a): a.code() == 400 || a.description().toLower().startsWith(prefix: "exceeded maxrequest");
+        case Usage(detail: d): true;
+        case Server(error: s): true;
+        case _: false;
+    };
+}
+// What a server says may be any number at all.
+fn uint64 plus(uint64 a, uint64 b) { if (b > 18446744073709551615ui64 - a) { return 18446744073709551615ui64; } return a + b; }
+fn uint64 wideOf(int64 n) { if (n < 0i64) { return 0ui64; } return cast<uint64>(n); }

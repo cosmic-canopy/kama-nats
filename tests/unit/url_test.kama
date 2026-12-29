@@ -1,0 +1,64 @@
+import { std::collections::DynamicArray, nats::NatsError, nats::ServerUrl, nats::parseServers, check, same };
+export { urlTests };
+
+// host:port, then "+tls", and the login as user/password.
+fn string shown(Result<ServerUrl, NatsError> r) {
+    ServerUrl u = match (give r) { case Ok(value: x): give x; case Err(error: e): { return "! ".concat(other: e.message()); } };
+    string s = u.address();
+    if (u.tls()) { s = s.concat(other: "+tls"); }
+    string user = match (u.user()) { case Some(value: x): " ".concat(other: x); case None: ""; };
+    string pass = match (u.password()) { case Some(value: x): "/".concat(other: x); case None: ""; };
+    return s.concat(other: user).concat(other: pass);
+}
+fn int32 reads(string text, string want) { return same(got: shown(r: ServerUrl.parse(text: text)), want: give want, what: "the URL ".concat(other: text)); }
+fn int32 refuses(string text, string part) {
+    string got = shown(r: ServerUrl.parse(text: text));
+    return check(ok: got.startsWith(prefix: "! ") && got.contains(substring: part), what: "the URL ".concat(other: text).concat(other: " is refused for its ").concat(other: part).concat(other: ": ").concat(other: got));
+}
+
+fn int32 urlTests() {
+    int32 failed = reads(text: "nats://h:4333", want: "h:4333");
+    failed = failed + reads(text: "h", want: "h:4222");
+    failed = failed + reads(text: " nats://h/ ", want: "h:4222");
+    failed = failed + reads(text: "NATS://h:1", want: "h:1");
+    failed = failed + reads(text: "tls://h", want: "h:4222+tls");
+    failed = failed + reads(text: "h:65535", want: "h:65535");
+    failed = failed + reads(text: "nats://token@h", want: "h:4222 token");
+    failed = failed + reads(text: "nats://u:p@h:5", want: "h:5 u/p");
+    failed = failed + reads(text: "nats://u:@h", want: "h:4222 u/");
+    failed = failed + reads(text: "nats://u%40x:p%3A%2f%25@h", want: "h:4222 u@x/p:/%");
+    failed = failed + reads(text: "nats://u:p:q@h", want: "h:4222 u/p:q");
+    failed = failed + reads(text: "nats://u:p@q@h", want: "h:4222 u/p@q");
+    failed = failed + reads(text: "nats://[::1]:7", want: "[::1]:7");
+    failed = failed + reads(text: "[fe80::1]", want: "[fe80::1]:4222");
+    failed = failed + refuses(text: "", part: "no host");
+    failed = failed + refuses(text: "nats://", part: "no host");
+    failed = failed + refuses(text: "nats://:4222", part: "no host");
+    failed = failed + refuses(text: "http://h", part: "nats:// or tls://");
+    failed = failed + refuses(text: "ws://h", part: "WebSocket");
+    failed = failed + refuses(text: "nats://h:0", part: "port");
+    failed = failed + refuses(text: "nats://h:65536", part: "port");
+    failed = failed + refuses(text: "nats://h:99999999999999999999", part: "port");
+    failed = failed + refuses(text: "nats://h:4x", part: "port");
+    failed = failed + refuses(text: "nats://h/path", part: "host");
+    failed = failed + refuses(text: "nats://h?x=1", part: "host");
+    failed = failed + refuses(text: "nats://a b", part: "host");
+    failed = failed + refuses(text: "nats://@h", part: "no user");
+    failed = failed + refuses(text: "nats://[::1", part: "bracket");
+    failed = failed + refuses(text: "nats://[::1]x", part: "not a port");
+    // An error never shows a password.
+    string secret = shown(r: ServerUrl.parse(text: "nats://u:hunter2@h:bad"));
+    failed = failed + check(ok: !secret.contains(substring: "hunter2"), what: "a password in an error: ${secret}");
+
+    DynamicArray<ServerUrl> some = match (parseServers(text: "nats://a, tls://b:2 ,c")) { case Ok(value: x): give x; case Err(error: e): DynamicArray.empty(); };
+    failed = failed + check(ok: some.length() == 3 && some[1].address() == "b:2" && some[1].tls() && some[2].address() == "c:4222", what: "servers between commas");
+    failed = failed + check(ok: match (parseServers(text: "a,b:x")) { case Ok(value: x): false; case Err(error: e): true; }, what: "one bad server among them");
+
+    // Another server of the cluster.
+    ServerUrl by = match (ServerUrl.parse(text: "tls://u:p@nats.example.com:4222")) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
+    ServerUrl found = match (ServerUrl.discovered(address: "10.0.0.2:4223", by: by)) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
+    failed = failed + check(ok: found.address() == "10.0.0.2:4223" && found.tls() && found.hasLogin() && found.tlsName() == "nats.example.com", what: "a discovered address keeps the name its certificate has");
+    found = match (ServerUrl.discovered(address: "n2.example.com:4222", by: by)) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
+    failed = failed + check(ok: found.tlsName() == "n2.example.com", what: "a discovered name is its own");
+    return failed;
+}

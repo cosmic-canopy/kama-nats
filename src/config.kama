@@ -1,0 +1,313 @@
+import { std::collections::DynamicArray, std::collections::ConstView, std::memory::Owned, std::time::Duration, nats::NatsError, nats::ServerUrl,
+         nats::parseServers, nats::Credentials, nats::UserPassword, nats::Token, nats::NkeySeed, nats::Creds, nats::CredsFile, nats::Dialer,
+         nats::checkSubject, nats::nkeys::KeyPair };
+export { Config, TlsVerify, TlsSettings };
+
+// Everything a connection is made from: where the servers are, who the client is, and how it behaves when a server goes.
+// Each default is safe to leave alone; each `set` checks its value and answers `Config` when it cannot be used.
+//
+//     Config config = Config.parse(url: "nats://localhost:4222")…;
+//     _ = config.setName(name: "orders");
+//
+// The defaults, and where they are not nats.go's (docs/ROADMAP.md, "Decisions"):
+//   connect timeout      5 s for each server tried (nats.go: 2 s)
+//   reconnecting         on, and never given up (nats.go: 60 attempts), 100 ms growing to 8 s between rounds
+//   ping                 every 2 min, and 2 may go unanswered
+//   pending limit        8 MiB waiting to be sent, connected or not
+//   a subscription holds 65,536 messages or 64 MiB before it drops
+type resource Config implements Sendable, Copyable<This>(bare: give) {
+    DynamicArray<ServerUrl> list;
+    string nameText = "";
+    string inbox = "_INBOX";
+    DynamicArray<Owned<Credentials>> provider;     // none or one
+    DynamicArray<Owned<Dialer>> dialing;           // none or one
+    TlsSettings tlsChoice;
+    Duration connectLimit;
+    bool retryFirst = false;
+    bool reconnecting = true;
+    int64 maxRounds = -1i64;
+    Duration waitFrom;
+    Duration waitTo;
+    bool ordered = false;
+    bool discover = true;
+    Duration pingEvery;
+    int32 pingsOut = 2;
+    bool echoing = true;
+    bool pedanticMode = false;
+    int64 pendingBytes = 8388608i64;
+    Duration sendLimit;
+    int64 subMessages = 65536i64;
+    int64 subBytes = 67108864i64;
+    int64 largest = 67108864i64;
+
+    ctor of(DynamicArray<ServerUrl> servers) {
+        this.list = give servers;
+        this.provider = DynamicArray.empty();
+        this.dialing = DynamicArray.empty();
+        this.tlsChoice = TlsSettings.none();
+        this.connectLimit = Duration.fromSecs(s: 5i64);
+        this.waitFrom = Duration.fromMillis(ms: 100i64);
+        this.waitTo = Duration.fromSecs(s: 8i64);
+        this.pingEvery = Duration.fromSecs(s: 120i64);
+        this.sendLimit = Duration.fromSecs(s: 10i64);
+    }
+
+    // From one URL, or several separated by commas: the servers of one cluster. The login in a URL is that server's own;
+    // it goes before what `setUser` and the others set.
+    public ctor Result<Config, NatsError> parse(const ref string url) {
+        Result<DynamicArray<ServerUrl>, NatsError> read = parseServers(text: url);
+        return match (give read) { case Ok(value: s): Result::Ok(value: Config.of(servers: give s)); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // A copy has its own `fork()` of the credentials provider and of the dialer.
+    public ctor copy(ref Config source) {
+        this.list = copy source.list;
+        this.nameText = copy source.nameText;
+        this.inbox = copy source.inbox;
+        this.provider = DynamicArray.empty();
+        if (source.provider.length() > 0) { this.provider.add(item: source.provider[0].fork()); }
+        this.dialing = DynamicArray.empty();
+        if (source.dialing.length() > 0) { this.dialing.add(item: source.dialing[0].fork()); }
+        this.tlsChoice = copy source.tlsChoice;
+        this.connectLimit = source.connectLimit; this.retryFirst = source.retryFirst; this.reconnecting = source.reconnecting;
+        this.maxRounds = source.maxRounds; this.waitFrom = source.waitFrom; this.waitTo = source.waitTo;
+        this.ordered = source.ordered; this.discover = source.discover; this.pingEvery = source.pingEvery; this.pingsOut = source.pingsOut;
+        this.echoing = source.echoing; this.pedanticMode = source.pedanticMode; this.pendingBytes = source.pendingBytes;
+        this.sendLimit = source.sendLimit; this.subMessages = source.subMessages; this.subBytes = source.subBytes; this.largest = source.largest;
+    }
+
+    // ---- Where ----
+
+    // More servers of the same cluster, separated by commas.
+    public fn Result<Unit, NatsError> addServers(const ref string url) {
+        Result<DynamicArray<ServerUrl>, NatsError> read = parseServers(text: url);
+        match (give read) {
+            case Ok(value: more): { isize i = 0; while (i < more.length()) { this.list.add(item: copy more[i]); i = i + 1; } }
+            case Err(error: e): { return Result::Err(error: give e); }
+        };
+        return Result::Ok(value: Unit::Unit);
+    }
+    // Try the servers in the order given. Otherwise the order is random, so a cluster's clients spread over it.
+    public fn void setOrdered(bool on) { this.ordered = on; }
+    // Whether to learn the cluster's other servers from the one connected to, and go to them too when it is lost. On.
+    // Turn it off when the addresses servers know each other by cannot be reached from here.
+    public fn void setDiscover(bool on) { this.discover = on; }
+    // How to open the transport to a server, instead of TCP to its address.
+    public fn void setDialer(Owned<Dialer> dialer) { this.dialing.clear(); this.dialing.add(item: give dialer); }
+
+    // ---- Who ----
+
+    // The name monitoring shows for this connection.
+    public fn Result<Unit, NatsError> setName(string name) { this.nameText = give name; return Result::Ok(value: Unit::Unit); }
+    // Each of these replaces the one before it.
+    public fn Result<Unit, NatsError> setUser(string user, string password) {
+        if (user.length() == 0) { return Result::Err(error: NatsError::Config(detail: "the user is empty")); }
+        Owned<Credentials> c = new UserPassword.make(user: give user, password: give password);
+        this.setCredentials(provider: give c);
+        return Result::Ok(value: Unit::Unit);
+    }
+    public fn Result<Unit, NatsError> setToken(string token) {
+        if (token.length() == 0) { return Result::Err(error: NatsError::Config(detail: "the token is empty")); }
+        Owned<Credentials> c = new Token.make(token: give token);
+        this.setCredentials(provider: give c);
+        return Result::Ok(value: Unit::Unit);
+    }
+    // A user's nkey, by its seed ("SU…"). Its bytes may be wiped after.
+    public fn Result<Unit, NatsError> setNkeySeed(ConstView<uint8> seed) {
+        Result<KeyPair, NatsError> made = KeyPair.fromSeed(seed: seed);
+        KeyPair pair = match (give made) { case Ok(value: p): give p; case Err(error: e): { return Result::Err(error: give e); } };
+        Owned<Credentials> c = new NkeySeed.make(pair: give pair);
+        this.setCredentials(provider: give c);
+        return Result::Ok(value: Unit::Unit);
+    }
+    // A `.creds` file: a user's JWT and nkey. It is read at each connect, never here, so a renewed file is picked up.
+    public fn Result<Unit, NatsError> setCredsFile(string path) {
+        if (path.length() == 0) { return Result::Err(error: NatsError::Config(detail: "the credentials file's path is empty")); }
+        Owned<Credentials> c = new CredsFile.make(path: give path);
+        this.setCredentials(provider: give c);
+        return Result::Ok(value: Unit::Unit);
+    }
+    // What a `.creds` file holds, for one that comes from elsewhere. Its bytes may be wiped after.
+    public fn Result<Unit, NatsError> setCreds(ConstView<uint8> contents) {
+        Result<Owned<Creds>, NatsError> parsed = new Creds.parse(contents: contents);
+        Owned<Creds> creds = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        this.setCredentials(provider: give creds);
+        return Result::Ok(value: Unit::Unit);
+    }
+    public fn void setCredentials(Owned<Credentials> provider) { this.provider.clear(); this.provider.add(item: give provider); }
+    // What the subjects made for replies start with, "_INBOX" unless set: for a user whose permissions allow another.
+    public fn Result<Unit, NatsError> setInboxPrefix(string prefix) {
+        Optional<NatsError> wrong = checkSubject(s: prefix);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        this.inbox = give prefix;
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    // ---- TLS ----
+
+    // TLS for every server, whatever its URL says, with these settings. A tls:// URL, or a server that requires TLS, uses
+    // it with the defaults: the system's roots, and the certificate's name checked.
+    public fn void setTls(TlsSettings settings) { this.tlsChoice = give settings; }
+
+    // ---- When a server goes, or does not come ----
+
+    // How long each server may take to answer, from the name's lookup to the login. Each round tries every server.
+    public fn Result<Unit, NatsError> setConnectTimeout(Duration timeout) {
+        if (timeout.asMillis() < 1i64) { return Result::Err(error: NatsError::Config(detail: "the connect timeout must be at least 1 ms")); }
+        this.connectLimit = timeout;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // Whether `Connection.connect` returns a connection that keeps trying when no server answers at first. Off: it is an
+    // error. What is published before a server answers waits, up to the pending limit.
+    public fn void setRetryOnFailedConnect(bool on) { this.retryFirst = on; }
+    // Whether a lost connection is made again. On.
+    public fn void setReconnect(bool on) { this.reconnecting = on; }
+    // How many rounds over all the servers a reconnect makes before the connection closes for good; None for no end.
+    public fn Result<Unit, NatsError> setMaxReconnects(Optional<int64> rounds) {
+        int64 n = match (rounds) { case Some(value: r): r; case None: -1i64; };
+        bool wrong = match (rounds) { case Some(value: r): r < 1i64; case None: false; };
+        if (wrong) { return Result::Err(error: NatsError::Config(detail: "the number of reconnect rounds must be at least 1; turn reconnecting off with setReconnect")); }
+        this.maxRounds = n;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // The wait between two rounds: `from` after the first, doubled after each, at most `to`, and shortened at random by up
+    // to half so that a server's clients do not all come back at once. The first round is made at once.
+    public fn Result<Unit, NatsError> setReconnectWait(Duration from, Duration to) {
+        if (from.asMillis() < 1i64 || to.asNanos() < from.asNanos()) { return Result::Err(error: NatsError::Config(detail: "the reconnect wait must be at least 1 ms, and must not shrink")); }
+        this.waitFrom = from; this.waitTo = to;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // PING the server this often, and take the connection for lost when `outstanding` of them have no answer.
+    public fn Result<Unit, NatsError> setPing(Duration interval, int32 outstanding) {
+        if (interval.asMillis() < 1i64 || outstanding < 1) { return Result::Err(error: NatsError::Config(detail: "the ping interval must be at least 1 ms, and at least 1 may be outstanding")); }
+        this.pingEvery = interval; this.pingsOut = outstanding;
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    // ---- What is sent and received ----
+
+    // Whether this connection's own subscriptions receive what it publishes. On.
+    public fn void setEcho(bool on) { this.echoing = on; }
+    // Have the server check every subject it is sent: for tests.
+    public fn void setPedantic(bool on) { this.pedanticMode = on; }
+    // The most bytes that wait to be sent. While connected, a publish that finds them full waits up to `timeout` for room;
+    // while the connection is down, it fails at once. One message larger than the limit still goes when nothing waits.
+    public fn Result<Unit, NatsError> setPendingLimit(int64 bytes, Duration timeout) {
+        if (bytes < 1i64 || timeout.isNegative()) { return Result::Err(error: NatsError::Config(detail: "the pending limit must be at least 1 byte, and its timeout must not be negative")); }
+        this.pendingBytes = bytes; this.sendLimit = timeout;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // What a subscription holds before it drops what comes: a consumer slower than its publishers loses messages rather
+    // than memory. `Subscription.setLimits` changes one.
+    public fn Result<Unit, NatsError> setSubscriptionLimits(int64 messages, int64 bytes) {
+        if (messages < 1i64 || bytes < 1i64) { return Result::Err(error: NatsError::Config(detail: "a subscription must hold at least 1 message and 1 byte")); }
+        this.subMessages = messages; this.subBytes = bytes;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // The largest message taken from a server; a larger one breaks the connection. The server's max_payload may be up to
+    // 64 MiB, which is the default here.
+    public fn Result<Unit, NatsError> setMaxMessage(int64 bytes) {
+        if (bytes < 1i64) { return Result::Err(error: NatsError::Config(detail: "the largest message must be at least 1 byte")); }
+        this.largest = bytes;
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    // ---- Read back ----
+
+    public const fn isize serverCount() { return this.list.length(); }
+    public const fn const ref ServerUrl server(isize index) { return this.list[index]; }
+    public const fn const ref string name() { return this.nameText; }
+    public const fn const ref string inboxPrefix() { return this.inbox; }
+    public const fn const ref TlsSettings tls() { return this.tlsChoice; }
+    public const fn Duration connectTimeout() { return this.connectLimit; }
+    public const fn bool retryOnFailedConnect() { return this.retryFirst; }
+    public const fn bool reconnect() { return this.reconnecting; }
+    public const fn Optional<int64> maxReconnects() { if (this.maxRounds < 0i64) { return Optional::None; } return Optional::Some(value: this.maxRounds); }
+    public const fn Duration reconnectWaitFrom() { return this.waitFrom; }
+    public const fn Duration reconnectWaitTo() { return this.waitTo; }
+    public const fn bool isOrdered() { return this.ordered; }
+    public const fn bool discovers() { return this.discover; }
+    public const fn Duration pingInterval() { return this.pingEvery; }
+    public const fn int32 maxPingsOut() { return this.pingsOut; }
+    public const fn bool echo() { return this.echoing; }
+    public const fn bool pedantic() { return this.pedanticMode; }
+    public const fn int64 pendingLimit() { return this.pendingBytes; }
+    public const fn Duration sendTimeout() { return this.sendLimit; }
+    public const fn int64 subscriptionMessages() { return this.subMessages; }
+    public const fn int64 subscriptionBytes() { return this.subBytes; }
+    public const fn int64 maxMessage() { return this.largest; }
+
+    fn ref DynamicArray<Owned<Credentials>> credentials() { return this.provider; }
+    fn ref DynamicArray<Owned<Dialer>> dialer() { return this.dialing; }
+    friend nats::wire::Opener::openOne[dialer];
+    friend nats::wire::Opener::loginFor[credentials];
+}
+
+// What is checked of the server's certificate.
+type enum TlsVerify implements Sendable {
+    // That a trusted authority signed it, and that it is for this server's name. The default.
+    Full,
+    // That a trusted authority signed it, whoever it is for.
+    Chain,
+    // Nothing: the connection is encrypted, to anyone. For tests.
+    None
+}
+
+// How TLS is set up. Files are read at each connect, so a renewed certificate is used by the next one.
+type resource TlsSettings implements Sendable, Copyable<This>(bare: give) {
+    bool on = false;
+    bool first = false;
+    TlsVerify check = TlsVerify::Full;
+    string caFile = "";
+    DynamicArray<uint8> caPem;
+    string certFile = "";
+    string keyFile = "";
+    DynamicArray<uint8> certPem;
+    DynamicArray<uint8> keyPem;
+    string password = "";
+    string name = "";
+
+    ctor none() { this.caPem = DynamicArray.empty(); this.certPem = DynamicArray.empty(); this.keyPem = DynamicArray.empty(); }
+    friend nats::Config::of[none];
+
+    // TLS required, with the system's roots and the server's name checked.
+    public ctor required() { this.caPem = DynamicArray.empty(); this.certPem = DynamicArray.empty(); this.keyPem = DynamicArray.empty(); this.on = true; }
+    public ctor copy(ref TlsSettings source) {
+        this.on = source.on; this.first = source.first; this.check = source.check; this.caFile = copy source.caFile; this.caPem = copy source.caPem;
+        this.certFile = copy source.certFile; this.keyFile = copy source.keyFile; this.certPem = copy source.certPem; this.keyPem = copy source.keyPem;
+        this.password = copy source.password; this.name = copy source.name;
+    }
+
+    // The handshake before anything else, for a server with `handshake_first` on; otherwise it follows the server's INFO.
+    public fn void setFirst(bool on) { this.first = on; }
+    public fn void setVerify(TlsVerify mode) { this.check = mode; }
+    // The authorities to trust instead of the system's: a PEM file, or its contents.
+    public fn void setTrustFile(string path) { this.caFile = give path; this.caPem = DynamicArray.empty(); }
+    public fn void setTrustPem(DynamicArray<uint8> pem) { this.caPem = give pem; this.caFile = ""; }
+    // This client's certificate and key, for a server that verifies them; `password` is the key's, "" for none.
+    public fn void setIdentityFiles(string certificate, string key, string password) {
+        this.certFile = give certificate; this.keyFile = give key; this.password = give password;
+        this.certPem = DynamicArray.empty(); this.keyPem = DynamicArray.empty();
+    }
+    public fn void setIdentityPem(DynamicArray<uint8> certificate, DynamicArray<uint8> key, string password) {
+        this.certPem = give certificate; this.keyPem = give key; this.password = give password;
+        this.certFile = ""; this.keyFile = "";
+    }
+    // The name the certificate must have, instead of each server's host.
+    public fn void setServerName(string name) { this.name = give name; }
+
+    public const fn bool isRequired() { return this.on; }
+    public const fn bool isFirst() { return this.on && this.first; }
+    public const fn TlsVerify verify() { return this.check; }
+    public const fn const ref string trustFile() { return this.caFile; }
+    public const fn const ref DynamicArray<uint8> trustPem() { return this.caPem; }
+    public const fn const ref string certificateFile() { return this.certFile; }
+    public const fn bool hasIdentity() { return this.certFile.length() > 0 || this.certPem.length() > 0; }
+    public const fn const ref string serverName() { return this.name; }
+
+    const fn const ref string keyPath() { return this.keyFile; }
+    const fn const ref DynamicArray<uint8> certificatePem() { return this.certPem; }
+    const fn const ref DynamicArray<uint8> privateKeyPem() { return this.keyPem; }
+    const fn const ref string keyPassword() { return this.password; }
+    friend nats::secure::prepareTls[keyPath, certificatePem, privateKeyPem, keyPassword];
+}

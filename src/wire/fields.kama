@@ -1,0 +1,147 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::OrderedMap, std::collections::Map, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error,
+         std::memory::Owned, std::serialization::text::json::JsonValue, 
+         std::serialization::text::json::deserializeJsonBuffer, std::serialization::text::json::serializeJsonBuffer,
+         std::time::Duration, std::time::Timestamp, std::time::TimeError, nats::NatsError, nats::wire::JsonObject, nats::wire::quoted };
+export { Fields };
+
+// nats::wire — a JSON object kept as it came, read and changed by field. JetStream's configurations and reports are these:
+// each field is kept as its own JSON text, one this client does not know included, so that reading a stream's
+// configuration, changing one thing and writing it back loses nothing. A field that is absent, `null` or of another kind
+// reads as its zero value, for servers write `null` for an empty list.
+type resource Fields implements Sendable, Copyable<This>(bare: give) {
+    OrderedMap<string, string> m;      // each value as JSON (a JsonValue is not Sendable)
+
+    public ctor empty() { this.m = OrderedMap.empty(); }
+    public ctor over(const ref OrderedMap<string, JsonValue> members) {
+        this.m = OrderedMap.empty();
+        foreach (string k in members) { string t = textOf(v: members.getRef(key: k)); this.m.put(key: give k, value: give t); }
+    }
+    public ctor copy(ref Fields source) { this.m = copy source.m; }
+
+    public unsafe ctor Result<Fields, NatsError> parse(ConstView<uint8> bytes) {
+        Result<string, Utf8Error> read = decode(bytes: bytes);
+        string text = match (give read) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: NatsError::Value(detail: "the answer is not text")); } };
+        Result<JsonValue, Owned<Error>> parsed = deserializeJsonBuffer::<JsonValue>(src: give text, strict: false);
+        JsonValue v = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: NatsError::Value(detail: "the answer is not JSON: ".concat(other: e.message()))); } };
+        return match (give v) { case Object(members: o): Result::Ok(value: Fields.over(members: o)); case _: Result::Err(error: NatsError::Value(detail: "the answer is not a JSON object")); };
+    }
+
+    public const fn string json() {
+        JsonObject o = JsonObject.make();
+        foreach (string k in this.m) { o.raw(name: k, json: this.m.getRef(key: k)); }
+        return give o.finish();
+    }
+
+    // A field's value; `null` when there is none.
+    const fn JsonValue value(const ref string name) {
+        if (!this.m.contains(key: name)) { return JsonValue::Null; }
+        Result<JsonValue, Owned<Error>> r = deserializeJsonBuffer::<JsonValue>(src: copy this.m.getRef(key: name), strict: false);
+        return match (give r) { case Ok(value: v): give v; case Err(error: e): JsonValue::Null; };
+    }
+
+    // ---- Read ----
+
+    public const fn bool has(const ref string name) { return this.m.contains(key: name); }
+    public const fn string text(const ref string name) {
+        JsonValue v = this.value(name: name);
+        return match (give v) { case String(value: s): give s; case _: ""; };
+    }
+    public const fn int64 number(const ref string name) {
+        JsonValue v = this.value(name: name);
+        Optional<int64> n = v.asInt64();
+        return match (n) { case Some(value: x): x; case None: 0i64; };
+    }
+    // One that fits 32 bits; 0 when it does not.
+    public const fn int32 small(const ref string name) {
+        Optional<int32> n = try cast<int32>(this.number(name: name));
+        return match (n) { case Some(value: x): x; case None: 0; };
+    }
+    public const fn uint64 count(const ref string name) {
+        JsonValue v = this.value(name: name);
+        Optional<uint64> n = v.asUint64();
+        return match (n) { case Some(value: x): x; case None: 0ui64; };
+    }
+    public const fn bool flag(const ref string name) {
+        JsonValue v = this.value(name: name);
+        return match (v) { case Bool(value: b): b; case _: false; };
+    }
+    public const fn Duration duration(const ref string name) { return Duration.fromNanos(n: this.number(name: name)); }
+    // None for the year 1, which is how Go writes a time that was never set.
+    public const fn Optional<Timestamp> time(const ref string name) {
+        string t = this.text(name: name);
+        if (t.length() == 0 || t.startsWith(prefix: "0001-")) { return Optional::None; }
+        Result<Timestamp, TimeError> r = Timestamp.parse(text: t);
+        return match (r) { case Ok(value: x): Optional::Some(value: x); case Err(error: e): Optional::None; };
+    }
+    public const fn DynamicArray<string> texts(const ref string name) {
+        DynamicArray<string> all = DynamicArray.empty();
+        JsonValue list = this.value(name: name);
+        match (list) {
+            case Array(items: a): { foreach (const ref JsonValue v in a) { match (v) { case String(value: s): { all.add(item: copy s); } case _: { } }; } }
+            case _: { }
+        };
+        return give all;
+    }
+    // The object in a field; one with nothing in it when there is none.
+    public const fn Fields inner(const ref string name) {
+        JsonValue v = this.value(name: name);
+        return match (v) { case Object(members: o): Fields.over(members: o); case _: Fields.empty(); };
+    }
+    public const fn DynamicArray<Fields> inners(const ref string name) {
+        DynamicArray<Fields> all = DynamicArray.empty();
+        JsonValue list = this.value(name: name);
+        match (list) {
+            case Array(items: a): { foreach (const ref JsonValue v in a) { match (v) { case Object(members: o): { all.add(item: Fields.over(members: o)); } case _: { } }; } }
+            case _: { }
+        };
+        return give all;
+    }
+    // An object of texts, as names and values.
+    public const fn Map<string, string> pairs(const ref string name) {
+        Map<string, string> all = Map.empty();
+        Fields f = this.inner(name: name);
+        foreach (string k in f.m) { string v = f.text(name: k); all.put(key: give k, value: give v); }
+        return give all;
+    }
+    public const fn DynamicArray<string> names() {
+        DynamicArray<string> all = DynamicArray.empty();
+        foreach (string k in this.m) { all.add(item: give k); }
+        return give all;
+    }
+
+    // ---- Write ----
+
+    public fn void setText(string name, const ref string value) { this.m.put(key: give name, value: quoted(s: value)); }
+    public fn void setNumber(string name, int64 value) { this.m.put(key: give name, value: "${value}"); }
+    public fn void setCount(string name, uint64 value) { this.m.put(key: give name, value: "${value}"); }
+    public fn void setFlag(string name, bool value) { this.m.put(key: give name, value: "${value}"); }
+    public fn void setDuration(string name, Duration value) { this.setNumber(name: give name, value: value.asNanos()); }
+    public fn void setTime(string name, Timestamp value) { string t = "${value}"; this.setText(name: give name, value: t); }
+    public fn void setTexts(string name, const ref DynamicArray<string> values) {
+        string all = "[";
+        isize i = 0;
+        while (i < values.length()) {
+            if (i > 0) { all = all.concat(other: ","); }
+            all = all.concat(other: quoted(s: values[i]));
+            i = i + 1;
+        }
+        this.m.put(key: give name, value: all.concat(other: "]"));
+    }
+    public fn void setInner(string name, const ref Fields value) { this.m.put(key: give name, value: value.json()); }
+    // One more object at the end of a list.
+    public fn void addInner(string name, const ref Fields value) {
+        string all = "[";
+        DynamicArray<Fields> before = this.inners(name: name);
+        foreach (const ref Fields f in before) { all = all.concat(other: f.json()).concat(other: ","); }
+        this.m.put(key: give name, value: all.concat(other: value.json()).concat(other: "]"));
+    }
+    // A value that is JSON already.
+    public fn void setRaw(string name, string json) { this.m.put(key: give name, value: give json); }
+    public const fn string raw(const ref string name) { if (!this.m.contains(key: name)) { return "null"; } return copy this.m.getRef(key: name); }
+    public fn void unset(const ref string name) { Optional<string> gone = this.m.remove(key: name); }
+}
+
+fn string textOf(const ref JsonValue v) {
+    Result<string, Owned<Error>> r = serializeJsonBuffer(v: v);
+    return match (give r) { case Ok(value: s): give s; case Err(error: e): "null"; };
+}

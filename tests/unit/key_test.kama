@@ -1,0 +1,53 @@
+import { std::collections::DynamicArray, std::encoding::base64::encodeUrl, nats::NatsError, nats::Creds, nats::nkeys::KeyPair, nats::nkeys::KeyKind, check, same, nkeyVectors };
+export { keyTests };
+
+fn string refusal(const ref string seed) { return match (KeyPair.fromSeed(seed: seed.bytes())) { case Ok(value: k): "ok"; case Err(error: e): e.message(); }; }
+
+fn int32 keyTests() {
+    int32 failed = 0;
+    DynamicArray<string> v = nkeyVectors();
+    failed = failed + check(ok: v.length() == 50, what: "ten vectors");
+    isize i = 0;
+    while (i + 4 < v.length()) {
+        string seed = copy v[i + 1];
+        KeyPair k = match (KeyPair.fromSeed(seed: seed.bytes())) { case Ok(value: x): give x; case Err(error: e): { failed = failed + check(ok: false, what: "the seed of vector ${i}"); i = i + 5; continue; } };
+        string kind = match (k.kind()) { case User: "User"; case Account: "Account"; case Operator: "Operator"; case Server: "Server"; case Cluster: "Cluster"; };
+        failed = failed + same(got: give kind, want: copy v[i], what: "a key's kind");
+        failed = failed + same(got: k.publicKey(), want: copy v[i + 2], what: "a public key");
+        failed = failed + same(got: k.seed(), want: copy seed, what: "a seed written again");
+        failed = failed + same(got: encodeUrl(bytes: k.sign(message: v[i + 3].bytes()).view()), want: copy v[i + 4], what: "a signature");
+        KeyPair twin = k.duplicate();
+        failed = failed + same(got: twin.publicKey(), want: copy v[i + 2], what: "a duplicate's public key");
+        // One character changed anywhere is noticed: the checksum.
+        isize at = 0;
+        while (at < seed.length()) {
+            uint8 other = 65ui8;
+            if (seed[at] == 65ui8) { other = 66ui8; }
+            DynamicArray<uint8> bent = DynamicArray.empty();
+            isize j = 0;
+            while (j < seed.length()) { if (j == at) { bent.add(item: other); } else { bent.add(item: seed[j]); } j = j + 1; }
+            bool found = match (KeyPair.fromSeed(seed: bent.view())) { case Ok(value: x): false; case Err(error: e): !e.message().contains(substring: seed.substring(start: 4, end: 20)); };
+            if (!found) { failed = failed + check(ok: false, what: "a seed with character ${at} changed"); }
+            at = at + 1;
+        }
+        i = i + 5;
+    }
+    string first = copy v[1];
+    failed = failed + check(ok: refusal(seed: " \n".concat(other: first).concat(other: "\r\n ")) == "ok", what: "a seed with blanks around it");
+    failed = failed + check(ok: refusal(seed: v[2]).contains(substring: "starts with S"), what: "a public key is no seed");
+    failed = failed + check(ok: refusal(seed: "") != "ok" && refusal(seed: "SU") != "ok" && refusal(seed: "SU!!") != "ok" && refusal(seed: first.substring(start: 0, end: 50)) != "ok", what: "what is no seed");
+    KeyPair fresh = KeyPair.random(kind: KeyKind::User);
+    string made = fresh.seed();
+    failed = failed + check(ok: made.startsWith(prefix: "SU") && fresh.publicKey().startsWith(prefix: "U") && refusal(seed: made) == "ok", what: "a random pair");
+
+    // A .creds file, as nsc writes one, and as an editor on Windows leaves it.
+    string creds = "-----BEGIN NATS USER JWT-----\neyJ0eXAi.eyJq.sig-_\n------END NATS USER JWT------\n\n************************* IMPORTANT *************************\nNKEY Seed printed below can be used to sign and prove identity.\n\n-----BEGIN USER NKEY SEED-----\n"
+        .concat(other: first).concat(other: "\n------END USER NKEY SEED------\n\n*************************************************************\n");
+    failed = failed + same(got: credsOf(text: creds), want: "ok", what: "a .creds file");
+    failed = failed + same(got: credsOf(text: creds.replace(old: "\n", with: "\r\n")), want: "ok", what: "a .creds file with CR LF");
+    failed = failed + check(ok: credsOf(text: "").contains(substring: "no user JWT"), what: "an empty .creds file");
+    failed = failed + check(ok: credsOf(text: "-----BEGIN NATS USER JWT-----\na.b.c\n------END NATS USER JWT------\n").contains(substring: "no nkey seed"), what: "a .creds file without a seed");
+    failed = failed + check(ok: credsOf(text: creds.replace(old: first, with: "SUBADSEED")).contains(substring: "seed cannot be used"), what: "a .creds file with a bad seed");
+    return failed;
+}
+fn string credsOf(const ref string text) { return match (Creds.parse(contents: text.bytes())) { case Ok(value: c): "ok"; case Err(error: e): e.message(); }; }

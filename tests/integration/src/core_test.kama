@@ -1,0 +1,334 @@
+import { std::collections::DynamicArray, std::concurrent::Isolate, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::EventKind, nats::Message, nats::NatsError, nats::Headers,
+         nats::Status, nats::Stats, nats::ServerInfo,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, setting, failureOf, freePort };
+export { coreTests, echo };
+
+// Answers every request with its own payload, until its subscription ends.
+fn void echo(Client client, Subscription sub) {
+    while (true) {
+        Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::None);
+        match (give got) {
+            case Ok(value: o): { match (give o) { case Some(value: m): { _ = client.respond(to: m, data: m.data()); } case None: { } }; }
+            case Err(error: e): { return; }
+        };
+    }
+}
+
+fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+
+fn int32 coreTests() {
+    Server server = Server.start(config: "max_payload: 100000\n");
+    int32 failed = 0;
+    failed = failed + basics(url: server.url());
+    failed = failed + wildcards(url: server.url());
+    failed = failed + queues(url: server.url());
+    failed = failed + requests(url: server.url());
+    failed = failed + headerTests(url: server.url());
+    failed = failed + limits(url: server.url());
+    failed = failed + endings(url: server.url());
+    failed = failed + drains(url: server.url());
+    failed = failed + sharing(url: server.url());
+    failed = failed + failures();
+    return failed;
+}
+
+fn int32 basics(const ref string url) {
+    Config config = configFor(url: url);
+    _ = config.setName(name: "say \"hi\"\n");
+    Connection conn = connectWith(config: config, what: "basics");
+    Client c = conn.client();
+    int32 failed = check(ok: c.status() == Status::Connected, what: "status is Connected");
+    ServerInfo info = c.serverInfo();
+    failed = failed + same(got: copy info.version(), want: setting(name: "NATSTEST_VERSION"), what: "INFO's version");
+    failed = failed + check(ok: info.maxPayload() == 100000i64, what: "INFO's max_payload");
+    failed = failed + check(ok: "nats://".concat(other: c.server()) == url, what: "server() is where it connected");
+    Subscription sub = subscribeTo(client: c, subject: "a.b");
+    failed = failed + same(got: heard(sub: sub, wait: ms(n: 50i64)), want: "-", what: "nothing published, nothing heard");
+    _ = c.publishText(subject: "a.b", text: "one");
+    _ = c.publishText(subject: "a.b", text: "");
+    _ = c.publishText(subject: "a.b", text: "MSG a.b 1 3\r\nxyz\r\n");
+    failed = failed + same(got: heard(sub: sub, wait: secs(n: 2i64)), want: "one", what: "a message");
+    failed = failed + same(got: heard(sub: sub, wait: secs(n: 2i64)), want: "", what: "an empty message");
+    failed = failed + same(got: heard(sub: sub, wait: secs(n: 2i64)), want: "MSG a.b 1 3\r\nxyz\r\n", what: "a payload that looks like the protocol");
+    // Bytes that are not text.
+    DynamicArray<uint8> all = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 256) { all.add(item: cast<uint8>(i)); i = i + 1; }
+    _ = c.publish(subject: "a.b", data: all.view());
+    Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: secs(n: 2i64)));
+    bool whole = match (give got) {
+        case Ok(value: o): match (give o) { case Some(value: m): { DynamicArray<uint8> back = DynamicArray.empty(); back.addAll(items: m.data()); := back.equals(other: all); } case None: false; };
+        case Err(error: e): false;
+    };
+    failed = failed + check(ok: whole, what: "every byte value goes through");
+    failed = failed + same(got: outcome(r: c.publishText(subject: "a b", text: "x")), want: "a subject cannot contain whitespace or control characters", what: "a subject with a space");
+    failed = failed + same(got: outcome(r: c.publishText(subject: "a.*", text: "x")), want: "a message cannot be published to a wildcard: \"a.*\"", what: "a wildcard published to");
+    failed = failed + same(got: outcome(r: c.flush(timeout: secs(n: 2i64))), want: "ok", what: "flush");
+    Stats s = c.stats();
+    failed = failed + check(ok: s.messagesOut == 4i64 && s.messagesIn == 4i64 && s.bytesOut == 277i64 && s.bytesIn == 277i64, what: "stats count what went and came");
+    // Without echo, a connection does not hear itself.
+    Config quiet = configFor(url: url);
+    quiet.setEcho(on: false);
+    Connection deaf = connectWith(config: quiet, what: "no echo");
+    Client d = deaf.client();
+    Subscription own = subscribeTo(client: d, subject: "a.b");
+    _ = d.publishText(subject: "a.b", text: "mine");
+    _ = d.flush(timeout: secs(n: 2i64));
+    _ = c.publishText(subject: "a.b", text: "yours");
+    failed = failed + same(got: heard(sub: own, wait: secs(n: 2i64)), want: "yours", what: "echo off");
+    return failed;
+}
+
+fn int32 wildcards(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Subscription star = subscribeTo(client: c, subject: "w.*.z");
+    Subscription rest = subscribeTo(client: c, subject: "w.>");
+    _ = c.publishText(subject: "w.x.z", text: "1");
+    _ = c.publishText(subject: "w.x.y.z", text: "2");
+    int32 failed = same(got: heard(sub: star, wait: secs(n: 2i64)), want: "1", what: "* matches one token");
+    failed = failed + same(got: heard(sub: rest, wait: secs(n: 2i64)), want: "1", what: "> matches");
+    failed = failed + same(got: heard(sub: rest, wait: secs(n: 2i64)), want: "2", what: "> matches several tokens");
+    failed = failed + same(got: heard(sub: star, wait: ms(n: 50i64)), want: "-", what: "* matches only one token");
+    return failed;
+}
+
+fn int32 queues(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Result<Subscription, NatsError> ra = c.queueSubscribe(subject: "q", queue: "workers");
+    Result<Subscription, NatsError> rb = c.queueSubscribe(subject: "q", queue: "workers");
+    Subscription a = match (give ra) { case Ok(value: s): give s; case Err(error: e): { return 1; } };
+    Subscription b = match (give rb) { case Ok(value: s): give s; case Err(error: e): { return 1; } };
+    int32 i = 0;
+    while (i < 1000) { _ = c.publishText(subject: "q", text: "job"); i = i + 1; }
+    _ = c.flush(timeout: secs(n: 2i64));
+    int64 na = a.pending();
+    int64 nb = b.pending();
+    int32 failed = check(ok: na + nb == 1000i64, what: "a queue group gets each message once: ${na} + ${nb}");
+    failed = failed + check(ok: na > 100i64 && nb > 100i64, what: "a queue group shares the messages: ${na} and ${nb}");
+    Result<Subscription, NatsError> bad = c.queueSubscribe(subject: "q", queue: "two words");
+    failed = failed + check(ok: match (bad) { case Ok(value: s): false; case Err(error: e): true; }, what: "a queue name with a space is refused");
+    return failed;
+}
+
+fn int32 requests(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    int32 failed = same(got: said(r: c.requestText(subject: "nobody.home", text: "x", timeout: secs(n: 5i64))), want: "! no responders are available for the request", what: "no responders");
+    Subscription mute = subscribeTo(client: c, subject: "mute");
+    Instant from = monotonicNow();
+    failed = failed + same(got: said(r: c.requestText(subject: "mute", text: "x", timeout: ms(n: 150i64))), want: "! timed out", what: "a request nobody answers");
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: took >= 149i64 && took < 1000i64, what: "the timeout is the one asked for: ${took} ms");
+    Subscription sub = subscribeTo(client: c, subject: "echo.*");
+    Isolate worker = spawn echo(client: copy c, sub: give sub);
+    failed = failed + same(got: said(r: c.requestText(subject: "echo.1", text: "hello", timeout: secs(n: 5i64))), want: "hello", what: "a request");
+    // An answer that comes after its request gave up reaches nobody else's.
+    Result<Optional<Message>, NatsError> late = mute.next(timeout: Optional::Some(value: secs(n: 1i64)));
+    match (give late) { case Ok(value: o): { match (give o) { case Some(value: m): { _ = c.respondText(to: m, text: "late"); } case None: { } }; } case Err(error: e): { } };
+    failed = failed + same(got: said(r: c.requestText(subject: "echo.1", text: "next", timeout: secs(n: 5i64))), want: "next", what: "a request after a late answer");
+    // Requests from several isolates at once, each with its own answer.
+    int32 wrong = 0;
+    scope {
+        spawn many(client: copy c, id: 1);
+        spawn many(client: copy c, id: 2);
+        spawn many(client: copy c, id: 3);
+        spawn many(client: copy c, id: 4);
+    }
+    failed = failed + same(got: said(r: c.requestText(subject: "wrong.count", text: "", timeout: ms(n: 300i64))), want: "! no responders are available for the request", what: "every answer went to its own request");
+    conn.close();     // which ends the echo's subscription, and so the isolate this function waits for at its end
+    return failed;
+}
+// 500 requests, checking each answer. A wrong one leaves a subscription that the test then finds.
+fn void many(Client client, int32 id) {
+    int32 i = 0;
+    while (i < 500) {
+        string text = "${id}-${i}";
+        string got = said(r: client.requestText(subject: "echo.many", text: text, timeout: secs(n: 5i64)));
+        if (got != text) { panic(msg: "request ${text} was answered ${got}"); }
+        i = i + 1;
+    }
+}
+
+fn int32 headerTests(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Subscription sub = subscribeTo(client: c, subject: "h");
+    Headers h = Headers.empty();
+    _ = h.add(name: "X-One", value: "1");
+    _ = h.add(name: "x-one", value: "lower");
+    _ = h.add(name: "X-One", value: "two: words");
+    _ = h.add(name: "Empty", value: "");
+    _ = c.publishWith(subject: "h", headers: h, reply: Optional::Some(value: "answer.here"), data: "body".bytes());
+    Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: secs(n: 2i64)));
+    Optional<Message> some = match (give got) { case Ok(value: o): give o; case Err(error: e): Optional::None; };
+    Message m = match (give some) { case Some(value: x): give x; case None: { return check(ok: false, what: "a message with headers came"); } };
+    string all = "";
+    isize i = 0;
+    while (i < m.headers().length()) {
+        all = all.concat(other: m.headers().nameAt(index: i)).concat(other: "=").concat(other: m.headers().valueAt(index: i)).concat(other: ";");
+        i = i + 1;
+    }
+    int32 failed = same(got: give all, want: "X-One=1;x-one=lower;X-One=two: words;Empty=;", what: "headers keep their order, case and repeats");
+    Optional<string> reply = m.reply();
+    failed = failed + same(got: match (give reply) { case Some(value: r): give r; case None: "none"; }, want: "answer.here", what: "the reply subject");
+    failed = failed + same(got: said(r: Result::Ok(value: give m)), want: "body", what: "the payload after headers");
+    return failed;
+}
+
+fn int32 limits(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    DynamicArray<uint8> big = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 100001) { big.add(item: 120ui8); i = i + 1; }
+    int32 failed = same(got: outcome(r: c.publish(subject: "big", data: big.view())), want: "the message is 100001 bytes, and the server takes at most 100000 (max_payload)", what: "a payload over max_payload");
+    Subscription sub = subscribeTo(client: c, subject: "big");
+    failed = failed + same(got: outcome(r: c.publish(subject: "big", data: big.slice(from: 0, count: 100000))), want: "ok", what: "a payload of max_payload");
+    Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: secs(n: 2i64)));
+    isize size = match (give got) { case Ok(value: o): match (give o) { case Some(value: m): m.data().length(); case None: 0; }; case Err(error: e): -1; };
+    failed = failed + check(ok: size == 100000, what: "a payload of max_payload arrives");
+    // A subscription that is not read drops, counts and says so.
+    Events events = c.events();
+    Subscription slow = subscribeTo(client: c, subject: "slow");
+    _ = slow.setLimits(messages: 10i64, bytes: 1000000i64);
+    i = 0;
+    while (i < 25) { _ = c.publishText(subject: "slow", text: "m${i}"); i = i + 1; }
+    _ = c.flush(timeout: secs(n: 2i64));
+    failed = failed + check(ok: slow.pending() == 10i64 && slow.dropped() == 15i64, what: "a full subscription drops what comes");
+    failed = failed + same(got: awaitEvent(events: events, kind: EventKind::SlowConsumer), want: "slow consumer, dropping messages of: slow", what: "a slow consumer is an event");
+    failed = failed + same(got: heard(sub: slow, wait: secs(n: 1i64)), want: "m0", what: "a full subscription keeps the oldest");
+    // By bytes.
+    Subscription small = subscribeTo(client: c, subject: "small");
+    _ = small.setLimits(messages: 1000i64, bytes: 30i64);
+    i = 0;
+    while (i < 5) { _ = c.publishText(subject: "small", text: "12345"); i = i + 1; }
+    _ = c.flush(timeout: secs(n: 2i64));
+    failed = failed + check(ok: small.pending() == 3i64, what: "a subscription's limit in bytes counts the subject too");
+    return failed;
+}
+
+fn int32 endings(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Subscription three = subscribeTo(client: c, subject: "e");
+    _ = three.unsubscribeAfter(messages: 3i64);
+    int32 i = 0;
+    while (i < 5) { _ = c.publishText(subject: "e", text: "${i}"); i = i + 1; }
+    _ = c.flush(timeout: secs(n: 2i64));
+    string all = "";
+    i = 0;
+    while (i < 5) { all = all.concat(other: heard(sub: three, wait: secs(n: 1i64))).concat(other: ","); i = i + 1; }
+    int32 failed = same(got: give all, want: "0,1,2,! the subscription has ended,! the subscription has ended,", what: "a subscription limited to 3");
+    Subscription now = subscribeTo(client: c, subject: "e");
+    _ = c.publishText(subject: "e", text: "kept");
+    _ = c.flush(timeout: secs(n: 2i64));
+    now.unsubscribe();
+    _ = c.publishText(subject: "e", text: "not");
+    _ = c.flush(timeout: secs(n: 2i64));
+    failed = failed + same(got: heard(sub: now, wait: secs(n: 1i64)), want: "kept", what: "unsubscribe keeps what came");
+    failed = failed + same(got: heard(sub: now, wait: secs(n: 1i64)), want: "! the subscription has ended", what: "unsubscribe ends it");
+    Subscription left = subscribeTo(client: c, subject: "e");
+    i = 0;
+    while (i < 100) { _ = c.publishText(subject: "e", text: "d"); i = i + 1; }
+    left.drain();
+    int32 n = 0;
+    while (heard(sub: left, wait: secs(n: 1i64)) == "d") { n = n + 1; }
+    failed = failed + check(ok: n == 100, what: "a drained subscription gives all it was sent: ${n}");
+    // What a closed connection leaves.
+    Subscription last = subscribeTo(client: c, subject: "e");
+    _ = c.publishText(subject: "e", text: "before");
+    _ = c.flush(timeout: secs(n: 2i64));
+    Events events = c.events();
+    conn.close();
+    conn.close();
+    failed = failed + same(got: heard(sub: last, wait: secs(n: 1i64)), want: "before", what: "what came before the close can be read");
+    failed = failed + same(got: heard(sub: last, wait: secs(n: 1i64)), want: "! the connection is closed", what: "then the close");
+    failed = failed + same(got: outcome(r: c.publishText(subject: "e", text: "x")), want: "the connection is closed", what: "publish after close");
+    failed = failed + same(got: said(r: c.requestText(subject: "e", text: "x", timeout: secs(n: 1i64))), want: "! the connection is closed", what: "request after close");
+    failed = failed + same(got: outcome(r: c.flush(timeout: secs(n: 1i64))), want: "the connection is closed", what: "flush after close");
+    failed = failed + check(ok: c.status() == Status::Closed, what: "status is Closed");
+    failed = failed + same(got: awaitEvent(events: events, kind: EventKind::Closed), want: "connection closed: closed by the application", what: "Closed is an event");
+    return failed;
+}
+
+// Counts what it hears, slowly, and tells the count to `tally` when its subscription ends.
+fn void slowCount(Client client, Subscription sub) {
+    int32 n = 0;
+    while (true) {
+        Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::None);
+        bool more = match (give got) { case Ok(value: o): true; case Err(error: e): false; };
+        if (!more) { break; }
+        n = n + 1;
+        if (n % 50 == 0) { sleep(d: ms(n: 1i64)); }
+    }
+    _ = client.publishText(subject: "tally", text: "${n}");
+}
+
+fn int32 drains(const ref string url) {
+    Connection watch = connectTo(url: url);
+    Client w = watch.client();
+    Subscription tally = subscribeTo(client: w, subject: "tally");
+    _ = w.flush(timeout: secs(n: 2i64));
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Subscription sub = subscribeTo(client: c, subject: "dr");
+    int32 i = 0;
+    while (i < 2000) { _ = c.publishText(subject: "dr", text: "x"); i = i + 1; }
+    Isolate worker = spawn slowCount(client: copy c, sub: give sub);
+    int32 failed = same(got: outcome(r: conn.drain(timeout: secs(n: 10i64))), want: "ok", what: "drain");
+    failed = failed + same(got: heard(sub: tally, wait: secs(n: 2i64)), want: "2000", what: "a drained connection loses nothing, and sends what its readers publish last");
+    // One that nobody reads takes the time it was given.
+    Connection stuck = connectTo(url: url);
+    Client s = stuck.client();
+    Subscription unread = subscribeTo(client: s, subject: "dr");
+    Instant from = monotonicNow();
+    failed = failed + same(got: outcome(r: stuck.drain(timeout: ms(n: 200i64))), want: "timed out", what: "a drain nobody reads");
+    failed = failed + check(ok: from.elapsed().asMillis() < 2000i64, what: "and it closes all the same");
+    return failed;
+}
+
+// Isolates that publish on one connection lose nothing and keep their own order.
+fn void publisher(Client client, int32 id) {
+    int32 i = 0;
+    while (i < 20000) { _ = client.publishText(subject: "sh.${id}", text: "${i}"); i = i + 1; }
+}
+fn int32 sharing(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Subscription sub = subscribeTo(client: c, subject: "sh.*");
+    _ = sub.setLimits(messages: 1000000i64, bytes: 1000000000i64);
+    scope {
+        spawn publisher(client: copy c, id: 0);
+        spawn publisher(client: copy c, id: 1);
+        spawn publisher(client: copy c, id: 2);
+    }
+    DynamicArray<int32> next = DynamicArray.empty();
+    next.add(item: 0); next.add(item: 0); next.add(item: 0);
+    int32 n = 0;
+    bool ordered = true;
+    while (n < 60000) {
+        Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: secs(n: 2i64)));
+        Optional<Message> o = match (give got) { case Ok(value: x): give x; case Err(error: e): Optional::None; };
+        Message m = match (give o) { case Some(value: x): give x; case None: { break; } };
+        isize id = cast<isize>(m.subject()[3] - 48ui8);
+        int32 want = next[id];
+        string text = said(r: Result::Ok(value: give m));
+        if (text != "${want}") { ordered = false; }
+        next[id] = want + 1;
+        n = n + 1;
+    }
+    int32 failed = check(ok: n == 60000, what: "three isolates' messages all arrive: ${n}");
+    return failed + check(ok: ordered, what: "each isolate's messages keep their order");
+}
+
+fn int32 failures() {
+    uint16 port = freePort();
+    Config config = configFor(url: "nats://127.0.0.1:${port}");
+    int32 failed = same(got: failureOf(config: config), want: "could not connect: 127.0.0.1:${port}: Connection refused", what: "nobody listens");
+    Config unknown = configFor(url: "nats://no-such-host.invalid");
+    failed = failed + check(ok: failureOf(config: unknown).startsWith(prefix: "could not connect: no-such-host.invalid:4222: "), what: "a host with no address");
+    return failed;
+}

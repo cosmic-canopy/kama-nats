@@ -1,0 +1,25 @@
+// The live tests: one program, run against each nats-server in the matrix by tools/test-integration.sh. It starts the
+// servers it needs itself, so a test can restart one, or run a cluster. NATSTEST_GROUP picks one group, so that the
+// script can run them side by side.
+import { core::println, setting, coreTests, reconnectTests, clusterTests, authTests, tlsTests, tlsClusterTests, streamTests, consumeTests, streamRestartTests, kvTests, streamClusterTests };
+
+fn uint8 main() {
+    string group = setting(name: "NATSTEST_GROUP");
+    string version = setting(name: "NATSTEST_VERSION");
+    int32 failed = 0;
+    if (group == "core") { failed = coreTests(); }
+    else if (group == "reconnect") { failed = reconnectTests(); }
+    else if (group == "cluster") { failed = clusterTests(); }
+    else if (group == "auth") { failed = authTests(); }
+    else if (group == "tls") { failed = tlsTests(); }
+    else if (group == "tls-cluster") { failed = tlsClusterTests(); }
+    else if (group == "streams") { failed = streamTests(); }
+    else if (group == "consume") { failed = consumeTests(); }
+    else if (group == "stream-restart") { failed = streamRestartTests(); }
+    else if (group == "kv") { failed = kvTests(); }
+    else if (group == "stream-cluster") { failed = streamClusterTests(); }
+    else { println(s: "no test group ${group}"); return 2; }
+    if (failed != 0) { println(s: "${group} on ${version}: ${failed} failed"); return 1; }
+    println(s: "${group} on ${version}: OK");
+    return 0;
+}

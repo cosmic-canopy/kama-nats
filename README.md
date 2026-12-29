@@ -1,8 +1,344 @@
 # @kama/nats
 
-A [NATS](https://nats.io) client for [kama](https://kama-lang.org).
+The [NATS](https://nats.io) client for [kama](https://kama-lang.org): publish, subscribe, request and reply, queue
+groups, JetStream streams and consumers, and key-value buckets. It speaks the NATS protocol directly, in kama, over
+`std::net`, so there is no C client to install. TLS comes from [`@kama/tls`](https://github.com/cosmic-canopy/kama-tls)
+and nkey signatures from [`@kama/sodium`](https://github.com/cosmic-canopy/kama-sodium).
 
-**Status: just seeded.** There is no API yet.
+> **Status: 0.1.0.** Tested live on nats-server 2.11, 2.12, 2.14 and 2.15, alone and as a cluster of three, on macOS.
+> Object stores, the services framework and WebSocket connections are not written yet: see the
+> [roadmap](https://github.com/cosmic-canopy/kama-nats/blob/main/docs/ROADMAP.md). In 0.x, a minor version may break the
+> API. Needs **kama ≥ 0.9.1331**.
 
-- Projects, dependencies, workspaces — [packages quickstart](https://kama-lang.org/docs/packages/)
-- Language reference — [the spec](https://kama-lang.org/docs/spec/)
+```json
+"dependencies": { "@kama/nats": { "version": "^0.1.0" } }
+```
+
+## A first program
+
+```kama
+import { core::println, std::time::Duration, nats::Connection, nats::Client, nats::Subscription, nats::Message, nats::NatsError };
+
+fn Result<Unit, NatsError> run() {
+    Result<Connection, NatsError> made = Connection.open(url: "nats://127.0.0.1:4222");
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+
+    // `*` stands for one token of a subject, and a `>` at the end for all that follow.
+    Result<Subscription, NatsError> subscribed = client.subscribe(subject: "greet.*");
+    Subscription sub = match (give subscribed) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<Unit, NatsError> sent = client.publishText(subject: "greet.joe", text: "hello");
+    match (give sent) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    // `None` when nothing comes in time. Without a timeout, `next` waits until the subscription ends.
+    Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: Duration.fromSecs(s: 2i64)));
+    Optional<Message> came = match (give got) { case Ok(value: m): give m; case Err(error: e): { return Result::Err(error: give e); } };
+    match (came) {
+        case Some(value: m): {
+            string subject = copy m.subject();
+            string text = match (m.text()) { case Ok(value: t): give t; case Err(error: e): "(not text)"; };
+            println(s: "${subject}: ${text}");
+        }
+        case None: { return Result::Err(error: NatsError::Timeout); }
+    };
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+- **`Connection` owns the connection; `Client` uses it.** An application needs one connection. `conn.client()` makes a
+  client, `copy client` makes another, and each isolate takes its own. They all share the one connection, which an
+  isolate of its own keeps: it reads, writes, answers the server's pings, and finds another server when one goes.
+- **Publishing does not wait.** What is published goes out with whatever else is waiting, in order. Core NATS delivers
+  at most once and says nothing about a message nobody received. `client.flush(timeout:)` waits until the server has
+  everything. To have messages kept and acknowledged, use [JetStream](#jetstream).
+- **A subscription is a queue you read.** There are no callbacks. `next` waits, `tryNext` does not, and `wakeOnMessage`
+  wakes a `Poller` that waits for other things too.
+- **Data is bytes.** `publish` takes a `ConstView<uint8>` and `message.data()` gives one. `publishText` and `text()` are
+  for UTF-8. Headers go with `publishWith`, and come back with `message.header(name:)`; their names are case-sensitive.
+
+## Requests and queue groups
+
+```text
+client.requestText(subject: "greeter", text: "joe", timeout: Duration.fromSecs(s: 2i64))     one answer, or an error
+client.startRequest(subject: …, headers: …, data: …)                                         ask now, `wait` later
+client.respondText(to: message, text: "hello")                                               answer one
+client.queueSubscribe(subject: "greeter", queue: "greeters")                                 share the work
+```
+
+A request that nobody listens for fails at once, with `NoResponders`, rather than after its timeout. All of a
+connection's requests share one subscription, so asking many at once is cheap. Each message to a queue group goes to one of
+its members, wherever they run. [examples/request_reply](examples/request_reply/src/main.kama) has a service and its client.
+
+## Ending without losing anything
+
+`conn.drain(timeout:)` ends every subscription, waits until what has already come is read, sends what was published
+meanwhile, and closes. A reader learns of the end as the error `Ended`.
+
+```kama
+import { core::println, std::concurrent::Isolate, std::time::Duration, nats::Connection, nats::Client, nats::Subscription, nats::Message, nats::NatsError };
+
+fn void work(Client client, Subscription jobs) {
+    while (true) {
+        Result<Optional<Message>, NatsError> got = jobs.next(timeout: Optional::None);
+        Optional<Message> came = match (give got) { case Ok(value: m): give m; case Err(error: e): Optional::None; };
+        Message job = match (give came) { case Some(value: m): give m; case None: { return; } };
+        _ = client.publish(subject: "done", data: job.data());
+    }
+}
+
+fn Result<Unit, NatsError> run() {
+    Result<Connection, NatsError> made = Connection.open(url: "nats://127.0.0.1:4222");
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+    Result<Subscription, NatsError> subscribed = client.queueSubscribe(subject: "jobs", queue: "workers");
+    Subscription jobs = match (give subscribed) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+    Isolate worker = spawn work(client: copy client, jobs: give jobs);
+
+    Result<Unit, NatsError> sent = client.publishText(subject: "jobs", text: "1");
+    match (give sent) { case Ok(value: u): { } case Err(error: e): { conn.close(); return Result::Err(error: give e); } };
+
+    // Before `worker` is dropped: see below.
+    return conn.drain(timeout: Duration.fromSecs(s: 10i64));
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+> **Call `drain` or `close` before a function that spawned readers returns, on every path.** kama drops locals last
+> first, so an `Isolate` declared after the `Connection` is joined before the connection closes. If it is waiting in
+> `next` for a message, it waits for ever, and so does the function. Closing the connection first ends every subscription, and
+> with it the wait.
+
+`drain` waits for other isolates to read. An isolate that owns the connection and also reads its subscriptions calls
+`client.drain()`, reads each until `Ended`, and then `conn.close()`.
+
+## When the connection is lost
+
+The connection is made again by itself, for as long as it takes: to each known server in turn, with a wait between
+rounds that grows from 100 ms to 8 s. The servers a cluster tells of are added to those you named. Every subscription is
+made again.
+
+- **What was not yet sent is kept and sent afterwards**, up to the pending limit. **What was handed to the operating
+  system is never sent twice**, so it may be lost: core NATS promises no more. JetStream's acknowledgements close that gap.
+- **What was published by others meanwhile is missed** by a core subscription, as it is by one that was not there.
+- **A request that is waiting goes on waiting**, until its timeout. A `flush` that is waiting fails with `Disconnected`.
+- **A subscriber too slow for its messages loses the newest**, once 65,536 messages or 64 MiB wait for it. An event says so
+  and `subscription.dropped()` counts them; nobody else is slowed. `setLimits` changes the limit.
+- **A publisher too fast for its connection waits**, once 8 MiB wait to be sent, and after 10 s fails with `PendingFull`.
+
+`client.events()` tells what happens (`Connected`, `Disconnected`, `Reconnected`, `ConnectFailed`, `LameDuck`,
+`Refused`, `SlowConsumer`, `BadHeaders`, `Closed`), and each event has a `message()` to log. `client.status()` and `client.stats()`
+answer at any time. [examples/resilient](examples/resilient/src/main.kama) sets up a service that starts before its server
+does and logs every event.
+
+## Logging in, and TLS
+
+```kama
+import { core::println, std::time::Duration, nats::Connection, nats::Client, nats::Config, nats::TlsSettings, nats::NatsError };
+
+fn Result<Unit, NatsError> run() {
+    // The servers of one cluster are separated by commas.
+    Result<Config, NatsError> parsed = Config.parse(url: "tls://localhost:4223");
+    Config config = match (give parsed) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Unit, NatsError> named = config.setName(name: "orders");
+    match (give named) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Unit, NatsError> login = config.setUser(user: "app", password: "secret");
+    match (give login) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    // Without this, the system's own certificate authorities are trusted.
+    TlsSettings tls = TlsSettings.required();
+    tls.setTrustFile(path: "/etc/nats/ca.crt");
+    tls.setIdentityFiles(certificate: "/etc/nats/client.crt", key: "/etc/nats/client.key", password: "");
+    config.setTls(settings: give tls);
+
+    Result<Connection, NatsError> made = Connection.connect(config: config);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+    return client.flush(timeout: Duration.fromSecs(s: 2i64));
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+| login | how |
+|---|---|
+| user and password, or token | `setUser`, `setToken`, or in the URL: `nats://app:secret@host`, `nats://token@host` |
+| nkey | `setNkeySeed(seed:)` |
+| a `.creds` file (JWT and nkey; Synadia Cloud and operator mode) | `setCredsFile(path:)`, read again at every connect; `setCreds(contents:)` when it is not in a file |
+| something that changes | your own `Credentials`, with `setCredentials(provider:)`: it is asked at every connect |
+| client certificate | `TlsSettings.setIdentityFiles` or `setIdentityPem` |
+
+`tls://` refuses a server without TLS. `nats://` turns to TLS when the server requires it. The server's certificate and
+its name are verified unless `setVerify` says otherwise, and `setFirst(on: true)` is for servers with `handshake_first`.
+`nats::nkeys::KeyPair` makes and uses keys.
+
+## JetStream
+
+A stream keeps messages; a consumer remembers how far its readers have come. The server needs JetStream on
+(`nats-server -js`).
+
+```kama
+import { core::println, std::time::Duration, nats::Connection, nats::NatsError, nats::jetstream::JetStream, nats::jetstream::StreamConfig,
+         nats::jetstream::StreamInfo, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo, nats::jetstream::PubAck,
+         nats::jetstream::Consumer, nats::jetstream::Messages, nats::jetstream::Delivery };
+
+fn Result<Unit, NatsError> run() {
+    Result<Connection, NatsError> made = Connection.open(url: "nats://127.0.0.1:4222");
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+
+    StreamConfig stream = StreamConfig.make(name: "ORDERS");
+    stream.addSubject(subject: "orders.>");
+    Result<StreamInfo, NatsError> kept = js.createOrUpdateStream(config: stream);
+    match (give kept) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+    Result<ConsumerInfo, NatsError> consumer = js.createOrUpdateConsumer(stream: "ORDERS", config: ConsumerConfig.durable(name: "billing"));
+    match (give consumer) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    // `Ok` once the stream has the message.
+    Result<PubAck, NatsError> stored = js.publishText(subject: "orders.new", text: "one coffee");
+    match (give stored) { case Ok(value: ack): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    Consumer billing = js.consumer(stream: "ORDERS", name: "billing");
+    Result<Messages, NatsError> begun = billing.messages();
+    Messages orders = match (give begun) { case Ok(value: m): give m; case Err(error: e): { return Result::Err(error: give e); } };
+    while (true) {
+        // A service waits without a timeout. This program ends when no order has come for a second.
+        Result<Optional<Delivery>, NatsError> got = orders.next(timeout: Optional::Some(value: Duration.fromSecs(s: 1i64)));
+        Optional<Delivery> came = match (give got) { case Ok(value: d): give d; case Err(error: e): { return Result::Err(error: give e); } };
+        Delivery order = match (give came) { case Some(value: d): give d; case None: { break; } };
+        println(s: match (order.text()) { case Ok(value: t): give t; case Err(error: e): "(not text)"; });
+        Result<Unit, NatsError> acked = order.ack();
+        match (give acked) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    }
+    return js.deleteStream(name: "ORDERS");
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+- **Publishing.** `publish` waits for the stream's acknowledgement, and tries again when the server says nobody is
+  there, as it does while a cluster elects a leader. `startPublish` sends now and gives a `PendingAck` to wait for later,
+  which is how to publish fast; it is not tried again by itself. With `PublishOptions.setId`, a message published again within the stream's duplicate
+  window is kept once, so **publish again after a `Timeout` only with an id**. The options also set a message's time to live
+  and what the stream's last sequence must be.
+- **Reading.** `messages()` goes on for ever: it asks for more as you read, notices a silent server when two
+  heartbeats are missed (30 s; `ConsumeOptions.setExpires` makes it less), and asks again after a reconnect. `fetch(count:, wait:)` gets one batch, and `next(timeout:)` one message.
+- **Acknowledging.** `ack`, or `ackSync` to know that the server has it; `nak` or `nakAfter` to have it again; `term` never
+  to; `inProgress` for more time. A message left alone comes again after the consumer's ack wait (30 s), so **handling one
+  twice must be harmless**.
+- **Reading in order.** `js.ordered(stream:, subject:)` gives every message once, in order, with nothing to acknowledge. It
+  makes its own consumer, and makes it again where it left off when one is lost, its server's death included.
+- **Managing.** Streams, consumers and stored messages can be made, changed, listed, purged, paused and deleted. A server
+  setting this version has no name for goes through `setField(name:, json:)`.
+
+## Key-value buckets
+
+```kama
+import { core::println, nats::Connection, nats::NatsError, nats::jetstream::JetStream, nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry };
+
+fn Result<Unit, NatsError> run() {
+    Result<Connection, NatsError> made = Connection.open(url: "nats://127.0.0.1:4222");
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+    Result<Bucket, NatsError> opened = Bucket.makeOrUpdate(js: copy js, config: BucketConfig.make(bucket: "settings"));
+    Bucket settings = match (give opened) { case Ok(value: b): give b; case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<uint64, NatsError> put = settings.putText(key: "app.theme", text: "dark");
+    uint64 revision = match (give put) { case Ok(value: r): r; case Err(error: e): { return Result::Err(error: give e); } };
+
+    // Only if nobody has changed it since.
+    Result<uint64, NatsError> updated = settings.update(key: "app.theme", value: "light".bytes(), revision: revision);
+    match (give updated) {
+        case Ok(value: r): { }
+        case Err(error: e): { if (e.isConflict()) { println(s: "somebody else was first"); } return Result::Err(error: give e); }
+    };
+
+    Result<Optional<Entry>, NatsError> got = settings.get(key: "app.theme");
+    Optional<Entry> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    match (found) {
+        case Some(value: e): { println(s: match (e.text()) { case Ok(value: t): give t; case Err(error: x): "(not text)"; }); }
+        case None: { println(s: "(not there)"); }
+    };
+    return Bucket::destroy(js: js, bucket: "settings");
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+`watch(pattern:)` gives what is there, then `UpToDate`, then each change as it happens. `create` succeeds only for a key that
+is not there, `createFor` lets it expire, `history` has a key's earlier values, `remove` keeps them and `purge` does not.
+
+In a replicated bucket, `get` may be answered by a replica that is a moment behind. `setReadFromLeader(on: true)` always
+reads what was last written.
+
+## Errors
+
+Everything that can fail answers `Result<…, NatsError>`, and `message()` puts any of them in words.
+
+| error | means |
+|---|---|
+| `Config`, `Subject`, `Usage`, `Value` | what was asked for is not valid; nothing was sent |
+| `MaxPayload` | larger than the server takes |
+| `Timeout` | no answer in time. A publish or a request **may have arrived** |
+| `NoResponders` | nobody listens on that subject |
+| `PendingFull` | the connection cannot keep up, or has been away too long |
+| `Disconnected` | the connection was lost while waiting |
+| `Closed` | the connection is closed for good |
+| `Ended` | the subscription has ended, and all it had has been read |
+| `Server` | the server refused, in its own words; `serverKind()` to match on |
+| `Api` | JetStream refused; `apiCode()`, `isNotFound()` and `isConflict()` to match on |
+| `Connect` | no server could be reached; it has the reason for each |
+| `Tls`, `Credentials`, `Io`, `Protocol`, `Unresponsive` | the connection, or making it, failed |
+
+A connection closes for good when you close it, or when reconnecting is off or used up (`setReconnect`,
+`setMaxReconnects`). A login that is refused while reconnecting does not end it, since credentials are renewed: each refusal is
+a `ConnectFailed` event whose `error()` says so (`kind().isAuth()`), and an application that knows better may close.
+
+## Examples
+
+Each is a project of its own that reads `NATS_URL` and checks its own result. `tools/check-examples.sh` runs them all.
+
+| | |
+|---|---|
+| [quickstart](examples/quickstart/src/main.kama) | publish and subscribe |
+| [request_reply](examples/request_reply/src/main.kama) | a service and its client; a hundred requests at once |
+| [queue_workers](examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
+| [jetstream_worker](examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
+| [key_value](examples/key_value/src/main.kama) | settings that are watched, and a counter many can change |
+| [resilient](examples/resilient/src/main.kama) | what a long-running service sets and logs |
+
+## Tests
+
+```sh
+tools/test.sh                          # the unit tests, debug and release; no server needed
+tools/test-integration.sh              # the live tests; it downloads and starts its own nats-servers
+tools/check-readme.sh                  # the programs above
+tools/check-examples.sh
+```
+
+The live tests need no Docker. They kill servers under load, end a stream's leader twice, and check that nothing is lost,
+doubled or out of order. `tools/test-integration.sh --server 2.11.17` picks a server version.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this package by you, as
+defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

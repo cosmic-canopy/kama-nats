@@ -1,0 +1,290 @@
+import { std::collections::DynamicArray, std::collections::Deque, std::concurrent::Locked, std::io::IoError, std::io::IoErrorKind, std::net::Interest,
+         std::random::Rng, std::time::Duration,
+         nats::Config, nats::NatsError, nats::ServerError, nats::ServerErrorKind, nats::ServerUrl, nats::ServerInfo, nats::Watch, nats::Ready,
+         nats::EventKind, nats::ConnectError, nats::ConnectAttempt, nats::Message,
+         nats::wire::Core, nats::wire::Frame, nats::wire::Link, nats::wire::Opener, nats::wire::Pool, nats::wire::Deadline, nats::wire::Halt };
+export { Driver, drive };
+
+// nats::wire — the isolate that owns a connection's socket for the connection's whole life. Internal.
+//
+// Its loop: take what publishers left, write what the socket takes, wait for the socket or a publisher or the next ping,
+// read what came, hand it out. When the server goes it finds another and goes on; when it is told to stop, or gives up,
+// it closes the connection for everyone and ends.
+
+// How many reads one turn makes before it writes again, so that a flood of messages cannot hold back what is published.
+comptime int32 READS = 8;
+// How long a closing connection has to write what was published before it.
+comptime int64 LAST_WORDS_MS = 2000i64;
+
+type resource Driver implements Sendable {
+    Locked<Core> core;
+    Halt halt;
+    Watch watch;
+    Opener opener;
+    Pool pool;
+    Rng rng;
+    DynamicArray<Link> link;          // none or one
+    DynamicArray<ServerUrl> current;  // the server of that link
+    DynamicArray<uint8> writing;
+    isize written = 0;
+
+    public unsafe ctor make(Locked<Core> core, Halt halt, Watch watch, Config config) {
+        this.core = give core; this.halt = give halt; this.watch = give watch;
+        this.pool = Pool.make(config: config);
+        this.opener = Opener.make(config: give config);
+        this.rng = Rng.fromEntropy();
+        this.link = DynamicArray.empty(); this.current = DynamicArray.empty(); this.writing = DynamicArray.empty();
+    }
+
+    // The first connect: each server once, in the caller's isolate. The error has every attempt.
+    public unsafe fn Result<Unit, NatsError> connectFirst() {
+        ConnectError tried = ConnectError.make();
+        isize i = 0;
+        isize n = this.pool.length();
+        while (i < n) {
+            ServerUrl url = this.pool.next();
+            string place = url.address();
+            Result<Link, NatsError> opened = this.opener.openOne(url: url, watch: this.watch, halt: this.halt);
+            match (give opened) {
+                case Ok(value: l): {
+                    ServerInfo info = l.server();
+                    this.adopt(link: give l, url: give url);
+                    borrow this.core.lock().value() as c { c.openFirst(info: give info, place: place); }
+                    return Result::Ok(value: Unit::Unit);
+                }
+                case Err(error: e): { tried.add(attempt: ConnectAttempt.make(place: give place, reason: e.message())); }
+            };
+            i = i + 1;
+        }
+        return Result::Err(error: NatsError::Connect(error: give tried));
+    }
+
+    unsafe fn void adopt(Link link, ServerUrl url) {
+        // The servers it names are to be reached as safely as it was, whatever they offer.
+        if (link.isSecure()) { url.demandTls(); }
+        if (this.opener.settings().discovers()) { ServerInfo info = link.server(); this.pool.learn(info: info, by: url); }
+        this.link.clear(); this.link.add(item: give link);
+        this.current.clear(); this.current.add(item: give url);
+        this.writing.clear();
+        this.written = 0;
+    }
+
+    // Until the connection is over.
+    public unsafe fn void run() {
+        string why = "";
+        while (true) {
+            if (this.link.length() == 0) {
+                Optional<string> gaveUp = this.reconnect();
+                bool up = match (gaveUp) { case Some(value: w): false; case None: true; };
+                if (!up) { why = match (give gaveUp) { case Some(value: w): give w; case None: ""; }; break; }
+            }
+            NatsError lost = this.serve();
+            this.watch.detach();
+            this.link[0].shutdown();
+            this.link.clear();
+            if (this.halt.raised()) { why = "closed by the application"; break; }
+            why = lost.message();
+            borrow this.core.lock().value() as c { c.lose(taken: this.writing.view(), written: this.written, why: why, error: lost.serverError()); }
+            this.writing.clear();
+            this.written = 0;
+            if (!this.opener.settings().reconnect()) { break; }
+        }
+        borrow this.core.lock().value() as c { c.close(why: why); }
+    }
+
+    // ---- While there is a server ----
+
+    // Carry messages until the connection is lost, or told to stop: why.
+    unsafe fn NatsError serve() {
+        Deque<Frame> batch = Deque.empty();
+        Duration every = this.opener.settings().pingInterval();
+        int32 most = this.opener.settings().maxPingsOut();
+        Deadline ping = Deadline.after(span: every);
+        Deadline last = Deadline.none();
+        // What came right behind the server's greeting is here already: often a second INFO, with this client's own limits.
+        Optional<NatsError> early = this.parse(batch: batch);
+        match (give early) { case Some(value: e): { return give e; } case None: { } };
+        while (true) {
+            // What to write: the rest of the last batch, or everything left since.
+            bool stopping = false;
+            if (this.written == this.writing.length()) {
+                this.writing.clear();
+                this.written = 0;
+                borrow this.core.lock().value() as c { c.takeOut(into: this.writing); stopping = c.isStopping(); }
+            } else {
+                int64 left = cast<int64>(this.writing.length() - this.written);
+                borrow this.core.lock().value() as c { c.setWriting(left: left); stopping = c.isStopping(); }
+            }
+            // Nothing is published after a stop, so this batch is the last.
+            if (stopping && !last.isBounded()) { last = Deadline.after(span: Duration.fromMillis(ms: LAST_WORDS_MS)); }
+
+            Result<bool, IoError> wrote = this.push();
+            bool clear = match (wrote) { case Ok(value: b): b; case Err(error: e): { return this.lossOf(error: e, batch: batch); } };
+            // Written to the end. Whoever published meanwhile found bytes waiting, and so did not wake this isolate: what
+            // they left must be seen now, before it sleeps.
+            bool more = false;
+            if (clear && this.writing.length() > 0) {
+                this.writing.clear();
+                this.written = 0;
+                borrow this.core.lock().value() as c { more = c.wrote(); }
+            }
+            if (stopping && (clear && !more || last.hasPassed())) { return NatsError::Closed; }
+
+            Interest want = Interest::Read;
+            if (!clear) { want = Interest::ReadWrite; }
+            int32 ms = ping.earlier(than: last).remainingMs();
+            bool buffered = this.link[0].hasBufferedInput();
+            if (buffered || more) { ms = 0; }
+            Result<Ready, IoError> waited = this.watch.wait(interest: want, timeoutMs: ms);
+            Ready r = match (waited) { case Ok(value: x): x; case Err(error: e): { return NatsError::Io(error: e); } };
+
+            if (r.readable || buffered) {
+                Optional<NatsError> lost = this.receive(batch: batch);
+                match (give lost) { case Some(value: e): { return give e; } case None: { } };
+            }
+            if (ping.hasPassed()) {
+                bool alive = true;
+                borrow this.core.lock().value() as c { alive = c.keepAlive(most: most); }
+                if (!alive) { return NatsError::Unresponsive; }
+                ping = Deadline.after(span: every);
+            }
+        }
+    }
+
+    // Write what the socket takes: whether everything went.
+    unsafe fn Result<bool, IoError> push() {
+        while (this.written < this.writing.length()) {
+            Result<isize, IoError> w = this.link[0].write(bytes: this.writing.slice(from: this.written, count: this.writing.length() - this.written));
+            match (w) {
+                case Ok(value: n): { if (n == 0) { return Result::Ok(value: false); } this.written = this.written + n; }
+                case Err(error: e): {
+                    match (e.kind()) { case WouldBlock: { return Result::Ok(value: false); } case Interrupted: { } case _: { return Result::Err(error: e); } };
+                }
+            };
+        }
+        return this.link[0].flush();
+    }
+
+    // Why a write failed. A server that closes a connection says why first, and its words may be waiting to be read.
+    unsafe fn NatsError lossOf(IoError error, ref Deque<Frame> batch) {
+        Optional<NatsError> said = this.receive(batch: batch);
+        return match (give said) { case Some(value: e): give e; case None: this.link[0].failure(error: error); };
+    }
+
+    // Read what has come and hand it out. An error is the end of this link.
+    unsafe fn Optional<NatsError> receive(ref Deque<Frame> batch) {
+        int32 i = 0;
+        while (i < READS) {
+            Result<isize, IoError> got = this.link[0].fill();
+            bool dry = false;
+            Optional<NatsError> end = Optional::None;
+            match (got) {
+                case Ok(value: n): { if (n == 0) { end = Optional::Some(value: NatsError::Io(error: IoError.make(kind: IoErrorKind::UnexpectedEof))); } }
+                case Err(error: e): {
+                    match (e.kind()) { case WouldBlock: { dry = true; } case Interrupted: { } case _: { end = Optional::Some(value: this.link[0].failure(error: e)); } };
+                }
+            };
+            if (dry) { return Optional::None; }
+            Optional<NatsError> refused = this.parse(batch: batch);
+            bool over = match (refused) { case Some(value: e): true; case None: false; };
+            if (over) { return give refused; }
+            bool ended = match (end) { case Some(value: e): true; case None: false; };
+            if (ended) { return give end; }
+            i = i + 1;
+        }
+        return Optional::None;
+    }
+
+    // Hand out every whole frame there is.
+    unsafe fn Optional<NatsError> parse(ref Deque<Frame> batch) {
+        bool more = true;
+        while (more) {
+            Frame f = this.link[0].next();
+            more = match (f) { case Incomplete: false; case Invalid(error: e): false; case _: true; };
+            bool keep = match (f) { case Incomplete: false; case _: true; };
+            if (keep) { batch.pushBack(item: give f); } else { Frame unused = give f; }
+        }
+        if (batch.length() == 0) { return Optional::None; }
+        return this.handOut(batch: batch);
+    }
+
+    // One batch, under one lock. The server's last word, or a broken frame, ends the link.
+    unsafe fn Optional<NatsError> handOut(ref Deque<Frame> batch) {
+        Optional<NatsError> end = Optional::None;
+        DynamicArray<ServerInfo> news = DynamicArray.empty();
+        borrow this.core.lock().value() as c {
+            while (batch.length() > 0) {
+                Optional<Frame> next = batch.popFront();
+                match (give next) {
+                    case Some(value: f): {
+                        match (give f) {
+                            case Message(sid: s, message: m): { c.deliver(sid: s, message: give m); }
+                            case Garbled(sid: s, message: m, why: w): {
+                                c.tell(kind: EventKind::BadHeaders, detail: copy w, server: copy m.subject(), error: Optional::None);
+                                c.deliver(sid: s, message: give m);
+                            }
+                            case Ping: { c.answerPing(); }
+                            case Pong: { c.pong(); }
+                            case Info(info: i): { news.add(item: copy i); c.learn(info: give i); }
+                            case Refused(error: e): {
+                                if (e.kind().survivable()) { c.refused(error: give e); }
+                                else { end = Optional::Some(value: NatsError::Server(error: give e)); }
+                            }
+                            case Invalid(error: e): { end = Optional::Some(value: give e); }
+                            case _: { }
+                        };
+                    }
+                    case None: { }
+                };
+            }
+        }
+        if (this.opener.settings().discovers()) { foreach (const ref ServerInfo i in news) { this.pool.learn(info: i, by: this.current[0]); } }
+        return give end;
+    }
+
+    // ---- While there is none ----
+
+    // Try every server, round after round. None once there is one; else why it stopped trying.
+    unsafe fn Optional<string> reconnect() {
+        Duration wait = this.opener.settings().reconnectWaitFrom();
+        int64 limit = match (this.opener.settings().maxReconnects()) { case Some(value: n): n; case None: 0i64; };
+        int64 round = 0i64;
+        while (true) {
+            isize i = 0;
+            isize n = this.pool.length();
+            while (i < n) {
+                ServerUrl url = this.pool.next();
+                string place = url.address();
+                Result<Link, NatsError> opened = this.opener.openOne(url: url, watch: this.watch, halt: this.halt);
+                if (this.halt.raised()) { return Optional::Some(value: "closed by the application"); }
+                match (give opened) {
+                    case Ok(value: l): {
+                        ServerInfo info = l.server();
+                        this.adopt(link: give l, url: give url);
+                        borrow this.core.lock().value() as c { c.open(info: give info, place: place); }
+                        return Optional::None;
+                    }
+                    case Err(error: e): {
+                        string why = e.message();
+                        borrow this.core.lock().value() as c { c.tell(kind: EventKind::ConnectFailed, detail: give why, server: give place, error: e.serverError()); }
+                    }
+                };
+                i = i + 1;
+            }
+            round = round + 1i64;
+            if (limit > 0i64 && round >= limit) { return Optional::Some(value: "no server could be reached in ${round} rounds"); }
+            // Between half the wait and all of it.
+            int64 half = wait.asMicros() / 2i64;
+            int64 jitter = cast<int64>(this.rng.next() % cast<uint64>(half + 1i64));
+            Deadline until = Deadline.after(span: Duration.fromMicros(us: half + jitter));
+            while (!until.hasPassed()) {
+                Result<Ready, IoError> r = this.watch.wait(interest: Interest::Read, timeoutMs: until.remainingMs());
+                if (this.halt.raised()) { return Optional::Some(value: "closed by the application"); }
+            }
+            Duration longest = this.opener.settings().reconnectWaitTo();
+            if (wait.asNanos() > longest.asNanos() / 2i64) { wait = longest; } else { wait = Duration.fromNanos(n: wait.asNanos() * 2i64); }
+        }
+    }
+}
+
+fn void drive(Driver driver) { driver.run(); }

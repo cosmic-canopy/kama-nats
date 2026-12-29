@@ -1,0 +1,165 @@
+import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::wire::Fields };
+export { ConsumerConfig, Deliver, AckPolicy, Replay, ConsumerInfo };
+
+// Where in its stream a consumer starts.
+type enum Deliver implements Sendable {
+    // At the first message there is.
+    All,
+    // At the last one; at the last one of each subject, which needs a filter (`setFilter`; ">" for every subject).
+    Last,
+    LastPerSubject,
+    // At what comes from now on.
+    New,
+    BySequence(uint64 sequence),
+    ByTime(Timestamp time);
+}
+
+type enum AckPolicy implements Sendable {
+    // Each message is acknowledged by itself, and comes again when it is not in time.
+    Explicit,
+    // Acknowledging one acknowledges all before it.
+    All,
+    // Nothing is acknowledged, and nothing comes again.
+    None
+}
+
+// How fast what was kept comes: as fast as it is asked for, or as fast as it was published.
+type enum Replay implements Sendable { Instant, Original }
+
+// A consumer is a server's record of how far one application has read a stream. Pull consumers: this client asks for
+// messages, and as many isolates and processes as like may ask one consumer, which gives each message to one of them.
+type resource ConsumerConfig implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+
+    // One that is kept until it is deleted, under this name: with no spaces and no dots.
+    public ctor durable(string name) {
+        this.f = Fields.empty();
+        this.f.setText(name: "name", value: name);
+        this.f.setText(name: "durable_name", value: name);
+        this.defaults();
+    }
+    // One the server deletes when nobody has asked it for messages for a while (`setInactiveThreshold`; the server's own is
+    // 5 s). It gets a name of its own when it is made, which ConsumerInfo.name has.
+    public ctor ephemeral() { this.f = Fields.empty(); this.defaults(); }
+    public ctor of(Fields fields) { this.f = give fields; }
+    public ctor copy(ref ConsumerConfig source) { this.f = copy source.f; }
+    fn void defaults() {
+        this.f.setText(name: "deliver_policy", value: "all");
+        this.f.setText(name: "ack_policy", value: "explicit");
+        this.f.setText(name: "replay_policy", value: "instant");
+    }
+
+    // Take its names away, for one that gets new ones as it goes.
+    fn void unname() { this.f.unset(name: "name"); this.f.unset(name: "durable_name"); }
+    friend JetStream::orderedWith[unname];
+
+    public fn void setName(string name) { this.f.setText(name: "name", value: name); }
+    public fn void setDescription(string text) { this.f.setText(name: "description", value: text); }
+    public fn void setDeliver(Deliver from) {
+        this.f.unset(name: "opt_start_seq");
+        this.f.unset(name: "opt_start_time");
+        string s = match (from) {
+            case All: "all"; case Last: "last"; case LastPerSubject: "last_per_subject"; case New: "new";
+            case BySequence(sequence: q): { this.f.setCount(name: "opt_start_seq", value: q); := "by_start_sequence"; }
+            case ByTime(time: t): { this.f.setTime(name: "opt_start_time", value: t); := "by_start_time"; }
+        };
+        this.f.setText(name: "deliver_policy", value: s);
+    }
+    public fn void setAckPolicy(AckPolicy policy) { string s = match (policy) { case Explicit: "explicit"; case All: "all"; case None: "none"; }; this.f.setText(name: "ack_policy", value: s); }
+    // How long a message may go without an answer before it comes again. The server's own is 30 s.
+    public fn void setAckWait(Duration wait) { this.f.setDuration(name: "ack_wait", value: wait); }
+    // How often a message comes at most; -1, the default, for no end.
+    public fn void setMaxDeliver(int64 times) { this.f.setNumber(name: "max_deliver", value: times); }
+    // The wait before each further delivery, instead of `setAckWait`'s; the last one repeats.
+    public fn void setBackoff(const ref DynamicArray<Duration> waits) {
+        string all = "[";
+        isize i = 0;
+        while (i < waits.length()) {
+            int64 n = waits[i].asNanos();
+            if (i > 0) { all = all.concat(other: ","); }
+            all = all.concat(other: "${n}");
+            i = i + 1;
+        }
+        this.f.setRaw(name: "backoff", json: all.concat(other: "]"));
+    }
+    // Only messages whose subject matches; or matches one of several, which must not overlap.
+    public fn void setFilter(string subject) { this.f.unset(name: "filter_subjects"); this.f.setText(name: "filter_subject", value: subject); }
+    public fn void setFilters(const ref DynamicArray<string> subjects) { this.f.unset(name: "filter_subject"); this.f.setTexts(name: "filter_subjects", values: subjects); }
+    public fn void setReplay(Replay speed) { string s = match (speed) { case Instant: "instant"; case Original: "original"; }; this.f.setText(name: "replay_policy", value: s); }
+    // How many messages may be out unacknowledged, over everyone who reads it, before it gives no more. The server's own is
+    // 1000.
+    public fn void setMaxAckPending(int64 count) { this.f.setNumber(name: "max_ack_pending", value: count); }
+    // The most requests for messages it holds at once, and the most one may ask: messages, bytes, and time.
+    public fn void setMaxWaiting(int64 count) { this.f.setNumber(name: "max_waiting", value: count); }
+    public fn void setMaxBatch(int64 messages) { this.f.setNumber(name: "max_batch", value: messages); }
+    public fn void setMaxRequestBytes(int64 bytes) { this.f.setNumber(name: "max_bytes", value: bytes); }
+    public fn void setMaxExpires(Duration time) { this.f.setDuration(name: "max_expires", value: time); }
+    // Delete it after this long without a reader. A durable one is never deleted unless this is set.
+    public fn void setInactiveThreshold(Duration time) { this.f.setDuration(name: "inactive_threshold", value: time); }
+    public fn void setReplicas(int32 count) { this.f.setNumber(name: "num_replicas", value: cast<int64>(count)); }
+    // Keep its record in memory, though its stream is on disk.
+    public fn void setMemoryStorage(bool on) { this.f.setFlag(name: "mem_storage", value: on); }
+    // Deliver the headers alone, and the payload's size in one of them (Nats-Msg-Size).
+    public fn void setHeadersOnly(bool on) { this.f.setFlag(name: "headers_only", value: on); }
+    // Give nothing before this time. From nats-server 2.11.
+    public fn void setPauseUntil(Timestamp time) { this.f.setTime(name: "pause_until", value: time); }
+    public fn void setMetadata(string name, string value) {
+        Fields m = this.f.inner(name: "metadata");
+        m.setText(name: give name, value: value);
+        this.f.setInner(name: "metadata", value: m);
+    }
+    // A field by its name in the server's JSON, with its value as JSON: for what has no method here.
+    public fn void setField(string name, string json) { this.f.setRaw(name: give name, json: give json); }
+
+    public const fn string name() { string n = this.f.text(name: "name"); if (n.length() > 0) { return give n; } return this.f.text(name: "durable_name"); }
+    public const fn bool isDurable() { return this.f.text(name: "durable_name").length() > 0; }
+    public const fn string description() { return this.f.text(name: "description"); }
+    public const fn AckPolicy ackPolicy() {
+        string s = this.f.text(name: "ack_policy");
+        if (s == "none") { return AckPolicy::None; }
+        if (s == "all") { return AckPolicy::All; }
+        return AckPolicy::Explicit;
+    }
+    public const fn Duration ackWait() { return this.f.duration(name: "ack_wait"); }
+    public const fn int64 maxDeliver() { return this.f.number(name: "max_deliver"); }
+    public const fn int64 maxAckPending() { return this.f.number(name: "max_ack_pending"); }
+    // The most one request may ask for, in messages and in time; 0 when there is no limit.
+    public const fn int64 maxBatch() { return this.f.number(name: "max_batch"); }
+    public const fn Duration maxExpires() { return this.f.duration(name: "max_expires"); }
+    public const fn DynamicArray<string> filters() {
+        DynamicArray<string> all = this.f.texts(name: "filter_subjects");
+        string one = this.f.text(name: "filter_subject");
+        if (one.length() > 0) { all.add(item: copy one); }
+        return give all;
+    }
+    // Whether it is a push consumer, which this client does not read.
+    public const fn bool isPush() { return this.f.text(name: "deliver_subject").length() > 0; }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    public const fn string field(const ref string name) { return this.f.raw(name: name); }
+    public const fn string json() { return this.f.json(); }
+}
+
+type resource ConsumerInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    public ctor of(Fields fields) { this.f = give fields; }
+    public ctor copy(ref ConsumerInfo source) { this.f = copy source.f; }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string stream() { return this.f.text(name: "stream_name"); }
+    public const fn ConsumerConfig config() { return ConsumerConfig.of(fields: this.f.inner(name: "config")); }
+    public const fn Optional<Timestamp> created() { return this.f.time(name: "created"); }
+    // Messages still to be delivered.
+    public const fn uint64 pending() { return this.f.count(name: "num_pending"); }
+    // Delivered and not yet acknowledged; delivered more than once; and requests for messages that wait.
+    public const fn uint64 ackPending() { return this.f.count(name: "num_ack_pending"); }
+    public const fn uint64 redelivered() { return this.f.count(name: "num_redelivered"); }
+    public const fn uint64 waiting() { return this.f.count(name: "num_waiting"); }
+    // The last message delivered, and the last before which all are acknowledged, by its sequence in the stream.
+    public const fn uint64 deliveredSequence() { return this.f.inner(name: "delivered").count(name: "stream_seq"); }
+    public const fn uint64 ackedSequence() { return this.f.inner(name: "ack_floor").count(name: "stream_seq"); }
+    public const fn string leader() { return this.f.inner(name: "cluster").text(name: "leader"); }
+    public const fn bool isPaused() { return this.f.flag(name: "paused"); }
+    public const fn Duration pauseRemaining() { return this.f.duration(name: "pause_remaining"); }
+    // The whole report, as the server's JSON.
+    public const fn string json() { return this.f.json(); }
+}

@@ -1,0 +1,341 @@
+import { core::println, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::NatsError, nats::Events, nats::EventKind, nats::Config,
+         nats::jetstream::JetStream, nats::jetstream::Storage, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo,
+         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::BucketStatus, nats::kv::Entry, nats::kv::Operation, nats::kv::Watcher, nats::kv::WatchOptions, nats::kv::Change,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, awaitEvent, versionAtLeast, must, JS_CONFIG };
+export { kvTests };
+
+fn int32 kvTests() {
+    int32 failed = 0;
+    {
+        Server server = Server.start(config: JS_CONFIG);
+        Connection conn = connectTo(url: server.url());
+        JetStream js = JetStream.of(client: conn.client());
+        failed = failed + buckets(js: js);
+        failed = failed + values(js: js);
+        failed = failed + watching(js: js);
+        failed = failed + cleaning(js: js);
+        failed = failed + counting(js: js);
+        if (versionAtLeast(minor: 11)) { failed = failed + brief(js: js); }
+    }
+    failed = failed + watchThroughRestart();
+    failed = failed + watchCut();
+    failed = failed + inDomain();
+    return failed;
+}
+
+fn BucketConfig inMemory(string name) { BucketConfig c = BucketConfig.make(bucket: give name); c.setStorage(storage: Storage::Memory); return give c; }
+fn Bucket bucketOf(ref JetStream js, string name, int32 history) {
+    BucketConfig c = inMemory(name: give name);
+    c.setHistory(values: history);
+    return must(r: Bucket.make(js: copy js, config: give c), what: "a bucket");
+}
+// "3 text", or "-" for none; a deletion is "4 DEL".
+fn string shown(const ref Entry e) {
+    uint64 r = e.revision();
+    string t = match (e.operation()) { case Put: must(r: e.text(), what: "text"); case Delete: "DEL"; case Purge: "PURGE"; };
+    return "${r} ${t}";
+}
+fn string got(Result<Optional<Entry>, NatsError> r) {
+    return match (give r) { case Ok(value: o): match (o) { case Some(value: e): shown(e: e); case None: "-"; }; case Err(error: e): "! ".concat(other: e.message()); };
+}
+// Changes until all that was there is told, or `count` of them: "key=3 text" each, and "." for the first.
+fn string seen(ref Watcher w, int32 most) {
+    string all = "";
+    int32 n = 0;
+    while (n < most) {
+        Optional<Change> o = must(r: w.next(timeout: Optional::Some(value: secs(n: 5i64))), what: "watch");
+        Change c = match (give o) { case Some(value: x): give x; case None: { return all.concat(other: "(none)"); } };
+        match (give c) {
+            case Entry(entry: e): { all = all.concat(other: e.key()).concat(other: "=").concat(other: shown(e: e)).concat(other: " "); }
+            case UpToDate: { return all.concat(other: "."); }
+        };
+        n = n + 1;
+    }
+    return give all;
+}
+
+fn int32 buckets(ref JetStream js) {
+    int32 failed = 0;
+    int32 code = match (Bucket.open(js: copy js, bucket: "none")) { case Ok(value: b): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10059, what: "a bucket that is not there is 10059, got ${code}");
+    BucketConfig config = inMemory(name: "one");
+    config.setHistory(values: 5);
+    config.setDescription(text: "settings");
+    config.setTtl(ttl: secs(n: 60i64));
+    Bucket b = must(r: Bucket.make(js: copy js, config: copy config), what: "a bucket");
+    Bucket again = must(r: Bucket.make(js: copy js, config: copy config), what: "a bucket again");
+    BucketStatus s = must(r: b.status(), what: "status");
+    failed = failed + check(ok: s.bucket() == "one" && s.history() == 5i64 && s.ttl().asSecs() == 60i64 && s.values() == 0ui64 && !s.isCompressed(), what: "a bucket's status");
+    failed = failed + same(got: s.stream().name(), want: "KV_one", what: "a bucket's stream");
+    config.setHistory(values: 6);
+    failed = failed + check(ok: match (Bucket.make(js: copy js, config: copy config)) { case Ok(value: x): false; case Err(error: e): e.apiCode() == 10058; }, what: "a bucket's name in use");
+    Bucket changed = must(r: Bucket.makeOrUpdate(js: copy js, config: copy config), what: "makeOrUpdate");
+    failed = failed + check(ok: must(r: changed.status(), what: "status").history() == 6i64, what: "a bucket is changed");
+    config.setHistory(values: 65);
+    failed = failed + check(ok: match (Bucket.make(js: copy js, config: give config)) { case Ok(value: x): false; case Err(error: e): e.apiCode() == 0; }, what: "a history of 65 is refused");
+    failed = failed + check(ok: match (Bucket.make(js: copy js, config: BucketConfig.make(bucket: "a.b"))) { case Ok(value: x): false; case Err(error: e): e.apiCode() == 0; }, what: "a bucket's name with a dot is refused");
+    StreamConfig plain = StreamConfig.make(name: "KV_not");
+    plain.setStorage(storage: Storage::Memory);
+    StreamInfo i = must(r: js.createStream(config: plain), what: "createStream");
+    failed = failed + check(ok: match (Bucket.open(js: copy js, bucket: "not")) { case Ok(value: x): false; case Err(error: e): e.apiCode() == 0; }, what: "a stream that is no bucket");
+    Bucket two = bucketOf(js: js, name: "two", history: 1);
+    DynamicArray<string> names = must::<DynamicArray<string>>(r: Bucket::names(js: js), what: "names");
+    failed = failed + check(ok: names.length() == 2 && names.contains(item: "one") && names.contains(item: "two"), what: "the names of the buckets");
+    Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "one"), what: "destroy");
+    u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "two"), what: "destroy");
+    u = must(r: js.deleteStream(name: "KV_not"), what: "deleteStream");
+    return failed;
+}
+
+fn int32 values(ref JetStream js) {
+    int32 failed = 0;
+    int32 way = 0;
+    // Read from any replica, then from the leader.
+    while (way < 2) {
+        Bucket b = bucketOf(js: js, name: "v", history: 5);
+        b.setReadFromLeader(on: way == 1);
+        failed = failed + same(got: got(r: b.get(key: "a")), want: "-", what: "a key that never was");
+        failed = failed + check(ok: must(r: b.putText(key: "a", text: "1"), what: "put") == 1ui64, what: "the first revision is 1");
+        uint64 two = must(r: b.putText(key: "a", text: "2"), what: "put");
+        failed = failed + same(got: got(r: b.get(key: "a")), want: "2 2", what: "get");
+        failed = failed + same(got: got(r: b.getRevision(key: "a", revision: 1ui64)), want: "1 1", what: "getRevision");
+        failed = failed + same(got: got(r: b.getRevision(key: "b", revision: 1ui64)), want: "-", what: "getRevision of another key");
+        failed = failed + same(got: got(r: b.getRevision(key: "a", revision: 77ui64)), want: "-", what: "getRevision of none");
+        failed = failed + check(ok: match (b.create(key: "a", value: "x".bytes())) { case Ok(value: r): false; case Err(error: e): e.isConflict(); }, what: "create of a key that is there");
+        failed = failed + check(ok: match (b.update(key: "a", value: "x".bytes(), revision: 1ui64)) { case Ok(value: r): false; case Err(error: e): e.isConflict(); }, what: "update from an old revision");
+        failed = failed + check(ok: must(r: b.update(key: "a", value: "3".bytes(), revision: two), what: "update") == 3ui64, what: "update from the last revision");
+        failed = failed + check(ok: match (b.removeAt(key: "a", revision: 1ui64)) { case Ok(value: r): false; case Err(error: e): e.isConflict(); }, what: "removeAt an old revision");
+        Unit u = must(r: b.remove(key: "a"), what: "remove");
+        failed = failed + same(got: got(r: b.get(key: "a")), want: "-", what: "a key removed");
+        failed = failed + same(got: got(r: b.getRevision(key: "a", revision: 4ui64)), want: "4 DEL", what: "a removal is a revision");
+        failed = failed + check(ok: must(r: b.create(key: "a", value: "5".bytes()), what: "create") == 5ui64, what: "create after a removal");
+        DynamicArray<Entry> past = must(r: b.history(key: "a"), what: "history");
+        string all = "";
+        foreach (const ref Entry e in past) { all = all.concat(other: shown(e: e)).concat(other: ","); }
+        failed = failed + same(got: give all, want: "1 1,2 2,3 3,4 DEL,5 5,", what: "a key's history");
+        u = must(r: b.purge(key: "a"), what: "purge");
+        past = must(r: b.history(key: "a"), what: "history");
+        failed = failed + check(ok: past.length() == 1 && past[0].operation() == Operation::Purge, what: "purge leaves a marker alone");
+        failed = failed + check(ok: must(r: b.history(key: "never"), what: "history").length() == 0, what: "the history of a key that never was");
+        // Bytes, and nothing at all, are values.
+        DynamicArray<uint8> bytes = DynamicArray.empty();
+        int32 i = 0;
+        while (i < 256) { bytes.add(item: cast<uint8>(i)); i = i + 1; }
+        uint64 r = must(r: b.put(key: "x/y=z.B_-9", value: bytes.view()), what: "put bytes");
+        Optional<Entry> back = must(r: b.get(key: "x/y=z.B_-9"), what: "get bytes");
+        failed = failed + check(ok: match (back) { case Some(value: e): e.value().length() == 256 && e.value()[255] == 255ui8 && e.key() == "x/y=z.B_-9" && e.bucket() == "v"; case None: false; }, what: "a value of bytes");
+        r = must(r: b.putText(key: "empty", text: ""), what: "put nothing");
+        failed = failed + same(got: got(r: b.get(key: "empty")), want: "${r} ", what: "an empty value");
+        DynamicArray<string> bad = DynamicArray.empty();
+        bad.add(item: ""); bad.add(item: "."); bad.add(item: ".a"); bad.add(item: "a."); bad.add(item: "a..b"); bad.add(item: "a b"); bad.add(item: "a*"); bad.add(item: ">"); bad.add(item: "a.*"); bad.add(item: "é");
+        foreach (const ref string k in bad) { failed = failed + check(ok: match (b.putText(key: k, text: "x")) { case Ok(value: x): false; case Err(error: e): true; }, what: "the key \"${k}\" is refused"); }
+        u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "v"), what: "destroy");
+        way = way + 1;
+    }
+    return failed;
+}
+
+fn int32 watching(ref JetStream js) {
+    int32 failed = 0;
+    Bucket b = bucketOf(js: js, name: "w", history: 3);
+    uint64 r = 0ui64;
+    {
+        Watcher w = must(r: b.watchAll(), what: "watchAll");
+        failed = failed + same(got: seen(w: w, most: 1), want: ".", what: "a watch of an empty bucket");
+        r = must(r: b.putText(key: "a.1", text: "x"), what: "put");
+        failed = failed + same(got: seen(w: w, most: 1), want: "a.1=1 x ", what: "a watch sees a put");
+    }
+    r = must(r: b.putText(key: "a.2", text: "y"), what: "put");
+    r = must(r: b.putText(key: "b.1", text: "z"), what: "put");
+    r = must(r: b.putText(key: "a.1", text: "xx"), what: "put");
+    Unit u = must(r: b.remove(key: "a.2"), what: "remove");
+    Watcher all = must(r: b.watchAll(), what: "watchAll");
+    failed = failed + same(got: seen(w: all, most: 9), want: "b.1=3 z a.1=4 xx a.2=5 DEL .", what: "a watch begins with the last of each key");
+    Watcher some = must(r: b.watch(pattern: "a.*"), what: "watch");
+    failed = failed + same(got: seen(w: some, most: 9), want: "a.1=4 xx a.2=5 DEL .", what: "a watch of a pattern");
+    WatchOptions options = WatchOptions.make();
+    options.setHistory(on: true); options.setIgnoreDeletes(on: true);
+    DynamicArray<string> both = DynamicArray.empty();
+    both.add(item: "a.1"); both.add(item: "a.2");
+    Watcher past = must(r: b.watchWith(patterns: both, options: options), what: "watchWith");
+    failed = failed + same(got: seen(w: past, most: 9), want: "a.1=1 x a.2=2 y a.1=4 xx .", what: "a watch with history, without deletions");
+    options = WatchOptions.make();
+    options.setUpdatesOnly(on: true);
+    both.clear(); both.add(item: ">");
+    Watcher fresh = must(r: b.watchWith(patterns: both, options: options), what: "watchWith");
+    options = WatchOptions.make();
+    options.setFromRevision(revision: 4ui64);
+    Watcher from = must(r: b.watchWith(patterns: both, options: options), what: "watchWith");
+    failed = failed + same(got: seen(w: from, most: 9), want: "a.1=4 xx a.2=5 DEL .", what: "a watch from a revision");
+    r = must(r: b.putText(key: "c", text: "new"), what: "put");
+    failed = failed + same(got: seen(w: fresh, most: 1), want: "c=6 new ", what: "a watch of updates only");
+    failed = failed + same(got: seen(w: all, most: 1), want: "c=6 new ", what: "a watch goes on");
+    options.setHistory(on: true);
+    failed = failed + check(ok: match (b.watchWith(patterns: both, options: options)) { case Ok(value: x): false; case Err(error: e): true; }, what: "history and a revision at once are refused");
+    failed = failed + check(ok: match (b.watch(pattern: "a.>.b")) { case Ok(value: x): false; case Err(error: e): true; }, what: "a pattern that goes on after > is refused");
+    DynamicArray<string> keys = must(r: b.keys(pattern: ""), what: "keys");
+    failed = failed + check(ok: keys.length() == 3 && keys.contains(item: "a.1") && keys.contains(item: "b.1") && keys.contains(item: "c"), what: "the keys that have a value");
+    keys = must(r: b.keys(pattern: "a.>"), what: "keys");
+    failed = failed + check(ok: keys.length() == 1 && keys[0] == "a.1", what: "the keys of a pattern");
+    // The bucket goes away under a watch.
+    u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "w"), what: "destroy");
+    int32 code = 0;
+    while (code == 0) { code = match (all.next(timeout: Optional::Some(value: secs(n: 10i64)))) { case Ok(value: o): match (o) { case Some(value: c): 0; case None: -1; }; case Err(error: e): e.apiCode(); }; }
+    failed = failed + check(ok: code == 10059, what: "a watch of a bucket destroyed: ${code}");
+    return failed;
+}
+
+fn int32 cleaning(ref JetStream js) {
+    int32 failed = 0;
+    Bucket b = bucketOf(js: js, name: "p", history: 4);
+    int32 i = 0;
+    while (i < 5) { uint64 r = must(r: b.putText(key: "k${i}", text: "v"), what: "put"); i = i + 1; }
+    Unit u = must(r: b.remove(key: "k0"), what: "remove");
+    u = must(r: b.purge(key: "k1"), what: "purge");
+    u = must(r: b.purgeDeleted(age: secs(n: 3600i64)), what: "purgeDeleted");
+    failed = failed + check(ok: must(r: b.status(), what: "status").values() == 5ui64, what: "young markers are kept, and their history is not");
+    u = must(r: b.purgeDeleted(age: Duration.zero()), what: "purgeDeleted");
+    failed = failed + check(ok: must(r: b.status(), what: "status").values() == 3ui64, what: "markers are gone");
+    failed = failed + check(ok: must(r: b.keys(pattern: ""), what: "keys").length() == 3, what: "and the other keys are not");
+    u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "p"), what: "destroy");
+    return failed;
+}
+
+fn void count(Bucket mine, int32 times) {
+    int32 done = 0;
+    while (done < times) {
+        Optional<Entry> now = must(r: mine.get(key: "n"), what: "get");
+        Entry e = match (give now) { case Some(value: x): give x; case None: { return; } };
+        int32 n = 0;
+        isize i = 0;
+        while (i < e.value().length()) { n = n * 10 + cast<int32>(e.value()[i] - 48ui8); i = i + 1; }
+        n = n + 1;
+        Result<uint64, NatsError> wrote = mine.update(key: "n", value: "${n}".bytes(), revision: e.revision());
+        match (give wrote) {
+            case Ok(value: r): { done = done + 1; }
+            case Err(error: x): { if (!x.isConflict()) { string w = x.message(); panic(msg: "update: ${w}"); } }
+        };
+    }
+}
+// Several isolates count in one key, and none loses another's step.
+fn int32 counting(ref JetStream js) {
+    Bucket b = bucketOf(js: js, name: "n", history: 1);
+    uint64 r = must(r: b.putText(key: "n", text: "0"), what: "put");
+    DynamicArray<Isolate> all = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 4) { Isolate one = spawn count(mine: copy b, times: 50); all.add(item: give one); i = i + 1; }
+    all.clear();
+    Optional<Entry> end = must(r: b.get(key: "n"), what: "get");
+    string n = match (end) { case Some(value: e): must(r: e.text(), what: "text"); case None: "-"; };
+    int32 failed = same(got: give n, want: "200", what: "200 steps of 4 isolates");
+    Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "n"), what: "destroy");
+    return failed;
+}
+
+// Values with a life of their own.
+fn int32 brief(ref JetStream js) {
+    int32 failed = 0;
+    BucketConfig config = inMemory(name: "t");
+    config.setMarkerTtl(ttl: secs(n: 60i64));
+    Bucket b = must(r: Bucket.make(js: copy js, config: give config), what: "a bucket");
+    Watcher w = must(r: b.watchAll(), what: "watchAll");
+    failed = failed + same(got: seen(w: w, most: 1), want: ".", what: "nothing yet");
+    uint64 r = must(r: b.createFor(key: "lock", value: "me".bytes(), ttl: secs(n: 1i64)), what: "createFor");
+    failed = failed + check(ok: match (b.create(key: "lock", value: "you".bytes())) { case Ok(value: x): false; case Err(error: e): e.isConflict(); }, what: "a lock is held");
+    failed = failed + same(got: seen(w: w, most: 1), want: "lock=1 me ", what: "a watch sees the lock");
+    failed = failed + same(got: seen(w: w, most: 1), want: "lock=2 PURGE ", what: "a watch sees the lock go by age");
+    failed = failed + same(got: got(r: b.get(key: "lock")), want: "-", what: "the lock is free");
+    r = must(r: b.create(key: "lock", value: "you".bytes()), what: "create after the lock went");
+    Unit u = must(r: b.purgeFor(key: "lock", ttl: secs(n: 1i64)), what: "purgeFor");
+    Instant from = monotonicNow();
+    uint64 left = 1ui64;
+    while (left > 0ui64 && from.elapsed().asSecs() < 15i64) { sleep(d: ms(n: 100i64)); left = must(r: b.status(), what: "status").values(); }
+    failed = failed + check(ok: left == 0ui64, what: "a marker goes after its time");
+    u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "t"), what: "destroy");
+    return failed;
+}
+
+// The server is killed under a watch, and comes back without missing a change.
+fn int32 watchThroughRestart() {
+    int32 failed = 0;
+    Server server = Server.start(config: JS_CONFIG);
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    Connection conn = connectWith(config: config, what: "watchThroughRestart");
+    Client client = conn.client();
+    Events events = client.events();
+    JetStream js = JetStream.of(client: copy client);
+    BucketConfig bc = BucketConfig.make(bucket: "r");
+    bc.setHistory(values: 10);
+    Bucket b = must(r: Bucket.make(js: copy js, config: give bc), what: "a bucket");
+    Watcher w = must(r: b.watchAll(), what: "watchAll");
+    failed = failed + same(got: seen(w: w, most: 1), want: ".", what: "nothing yet");
+    int32 round = 1;
+    while (round <= 3) {
+        uint64 r = must(r: b.putText(key: "k", text: "a${round}"), what: "put");
+        failed = failed + same(got: seen(w: w, most: 1), want: "k=${r} a${round} ", what: "a watch before a restart");
+        server.kill();
+        string down = awaitEvent(events: events, kind: EventKind::Disconnected);
+        server.launch();
+        string up = awaitEvent(events: events, kind: EventKind::Reconnected);
+        r = must(r: b.putText(key: "k", text: "b${round}"), what: "put");
+        failed = failed + same(got: seen(w: w, most: 1), want: "k=${r} b${round} ", what: "a watch after a restart, round ${round}");
+        round = round + 1;
+    }
+    conn.close();
+    return failed;
+}
+
+// The watcher's connection is lost, and the server is not: every value written meanwhile is told, the last one too, though
+// nothing comes after it.
+fn int32 watchCut() {
+    int32 failed = 0;
+    Server server = Server.start(config: JS_CONFIG);
+    Connection steady = connectTo(url: server.url());
+    JetStream mineJs = JetStream.of(client: steady.client());
+    Bucket mine = bucketOf(js: mineJs, name: "cut", history: 5);
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    _ = config.setPing(interval: ms(n: 100i64), outstanding: 2);
+    _ = config.setConnectTimeout(timeout: ms(n: 300i64));
+    Connection conn = connectWith(config: config, what: "watchCut");
+    Client client = conn.client();
+    Events events = client.events();
+    Bucket theirs = must(r: Bucket.open(js: JetStream.of(client: copy client), bucket: "cut"), what: "open");
+    Watcher w = must(r: theirs.watchAll(), what: "watchAll");
+    failed = failed + same(got: seen(w: w, most: 1), want: ".", what: "nothing yet");
+    int32 round = 1;
+    while (round <= 3) {
+        server.freeze();
+        Channel<uint64> ch = Channel.bounded(capacity: 1);
+        Receiver<uint64> wrote = ch.receiver();
+        Isolate writer = spawn put(bucket: copy mine, text: "v${round}", done: ch.sender());
+        string down = awaitEvent(events: events, kind: EventKind::Disconnected);
+        server.thaw();
+        uint64 r = match (wrote.recv()) { case Some(value: n): n; case None: 0ui64; };
+        string up = awaitEvent(events: events, kind: EventKind::Reconnected);
+        failed = failed + same(got: seen(w: w, most: 1), want: "k=${r} v${round} ", what: "a watch whose connection was lost, round ${round}");
+        round = round + 1;
+    }
+    conn.close();
+    return failed;
+}
+fn void put(Bucket bucket, string text, Sender<uint64> done) {
+    uint64 r = match (bucket.putText(key: "k", text: text)) { case Ok(value: n): n; case Err(error: e): 0ui64; };
+    _ = done.send(item: r);
+}
+
+// A bucket in a JetStream domain, read and written through its own API.
+fn int32 inDomain() {
+    int32 failed = 0;
+    Server server = Server.start(config: "jetstream: { max_mem: 64M, max_file: 64M, domain: hub }");
+    Connection conn = connectTo(url: server.url());
+    JetStream js = must(r: JetStream.inDomain(client: conn.client(), domain: "hub"), what: "inDomain");
+    failed = failed + same(got: must(r: js.accountInfo(), what: "accountInfo").domain(), want: "hub", what: "the domain");
+    Bucket b = bucketOf(js: js, name: "d", history: 1);
+    uint64 r = must(r: b.putText(key: "k", text: "v"), what: "put in a domain");
+    failed = failed + same(got: got(r: b.get(key: "k")), want: "1 v", what: "get in a domain");
+    failed = failed + check(ok: must(r: b.keys(pattern: ""), what: "keys").length() == 1, what: "keys in a domain");
+    return failed;
+}

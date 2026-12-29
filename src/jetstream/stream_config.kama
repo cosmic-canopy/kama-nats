@@ -1,0 +1,261 @@
+import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::wire::Fields };
+export { StreamConfig, Retention, Storage, Discard, StreamSource, StreamInfo, StreamState, ReplicaInfo, SourceInfo };
+
+// nats::jetstream — what a stream is made of, and what a server reports of one.
+//
+// A configuration is the JSON a server keeps, with a method for each field this client knows. Every other field is kept
+// as it came, so a configuration read from a server newer than this client can be changed and written back whole;
+// `setField` sets one this client has no method for.
+
+// When a stream lets a message go.
+type enum Retention implements Sendable {
+    // When a limit is reached: its age, or the stream's size.
+    Limits,
+    // Or when every consumer has acknowledged it.
+    Interest,
+    // Or when any consumer has: each message is worked on once.
+    WorkQueue
+}
+type enum Storage implements Sendable { File, Memory }
+// What a stream that is full does with a new message: make room by dropping the oldest, or refuse it.
+type enum Discard implements Sendable { Old, New }
+
+type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+
+    // A stream named `name`, with no spaces and no dots, that keeps what is published to its subjects (`addSubject`): on
+    // disk, one replica, without limits.
+    public ctor make(string name) {
+        this.f = Fields.empty();
+        this.f.setText(name: "name", value: name);
+        this.f.setText(name: "retention", value: "limits");
+        this.f.setText(name: "storage", value: "file");
+        this.f.setText(name: "discard", value: "old");
+        this.f.setNumber(name: "num_replicas", value: 1i64);
+        this.f.setNumber(name: "max_consumers", value: -1i64);
+        this.f.setNumber(name: "max_msgs", value: -1i64);
+        this.f.setNumber(name: "max_bytes", value: -1i64);
+        this.f.setNumber(name: "max_msgs_per_subject", value: -1i64);
+        this.f.setNumber(name: "max_msg_size", value: -1i64);
+    }
+    public ctor of(Fields fields) { this.f = give fields; }
+    public ctor copy(ref StreamConfig source) { this.f = copy source.f; }
+
+    // One more subject to keep; it may have wildcards. With none, the stream keeps its own name's.
+    public fn void addSubject(string subject) {
+        DynamicArray<string> all = this.f.texts(name: "subjects");
+        all.add(item: give subject);
+        this.f.setTexts(name: "subjects", values: all);
+    }
+    public fn void setSubjects(const ref DynamicArray<string> subjects) { this.f.setTexts(name: "subjects", values: subjects); }
+    public fn void setDescription(string text) { this.f.setText(name: "description", value: text); }
+    public fn void setRetention(Retention policy) {
+        string s = match (policy) { case Limits: "limits"; case Interest: "interest"; case WorkQueue: "workqueue"; };
+        this.f.setText(name: "retention", value: s);
+    }
+    public fn void setStorage(Storage storage) { string s = match (storage) { case File: "file"; case Memory: "memory"; }; this.f.setText(name: "storage", value: s); }
+    public fn void setReplicas(int32 count) { this.f.setNumber(name: "num_replicas", value: cast<int64>(count)); }
+    // Limits; -1 is none. The oldest messages go when one is reached, or new ones are refused (`setDiscard`).
+    public fn void setMaxMessages(int64 count) { this.f.setNumber(name: "max_msgs", value: count); }
+    public fn void setMaxBytes(int64 bytes) { this.f.setNumber(name: "max_bytes", value: bytes); }
+    public fn void setMaxMessagesPerSubject(int64 count) { this.f.setNumber(name: "max_msgs_per_subject", value: count); }
+    public fn void setMaxMessageSize(int32 bytes) { this.f.setNumber(name: "max_msg_size", value: cast<int64>(bytes)); }
+    public fn void setMaxConsumers(int32 count) { this.f.setNumber(name: "max_consumers", value: cast<int64>(count)); }
+    // How long a message is kept; zero is for ever.
+    public fn void setMaxAge(Duration age) { this.f.setDuration(name: "max_age", value: age); }
+    public fn void setDiscard(Discard policy) { string s = match (policy) { case Old: "old"; case New: "new"; }; this.f.setText(name: "discard", value: s); }
+    // With Discard::New: refuse a message to a subject that has its fill (`setMaxMessagesPerSubject`) too.
+    public fn void setDiscardNewPerSubject(bool on) { this.f.setFlag(name: "discard_new_per_subject", value: on); }
+    // How long a message id is remembered, for a second publish with the same id to be dropped (PublishOptions.setId). The
+    // server's own is 2 minutes.
+    public fn void setDuplicateWindow(Duration window) { this.f.setDuration(name: "duplicate_window", value: window); }
+    // Answer no publish: `JetStream.publish` then times out, and `Client.publish` is for it.
+    public fn void setNoAck(bool on) { this.f.setFlag(name: "no_ack", value: on); }
+    // Forbid deleting messages, or purging the stream, for good.
+    public fn void setDenyDelete(bool on) { this.f.setFlag(name: "deny_delete", value: on); }
+    public fn void setDenyPurge(bool on) { this.f.setFlag(name: "deny_purge", value: on); }
+    // Let a message replace all before it (the header Nats-Rollup).
+    public fn void setAllowRollup(bool on) { this.f.setFlag(name: "allow_rollup_hdrs", value: on); }
+    // Let any replica answer `getMessage`, not only the leader; and a mirror answer for what it mirrors.
+    public fn void setAllowDirect(bool on) { this.f.setFlag(name: "allow_direct", value: on); }
+    public fn void setMirrorDirect(bool on) { this.f.setFlag(name: "mirror_direct", value: on); }
+    // Let a message have a life of its own (PublishOptions.setTtl). From nats-server 2.11.
+    public fn void setAllowMessageTtl(bool on) { this.f.setFlag(name: "allow_msg_ttl", value: on); }
+    // Leave a marker, kept this long, where the last message of a subject went by age. From nats-server 2.11.
+    public fn void setMarkerTtl(Duration ttl) { this.f.setDuration(name: "subject_delete_marker_ttl", value: ttl); }
+    // Compress it on disk (S2).
+    public fn void setCompressed(bool on) { string s = "none"; if (on) { s = "s2"; } this.f.setText(name: "compression", value: s); }
+    // The sequence its first message gets, instead of 1.
+    public fn void setFirstSequence(uint64 sequence) { this.f.setCount(name: "first_seq", value: sequence); }
+    // Keep a copy of another stream, and take nothing else.
+    public fn void setMirror(const ref StreamSource source) { Fields s = source.fields(); this.f.setInner(name: "mirror", value: s); }
+    // Take in what another stream keeps, beside this one's own subjects.
+    public fn void addSource(const ref StreamSource source) { Fields s = source.fields(); this.f.addInner(name: "sources", value: s); }
+    // Where its replicas live: a cluster's name, "" for any, and the tags their servers must have.
+    public fn void setPlacement(string cluster, const ref DynamicArray<string> tags) {
+        Fields p = Fields.empty();
+        p.setText(name: "cluster", value: cluster);
+        if (tags.length() > 0) { p.setTexts(name: "tags", values: tags); }
+        this.f.setInner(name: "placement", value: p);
+    }
+    // Publish what it keeps again, from subjects matching `source` to `destination`, or its headers alone.
+    public fn void setRepublish(string source, string destination, bool headersOnly) {
+        Fields r = Fields.empty();
+        r.setText(name: "src", value: source); r.setText(name: "dest", value: destination);
+        if (headersOnly) { r.setFlag(name: "headers_only", value: true); }
+        this.f.setInner(name: "republish", value: r);
+    }
+    // Keep what comes to subjects matching `source` as if it had come to `destination`.
+    public fn void setSubjectTransform(string source, string destination) {
+        Fields t = Fields.empty();
+        t.setText(name: "src", value: source); t.setText(name: "dest", value: destination);
+        this.f.setInner(name: "subject_transform", value: t);
+    }
+    // What its consumers may not go past.
+    public fn void setConsumerLimits(Duration inactiveThreshold, int32 maxAckPending) {
+        Fields c = Fields.empty();
+        if (inactiveThreshold.asNanos() > 0i64) { c.setDuration(name: "inactive_threshold", value: inactiveThreshold); }
+        if (maxAckPending > 0) { c.setNumber(name: "max_ack_pending", value: cast<int64>(maxAckPending)); }
+        this.f.setInner(name: "consumer_limits", value: c);
+    }
+    public fn void setMetadata(string name, string value) {
+        Fields m = this.f.inner(name: "metadata");
+        m.setText(name: give name, value: value);
+        this.f.setInner(name: "metadata", value: m);
+    }
+    // A field by its name in the server's JSON, with its value as JSON: for what has no method here.
+    public fn void setField(string name, string json) { this.f.setRaw(name: give name, json: give json); }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string description() { return this.f.text(name: "description"); }
+    public const fn DynamicArray<string> subjects() { return this.f.texts(name: "subjects"); }
+    public const fn Retention retention() {
+        string s = this.f.text(name: "retention");
+        if (s == "interest") { return Retention::Interest; }
+        if (s == "workqueue") { return Retention::WorkQueue; }
+        return Retention::Limits;
+    }
+    public const fn Storage storage() { if (this.f.text(name: "storage") == "memory") { return Storage::Memory; } return Storage::File; }
+    public const fn Discard discard() { if (this.f.text(name: "discard") == "new") { return Discard::New; } return Discard::Old; }
+    public const fn int32 replicas() { return this.f.small(name: "num_replicas"); }
+    public const fn int64 maxMessages() { return this.f.number(name: "max_msgs"); }
+    public const fn int64 maxBytes() { return this.f.number(name: "max_bytes"); }
+    public const fn int64 maxMessagesPerSubject() { return this.f.number(name: "max_msgs_per_subject"); }
+    public const fn int64 maxMessageSize() { return this.f.number(name: "max_msg_size"); }
+    public const fn Duration maxAge() { return this.f.duration(name: "max_age"); }
+    public const fn Duration duplicateWindow() { return this.f.duration(name: "duplicate_window"); }
+    public const fn Duration markerTtl() { return this.f.duration(name: "subject_delete_marker_ttl"); }
+    public const fn bool allowDirect() { return this.f.flag(name: "allow_direct"); }
+    public const fn bool allowMessageTtl() { return this.f.flag(name: "allow_msg_ttl"); }
+    public const fn bool isCompressed() { return this.f.text(name: "compression") == "s2"; }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    // A field as JSON; "null" when it has none.
+    public const fn string field(const ref string name) { return this.f.raw(name: name); }
+    // The whole configuration, as the server's JSON.
+    public const fn string json() { return this.f.json(); }
+}
+
+// Another stream to mirror or to take messages from.
+type resource StreamSource implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    public ctor make(string stream) { this.f = Fields.empty(); this.f.setText(name: "name", value: stream); }
+    public ctor copy(ref StreamSource source) { this.f = copy source.f; }
+    // Only what was published to subjects matching this.
+    public fn void setFilter(string subject) { this.f.setText(name: "filter_subject", value: subject); }
+    // From this message on, or from this time on.
+    public fn void setStartSequence(uint64 sequence) { this.f.setCount(name: "opt_start_seq", value: sequence); }
+    public fn void setStartTime(Timestamp time) { this.f.setTime(name: "opt_start_time", value: time); }
+    // In another JetStream domain.
+    public fn void setDomain(string domain) { this.setExternal(apiPrefix: "$JS.".concat(other: domain).concat(other: ".API"), deliverPrefix: ""); }
+    // In another account, by the prefixes it is imported with.
+    public fn void setExternal(string apiPrefix, string deliverPrefix) {
+        Fields e = Fields.empty();
+        e.setText(name: "api", value: apiPrefix); e.setText(name: "deliver", value: deliverPrefix);
+        this.f.setInner(name: "external", value: e);
+    }
+    public const fn Fields fields() { return copy this.f; }
+}
+
+// What a stream holds.
+type value StreamState implements Sendable {
+    public uint64 messages = 0ui64;
+    public uint64 bytes = 0ui64;
+    public uint64 firstSequence = 0ui64;
+    public uint64 lastSequence = 0ui64;
+    // Messages deleted between the first and the last.
+    public uint64 deleted = 0ui64;
+    public uint64 subjects = 0ui64;
+    public uint64 consumers = 0ui64;
+    public ctor read(const ref Fields f) {
+        this.messages = f.count(name: "messages"); this.bytes = f.count(name: "bytes");
+        this.firstSequence = f.count(name: "first_seq"); this.lastSequence = f.count(name: "last_seq");
+        this.deleted = f.count(name: "num_deleted"); this.subjects = f.count(name: "num_subjects"); this.consumers = f.count(name: "consumer_count");
+    }
+}
+
+// A replica that is not the leader.
+type resource ReplicaInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    public ctor of(Fields fields) { this.f = give fields; }
+    public ctor copy(ref ReplicaInfo source) { this.f = copy source.f; }
+    public const fn string name() { return this.f.text(name: "name"); }
+    // Whether it has everything the leader has.
+    public const fn bool isCurrent() { return this.f.flag(name: "current"); }
+    public const fn bool isOffline() { return this.f.flag(name: "offline"); }
+    public const fn uint64 lag() { return this.f.count(name: "lag"); }
+    public const fn Duration lastSeen() { return this.f.duration(name: "active"); }
+}
+
+// How a mirror or a source is doing.
+type resource SourceInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    public ctor of(Fields fields) { this.f = give fields; }
+    public ctor copy(ref SourceInfo source) { this.f = copy source.f; }
+    public const fn string name() { return this.f.text(name: "name"); }
+    // How many messages it is behind.
+    public const fn uint64 lag() { return this.f.count(name: "lag"); }
+    // Since it was last heard of; negative when it never was.
+    public const fn Duration lastSeen() { return this.f.duration(name: "active"); }
+}
+
+type resource StreamInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    public ctor of(Fields fields) { this.f = give fields; }
+    public ctor copy(ref StreamInfo source) { this.f = copy source.f; }
+
+    public const fn StreamConfig config() { return StreamConfig.of(fields: this.f.inner(name: "config")); }
+    public const fn string name() { return this.f.inner(name: "config").text(name: "name"); }
+    public const fn StreamState state() { Fields s = this.f.inner(name: "state"); return StreamState.read(f: s); }
+    public const fn Optional<Timestamp> created() { return this.f.time(name: "created"); }
+    // When its first and its last message were kept.
+    public const fn Optional<Timestamp> firstTime() { return this.f.inner(name: "state").time(name: "first_ts"); }
+    public const fn Optional<Timestamp> lastTime() { return this.f.inner(name: "state").time(name: "last_ts"); }
+    // The messages of each subject, when they were asked for (JetStream.streamInfoWith).
+    public const fn Map<string, uint64> subjects() {
+        Map<string, uint64> all = Map.empty();
+        Fields s = this.f.inner(name: "state").inner(name: "subjects");
+        DynamicArray<string> names = s.names();
+        foreach (const ref string n in names) { all.put(key: copy n, value: s.count(name: n)); }
+        return give all;
+    }
+    // The server that leads it; "" when it is not in a cluster.
+    public const fn string leader() { return this.f.inner(name: "cluster").text(name: "leader"); }
+    public const fn DynamicArray<ReplicaInfo> replicas() {
+        DynamicArray<ReplicaInfo> all = DynamicArray.empty();
+        DynamicArray<Fields> list = this.f.inner(name: "cluster").inners(name: "replicas");
+        foreach (const ref Fields r in list) { all.add(item: ReplicaInfo.of(fields: copy r)); }
+        return give all;
+    }
+    public const fn Optional<SourceInfo> mirror() {
+        if (this.f.raw(name: "mirror") == "null") { return Optional::None; }
+        return Optional::Some(value: SourceInfo.of(fields: this.f.inner(name: "mirror")));
+    }
+    public const fn DynamicArray<SourceInfo> sources() {
+        DynamicArray<SourceInfo> all = DynamicArray.empty();
+        DynamicArray<Fields> list = this.f.inners(name: "sources");
+        foreach (const ref Fields s in list) { all.add(item: SourceInfo.of(fields: copy s)); }
+        return give all;
+    }
+    // The whole report, as the server's JSON.
+    public const fn string json() { return this.f.json(); }
+}

@@ -1,0 +1,190 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::memory::wipe, std::memory::Wiping,
+         std::encoding::utf8::adoptUnchecked, std::random::entropy, sodium::SodiumError, sodium::sign::KeyPair as SigningPair, sodium::sign::Signature,
+         sodium::sign::PublicKey, sodium::sign::sign, nats::NatsError };
+export { KeyPair, KeyKind };
+
+// nats::nkeys — NATS's keys (github.com/nats-io/nkeys): an Ed25519 pair whose public half and seed are written in base32
+// with a prefix that says what the key is for, and a checksum. A server holds a user's public key; the client proves it
+// has the seed by signing the nonce the server sends.
+//
+// The signing is libsodium's, from `@kama/sodium`. The seed is kept in memory that is wiped before it is freed.
+
+// What a key belongs to. Its public key starts with the letter in the comment, and its seed with S and that letter.
+type enum KeyKind implements Sendable {
+    Operator,   // O
+    Account,    // A
+    User,       // U
+    Server,     // N
+    Cluster;    // C
+
+    const fn uint8 prefix() {
+        return match (this) { case Operator: 112ui8; case Account: 0ui8; case User: 160ui8; case Server: 104ui8; case Cluster: 16ui8; };
+    }
+    friend nats::nkeys::KeyPair::publicKey[prefix];
+    friend nats::nkeys::KeyPair::seed[prefix];
+}
+
+fn Optional<KeyKind> kindOfPrefix(uint8 p) {
+    if (p == 112ui8) { return Optional::Some(value: KeyKind::Operator); }
+    if (p == 0ui8) { return Optional::Some(value: KeyKind::Account); }
+    if (p == 160ui8) { return Optional::Some(value: KeyKind::User); }
+    if (p == 104ui8) { return Optional::Some(value: KeyKind::Server); }
+    if (p == 16ui8) { return Optional::Some(value: KeyKind::Cluster); }
+    return Optional::None;
+}
+
+comptime uint8 SEED_PREFIX = 144ui8;   // S
+comptime isize SEED_BYTES = 32;
+
+type resource KeyPair implements Sendable {
+    KeyKind what;
+    DynamicArray<uint8, Wiping> secret;
+
+    ctor make(KeyKind kind, DynamicArray<uint8, Wiping> secret) { this.what = kind; this.secret = give secret; }
+
+    // A pair from its seed, as `nsc` and `nk` write one: "SU…" for a user's. `Config` when it is not one; the error
+    // never repeats the seed. It is taken as bytes (`s.bytes()` for a string), so that a caller can wipe them after.
+    public unsafe ctor Result<KeyPair, NatsError> fromSeed(ConstView<uint8> seed) {
+        isize from = 0;
+        isize to = seed.length();
+        while (from < to && seed[from] <= 32ui8) { from = from + 1; }
+        while (to > from && seed[to - 1] <= 32ui8) { to = to - 1; }
+        Optional<DynamicArray<uint8, Wiping>> read = decode32(text: seed.slice(from: from, count: to - from));
+        DynamicArray<uint8, Wiping> raw = match (give read) {
+            case Some(value: r): give r;
+            case None: { return Result::Err(error: NatsError::Config(detail: "the nkey seed is not base32")); }
+        };
+        isize n = raw.length();
+        if (n < 4) { return Result::Err(error: NatsError::Config(detail: "the nkey seed is too short")); }
+        if ((raw[0] & 248ui8) != SEED_PREFIX) { return Result::Err(error: NatsError::Config(detail: "the nkey is not a seed: a seed starts with S")); }
+        uint16 want = cast<uint16>(raw[n - 2]) | (cast<uint16>(raw[n - 1]) << 8);
+        if (crc16(bytes: raw.slice(from: 0, count: n - 2)) != want) { return Result::Err(error: NatsError::Config(detail: "the nkey seed's checksum is wrong: it was mistyped or cut short")); }
+        if (n != SEED_BYTES + 4) { return Result::Err(error: NatsError::Config(detail: "the nkey seed is not an Ed25519 one, the only kind this client signs with")); }
+        uint8 prefix = ((raw[0] & 7ui8) << 5) | ((raw[1] & 248ui8) >> 3);
+        KeyKind kind = match (kindOfPrefix(p: prefix)) {
+            case Some(value: k): k;
+            case None: { return Result::Err(error: NatsError::Config(detail: "the nkey seed is of a kind this client does not know")); }
+        };
+        DynamicArray<uint8, Wiping> secret = DynamicArray.empty();
+        secret.addAll(items: raw.slice(from: 2, count: SEED_BYTES));
+        return Result::Ok(value: KeyPair.make(kind: kind, secret: give secret));
+    }
+
+    // A new pair, from the operating system's randomness.
+    public unsafe ctor random(KeyKind kind) {
+        FixedArray<uint8> bytes = FixedArray.make(size: SEED_BYTES);
+        entropy(into: bytes.viewMut());
+        this.what = kind;
+        this.secret = DynamicArray.empty();
+        this.secret.addAll(items: bytes.view());
+        wipe(bytes: bytes.viewMut());
+    }
+
+    // Another handle on the same seed.
+    public fn KeyPair duplicate() {
+        DynamicArray<uint8, Wiping> again = DynamicArray.empty();
+        again.addAll(items: this.secret.view());
+        return KeyPair.make(kind: this.what, secret: give again);
+    }
+
+    public const fn KeyKind kind() { return this.what; }
+
+    // The public key, as a server's configuration has it: "U…" for a user's.
+    public unsafe const fn string publicKey() {
+        SigningPair pair = signingPair(seed: this.secret.view());
+        FixedArray<uint8> key = FixedArray.make(size: 32);
+        PublicKey pk = pair.publicKey();
+        pk.exportTo(into: key.viewMut());
+        DynamicArray<uint8> raw = DynamicArray.withCapacity(capacity: 35);
+        raw.add(item: this.what.prefix());
+        raw.addAll(items: key.view());
+        uint16 sum = crc16(bytes: raw.view());
+        raw.add(item: truncate<uint8>(sum));
+        raw.add(item: truncate<uint8>(sum >> 8));
+        return encode32(bytes: raw.view());
+    }
+
+    // The seed, to store. Whoever has it is the user.
+    public unsafe const fn string seed() {
+        uint8 p = this.what.prefix();
+        DynamicArray<uint8, Wiping> raw = DynamicArray.empty();
+        raw.add(item: SEED_PREFIX | (p >> 5));
+        raw.add(item: (p & 31ui8) << 3);
+        raw.addAll(items: this.secret.view());
+        uint16 sum = crc16(bytes: raw.view());
+        raw.add(item: truncate<uint8>(sum));
+        raw.add(item: truncate<uint8>(sum >> 8));
+        return encode32(bytes: raw.view());
+    }
+
+    // The 64-byte signature of `message`.
+    public unsafe const fn DynamicArray<uint8> sign(ConstView<uint8> message) {
+        SigningPair pair = signingPair(seed: this.secret.view());
+        Signature s = sign(message: message, key: pair);
+        FixedArray<uint8> out = FixedArray.make(size: 64);
+        s.exportTo(into: out.viewMut());
+        DynamicArray<uint8> bytes = DynamicArray.empty();
+        bytes.addAll(items: out.view());
+        return give bytes;
+    }
+}
+
+unsafe fn SigningPair signingPair(ConstView<uint8> seed) {
+    Result<SigningPair, SodiumError> made = SigningPair.fromSeed(seed: seed);
+    return match (give made) { case Ok(value: p): give p; case Err(error: e): panic(msg: "nkeys: a seed that was checked is not 32 bytes"); };
+}
+
+// CRC-16/XMODEM: the checksum nkeys ends with, low byte first.
+fn uint16 crc16(ConstView<uint8> bytes) {
+    uint16 crc = 0ui16;
+    foreach (uint8 b in bytes) {
+        crc = crc ^ (cast<uint16>(b) << 8);
+        int32 i = 0;
+        while (i < 8) {
+            bool top = (crc & 32768ui16) != 0ui16;
+            crc = truncate<uint16>(cast<uint32>(crc) << 1);
+            if (top) { crc = crc ^ 4129ui16; }
+            i = i + 1;
+        }
+    }
+    return crc;
+}
+
+// Base32 (RFC 4648), without padding.
+unsafe fn string encode32(ConstView<uint8> bytes) {
+    string digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    DynamicArray<uint8> out = DynamicArray.withCapacity(capacity: bytes.length() * 8 / 5 + 1);
+    uint32 held = 0ui32;
+    int32 bits = 0;
+    foreach (uint8 b in bytes) {
+        held = ((held & 255ui32) << 8) | cast<uint32>(b);
+        bits = bits + 8;
+        while (bits >= 5) {
+            bits = bits - 5;
+            out.add(item: digits[cast<isize>((held >> bits) & 31ui32)]);
+        }
+    }
+    if (bits > 0) { out.add(item: digits[cast<isize>((held << (5 - bits)) & 31ui32)]); }
+    return adoptUnchecked(bytes: give out);
+}
+
+fn Optional<DynamicArray<uint8, Wiping>> decode32(ConstView<uint8> text) {
+    DynamicArray<uint8, Wiping> out = DynamicArray.empty();
+    uint32 held = 0ui32;
+    int32 bits = 0;
+    foreach (uint8 c in text) {
+        uint8 v = 0ui8;
+        if (c >= 65ui8 && c <= 90ui8) { v = c - 65ui8; }
+        else if (c >= 50ui8 && c <= 55ui8) { v = c - 24ui8; }
+        else { return Optional::None; }
+        held = ((held & 255ui32) << 5) | cast<uint32>(v);
+        bits = bits + 5;
+        if (bits >= 8) {
+            bits = bits - 8;
+            out.add(item: truncate<uint8>(held >> bits));
+        }
+    }
+    // What is left over is padding, and must be zeros: otherwise two texts would read as one key.
+    if (bits >= 5 || (held & ((1ui32 << bits) - 1ui32)) != 0ui32) { return Optional::None; }
+    return Optional::Some(value: give out);
+}

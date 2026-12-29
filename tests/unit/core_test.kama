@@ -1,0 +1,325 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Deque, std::concurrent::Channel, std::concurrent::Receiver, std::concurrent::RecvError, std::time::Duration,
+         nats::NatsError, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::ServerError, nats::Event, nats::EventKind, nats::Status, nats::encodeHeaders,
+         nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Taken, nats::wire::Reader, nats::wire::Frame, nats::wire::keepPublishes, nats::wire::Deadline, check, same, why, textOf, words };
+export { coreTests };
+
+fn ServerInfo infoOf(string json) {
+    Reader r = Reader.make(largest: 10i64);
+    string line = "INFO ".concat(other: json).concat(other: "\r\n");
+    r.spare(minimum: line.length()).slice(from: 0, count: line.length()).copyFrom(source: line.bytes());
+    r.commit(count: line.length());
+    return match (r.next()) { case Info(info: i): give i; case _: ServerInfo.none(); };
+}
+fn ServerInfo plain() { return infoOf(json: "{\"max_payload\":100,\"headers\":true}"); }
+fn Core opened(int64 limit) { Core c = Core.make(limit: limit, inbox: "_INBOX"); c.openFirst(info: plain(), place: "one:1"); return give c; }
+// What there is to write.
+fn string written(ref Core c) {
+    DynamicArray<uint8> out = DynamicArray.empty();
+    c.takeOut(into: out);
+    c.setWriting(left: 0i64);
+    return textOf(bytes: out.view());
+}
+fn string publishing(ref Core c, const ref string subject, const ref string text) {
+    DynamicArray<uint8> none = DynamicArray.empty();
+    return match (c.publish(subject: subject, reply: "", headers: none.view(), data: text.bytes())) {
+        case Ok(value: p): match (p) { case Quiet: "quiet"; case Wake: "wake"; case Full: "full"; };
+        case Err(error: e): e.message();
+    };
+}
+fn Message message(string subject, string text) {
+    DynamicArray<uint8> data = DynamicArray.empty();
+    data.addAll(items: text.bytes());
+    return Message.make(subject: give subject, reply: "", headers: Headers.empty(), status: StatusLine.none(), data: give data, wireSize: text.length());
+}
+fn int64 subscribed(ref Core c, string subject, string queue, int64 messages, int64 bytes, ref Channel<Bell> bell) {
+    return match (c.subscribe(subject: give subject, queue: give queue, maxMessages: messages, maxBytes: bytes, bell: bell.sender())) { case Ok(value: s): s; case Err(error: e): -1i64; };
+}
+fn string taken(ref Core c, int64 sid) {
+    Deque<Message> got = Deque.empty();
+    Taken state = c.take(sid: sid, into: got);
+    string all = "";
+    while (got.length() > 0) { match (got.popFront()) { case Some(value: m): { all = all.concat(other: textOf(bytes: m.data())).concat(other: ","); } case None: { } }; }
+    if (state == Taken::Over) { all = all.concat(other: "over"); }
+    return give all;
+}
+fn string kept(const ref string frames, isize from) {
+    DynamicArray<uint8> into = DynamicArray.empty();
+    keepPublishes(frames: frames.bytes(), from: from, into: into);
+    return textOf(bytes: into.view());
+}
+
+fn bool rang(ref Receiver<Bell> rings) { return match (rings.tryRecv()) { case Ok(value: b): true; case Err(error: e): false; }; }
+fn string heard(ref Receiver<Flushed> flushed) {
+    return match (flushed.tryRecv()) { case Ok(value: f): match (f) { case Done: "done"; case Lost: "lost"; case Closed: "closed"; }; case Err(error: e): "-"; };
+}
+
+fn int32 coreTests() {
+    int32 failed = publishes();
+    failed = failed + subscriptions();
+    failed = failed + limits();
+    failed = failed + requests();
+    failed = failed + reconnecting();
+    failed = failed + refusedThings();
+    failed = failed + closing();
+    failed = failed + waiting();
+    return failed;
+}
+
+fn int32 publishes() {
+    int32 failed = 0;
+    Core c = opened(limit: 60i64);
+    failed = failed + same(got: publishing(c: c, subject: "a", text: "one"), want: "wake", what: "the first publish wakes the driver");
+    failed = failed + same(got: publishing(c: c, subject: "b.c", text: ""), want: "quiet", what: "the next finds it awake");
+    Headers h = Headers.empty();
+    _ = h.add(name: "K", value: "v");
+    DynamicArray<uint8> block = encodeHeaders(headers: h);
+    bool ok = match (c.publish(subject: "h", reply: "r", headers: block.view(), data: "xy".bytes())) { case Ok(value: p): true; case Err(error: e): false; };
+    failed = failed + same(got: publishing(c: c, subject: "a", text: "xxxxxxxxxxxxxxxxxxxx"), want: "full", what: "past the pending limit");
+    failed = failed + same(got: written(c: c), want: "PUB a 3\r\none\r\nPUB b.c 0\r\n\r\nHPUB h r 18 20\r\nNATS/1.0\r\nK: v\r\n\r\nxy\r\n", what: "publishes as they are written");
+    failed = failed + check(ok: ok && c.stats().messagesOut == 3i64 && c.stats().bytesOut == 23i64, what: "publishes counted");
+    // One larger than the limit goes when nothing waits.
+    DynamicArray<uint8> ninety = DynamicArray.empty();
+    while (ninety.length() < 101) { ninety.add(item: 120ui8); }
+    DynamicArray<uint8> none = DynamicArray.empty();
+    failed = failed + check(ok: match (c.publish(subject: "a", reply: "", headers: none.view(), data: ninety.slice(from: 0, count: 100))) { case Ok(value: p): p == Put::Wake; case Err(error: e): false; }, what: "a message above the pending limit, alone");
+    string s = written(c: c);
+    failed = failed + check(ok: match (c.publish(subject: "a", reply: "", headers: none.view(), data: ninety.view())) { case Ok(value: p): false; case Err(error: e): match (e) { case MaxPayload(size: n, limit: l): n == 101i64 && l == 100i64; case _: false; }; }, what: "a message above max_payload");
+    // The frames kept over a reconnect: whole publishes from a place on, and nothing else.
+    string frames = "SUB a.1 1\r\nPUB a.12 3\r\nPUB\r\nPING\r\nHPUB h 12 14\r\nNATS/1.0\r\n\r\nxy\r\nUNSUB 1 5\r\nPUB b _R.9 2\r\n\r\n\r\nPONG\r\n";
+    string all = "PUB a.12 3\r\nPUB\r\nHPUB h 12 14\r\nNATS/1.0\r\n\r\nxy\r\nPUB b _R.9 2\r\n\r\n\r\n";
+    failed = failed + same(got: kept(frames: frames, from: 0), want: copy all, what: "publishes kept");
+    failed = failed + same(got: kept(frames: frames, from: 11), want: copy all, what: "publishes kept from the first's start");
+    failed = failed + same(got: kept(frames: frames, from: 12), want: "HPUB h 12 14\r\nNATS/1.0\r\n\r\nxy\r\nPUB b _R.9 2\r\n\r\n\r\n", what: "one begun is not kept");
+    failed = failed + same(got: kept(frames: frames, from: frames.length()), want: "", what: "nothing left to keep");
+    return failed;
+}
+
+fn int32 subscriptions() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    Receiver<Bell> rings = bell.receiver();
+    int64 a = subscribed(c: c, subject: "a.*", queue: "", messages: 100i64, bytes: 1000i64, bell: bell);
+    int64 q = subscribed(c: c, subject: "b", queue: "g", messages: 100i64, bytes: 1000i64, bell: bell);
+    failed = failed + same(got: written(c: c), want: "SUB a.* 1\r\nSUB b g 2\r\n", what: "subscriptions as they are written");
+    c.deliver(sid: a, message: message(subject: "a.x", text: "1"));
+    c.deliver(sid: a, message: message(subject: "a.x", text: "2"));
+    c.deliver(sid: 99i64, message: message(subject: "z", text: "nobody's"));
+    failed = failed + check(ok: c.heldBy(sid: a) == 2i64 && rang(rings: rings) && !rang(rings: rings), what: "a message rings once");
+    failed = failed + same(got: taken(c: c, sid: a), want: "1,2,", what: "messages taken");
+    // After three in all; two have come.
+    c.unsubscribe(sid: a, most: 3i64);
+    c.deliver(sid: a, message: message(subject: "a.x", text: "3"));
+    c.deliver(sid: a, message: message(subject: "a.x", text: "4"));
+    failed = failed + same(got: taken(c: c, sid: a), want: "3,over", what: "a subscription ends after its number");
+    failed = failed + same(got: written(c: c), want: "UNSUB 1 3\r\n", what: "and the server is told once");
+    // A drain waits for the server's word.
+    c.drainOne(sid: q);
+    c.deliver(sid: q, message: message(subject: "b", text: "late"));
+    failed = failed + same(got: written(c: c), want: "UNSUB 2\r\nPING\r\n", what: "a drain as it is written");
+    failed = failed + same(got: taken(c: c, sid: q), want: "late,", what: "what was on its way is taken");
+    c.pong();
+    failed = failed + same(got: taken(c: c, sid: q), want: "over", what: "and then it is over");
+    int64 d = subscribed(c: c, subject: "d", queue: "", messages: 100i64, bytes: 1000i64, bell: bell);
+    c.forget(sid: d);
+    failed = failed + same(got: written(c: c), want: "SUB d 3\r\nUNSUB 3\r\n", what: "a subscription dropped");
+    return failed;
+}
+
+fn string eventsOf(ref Receiver<Event> ears) {
+    string all = "";
+    while (true) { Event e = match (ears.tryRecv()) { case Ok(value: x): give x; case Err(error: w): { return give all; } }; all = all.concat(other: e.message()).concat(other: ";"); }
+}
+
+fn int32 limits() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Event> events = Channel.bounded(capacity: 8);
+    Receiver<Event> ears = events.receiver();
+    c.listen(ear: events.sender());
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    int64 few = subscribed(c: c, subject: "f", queue: "", messages: 2i64, bytes: 1000i64, bell: bell);
+    int64 small = subscribed(c: c, subject: "s", queue: "", messages: 100i64, bytes: 10i64, bell: bell);
+    int32 i = 1;
+    while (i <= 4) { c.deliver(sid: few, message: message(subject: "f", text: "${i}")); i = i + 1; }
+    failed = failed + check(ok: c.droppedBy(sid: few) == 2i64 && c.stats().dropped == 2i64 && c.stats().messagesIn == 4i64, what: "messages past the limit are counted");
+    string told = eventsOf(ears: ears);
+    failed = failed + check(ok: words(text: told, separator: ";").length() == 2, what: "and told once: ${told}");
+    failed = failed + same(got: taken(c: c, sid: few), want: "1,2,", what: "the newest are dropped");
+    c.deliver(sid: few, message: message(subject: "f", text: "5"));
+    failed = failed + same(got: taken(c: c, sid: few), want: "5,", what: "there is room again");
+    c.deliver(sid: small, message: message(subject: "s", text: "123456"));
+    c.deliver(sid: small, message: message(subject: "s", text: "7890"));
+    failed = failed + check(ok: taken(c: c, sid: small) == "123456," && c.droppedBy(sid: small) == 1i64, what: "a limit in bytes");
+    return failed;
+}
+
+fn string answered(ref Receiver<Answer> inbox) {
+    Answer a = match (inbox.tryRecv()) { case Ok(value: x): give x; case Err(error: e): { return "-"; } };
+    return match (give a) { case Got(message: m): textOf(bytes: m.data()); case Failed(error: e): "! ".concat(other: e.message()); };
+}
+
+fn int32 requests() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Answer> one = Channel.bounded(capacity: 1);
+    Channel<Answer> two = Channel.bounded(capacity: 1);
+    Receiver<Answer> first = one.receiver();
+    Receiver<Answer> second = two.receiver();
+    string a = match (c.expect(subject: "x", done: one.sender())) { case Ok(value: r): give r; case Err(error: e): ""; };
+    string b = match (c.expect(subject: "y", done: two.sender())) { case Ok(value: r): give r; case Err(error: e): ""; };
+    isize root = a.length();
+    while (root > 0 && a[root - 1] != 46ui8) { root = root - 1; }
+    string prefix = a.substring(start: 0, end: root);
+    failed = failed + check(ok: a != b && b.startsWith(prefix: prefix) && prefix.startsWith(prefix: "_INBOX."), what: "answers come under one prefix");
+    failed = failed + same(got: written(c: c), want: "SUB ".concat(other: prefix).concat(other: "* 1\r\n"), what: "and one subscription");
+    c.deliver(sid: 1i64, message: message(subject: copy b, text: "to y"));
+    failed = failed + check(ok: answered(inbox: first) == "-" && answered(inbox: second) == "to y", what: "an answer finds its request");
+    c.deliver(sid: 1i64, message: message(subject: copy b, text: "again"));
+    failed = failed + same(got: answered(inbox: second), want: "-", what: "a second answer is nobody's");
+    c.giveUp(reply: a);
+    c.deliver(sid: 1i64, message: message(subject: copy a, text: "late"));
+    c.deliver(sid: 1i64, message: message(subject: copy prefix, text: "odd"));
+    failed = failed + same(got: answered(inbox: first), want: "-", what: "nor is one that came late");
+    return failed;
+}
+
+fn int32 reconnecting() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    Receiver<Bell> rings = bell.receiver();
+    int64 a = subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    int64 q = subscribed(c: c, subject: "q", queue: "g", messages: 9i64, bytes: 1000i64, bell: bell);
+    c.unsubscribe(sid: q, most: 5i64);
+    c.deliver(sid: q, message: message(subject: "q", text: "1"));
+    c.deliver(sid: q, message: message(subject: "q", text: "2"));
+    string w = publishing(c: c, subject: "p", text: "sent");
+    w = publishing(c: c, subject: "p", text: "begun");
+    DynamicArray<uint8> batch = DynamicArray.empty();
+    c.takeOut(into: batch);
+    w = publishing(c: c, subject: "p", text: "waits");
+    Channel<Flushed> flushes = Channel.bounded(capacity: 1);
+    Receiver<Flushed> flushed = flushes.receiver();
+    c.flush(done: flushes.sender());
+    // The socket took all but the last five bytes.
+    c.lose(taken: batch.view(), written: batch.length() - 5, why: "gone", error: Optional::None);
+    failed = failed + check(ok: c.status() == Status::Reconnecting && heard(flushed: flushed) == "lost", what: "a flush on its way is lost");
+    failed = failed + same(got: publishing(c: c, subject: "p", text: "down"), want: "quiet", what: "a publish while there is no server");
+    int64 n = subscribed(c: c, subject: "n", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    Channel<Flushed> later = Channel.bounded(capacity: 1);
+    Receiver<Flushed> last = later.receiver();
+    c.flush(done: later.sender());
+    c.open(info: plain(), place: "two:2");
+    // The subscriptions first, in any order; then what waited, and the flush after it.
+    string told = written(c: c);
+    failed = failed + check(ok: told.contains(substring: "SUB a 1\r\n") && told.contains(substring: "SUB q g 2\r\nUNSUB 2 3\r\n") && told.contains(substring: "SUB n 3\r\n"), what: "a new server is told the subscriptions: ${told}");
+    failed = failed + same(got: told.substring(start: 40, end: told.length()), want: "PUB p 5\r\nwaits\r\nPUB p 4\r\ndown\r\nPING\r\n", what: "and then what waited");
+    failed = failed + check(ok: c.status() == Status::Connected && c.server() == "two:2" && c.stats().reconnects == 1i64, what: "the connection is made again");
+    c.pong();
+    failed = failed + check(ok: heard(flushed: last) == "done", what: "a flush asked for meanwhile is done");
+    // With no room left and no server, a publish fails at once.
+    Core d = opened(limit: 20i64);
+    DynamicArray<uint8> nothing = DynamicArray.empty();
+    d.lose(taken: nothing.view(), written: 0, why: "gone", error: Optional::None);
+    w = publishing(c: d, subject: "p", text: "1234567890");
+    failed = failed + same(got: publishing(c: d, subject: "p", text: "1234567890"), want: "too much is waiting to be sent: the pending limit is reached", what: "no room and no server");
+    // Keepalives without an answer.
+    failed = failed + check(ok: c.keepAlive(most: 2) && c.keepAlive(most: 2) && !c.keepAlive(most: 2), what: "two pings without an answer are the most");
+    return failed;
+}
+
+fn int32 refusedThings() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    int64 a = subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    int64 b = subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    int64 q = subscribed(c: c, subject: "a", queue: "g", messages: 9i64, bytes: 1000i64, bell: bell);
+    // A server from 2.15 on says which; one before does not, and every one alike is meant.
+    c.refused(error: ServerError.parse(text: "'Permissions Violation for Subscription to \"a\" (sid \"1\")'"));
+    failed = failed + check(ok: taken(c: c, sid: a) == "over" && taken(c: c, sid: b) == "" && taken(c: c, sid: q) == "", what: "the subscription that is named");
+    failed = failed + check(ok: match (c.takeReason(sid: a)) { case Some(value: e): match (e) { case Server(error: x): true; case _: false; }; case None: false; }, what: "and why");
+    c.refused(error: ServerError.parse(text: "'Permissions Violation for Subscription to \"a\"'"));
+    failed = failed + check(ok: taken(c: c, sid: b) == "over" && taken(c: c, sid: q) == "", what: "every subscription to the subject");
+    c.refused(error: ServerError.parse(text: "'Permissions Violation for Subscription to \"a\" using queue \"g\"'"));
+    failed = failed + check(ok: taken(c: c, sid: q) == "over", what: "every one in the queue group");
+    Channel<Answer> one = Channel.bounded(capacity: 1);
+    Channel<Answer> two = Channel.bounded(capacity: 1);
+    Receiver<Answer> first = one.receiver();
+    Receiver<Answer> second = two.receiver();
+    _ = c.expect(subject: "x", done: one.sender());
+    _ = c.expect(subject: "y", done: two.sender());
+    c.refused(error: ServerError.parse(text: "'Permissions Violation for Publish to \"x\"'"));
+    failed = failed + check(ok: answered(inbox: first).startsWith(prefix: "! the server says: Permissions Violation") && answered(inbox: second) == "-", what: "a request refused fails at once, and no other");
+    // This one is about where an answer to some publish would go; it names no request.
+    c.refused(error: ServerError.parse(text: "'Permissions Violation for Publish with Reply of \"r\"'"));
+    failed = failed + same(got: answered(inbox: second), want: "-", what: "a refusal about a reply subject is no request's");
+    // The subscription that answers come to: none can come, to those that wait and to those still made.
+    string inbox = "";
+    foreach (string w in written(c: c).split(separator: " ")) { if (w.startsWith(prefix: "_INBOX.")) { inbox = copy w; } }
+    c.refused(error: ServerError.parse(text: "'Permissions Violation for Subscription to \"".concat(other: inbox).concat(other: "\"'")));
+    failed = failed + check(ok: answered(inbox: second).startsWith(prefix: "! the server says: Permissions Violation"), what: "no answer can come: ".concat(other: inbox));
+    Channel<Answer> three = Channel.bounded(capacity: 1);
+    failed = failed + check(ok: match (c.expect(subject: "z", done: three.sender())) { case Ok(value: r): false; case Err(error: e): e.message().contains(substring: "Permissions Violation"); }, what: "nor to a request made after");
+    DynamicArray<uint8> none = DynamicArray.empty();
+    c.lose(taken: none.view(), written: 0, why: "gone", error: Optional::None);
+    c.open(info: plain(), place: "two:2");
+    failed = failed + check(ok: match (c.expect(subject: "z", done: three.sender())) { case Ok(value: r): true; case Err(error: e): false; }, what: "a new connection may allow it");
+    return failed;
+}
+
+fn int32 closing() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    int64 a = subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    c.deliver(sid: a, message: message(subject: "a", text: "1"));
+    Channel<Answer> one = Channel.bounded(capacity: 1);
+    Receiver<Answer> first = one.receiver();
+    _ = c.expect(subject: "x", done: one.sender());
+    Channel<Flushed> flushes = Channel.bounded(capacity: 1);
+    Receiver<Flushed> flushed = flushes.receiver();
+    c.flush(done: flushes.sender());
+    c.close(why: "");
+    failed = failed + check(ok: taken(c: c, sid: a) == "1,over" && why(e: c.takeReason(sid: a)) == "the connection is closed", what: "what came before the end is handed out");
+    failed = failed + same(got: answered(inbox: first), want: "! the connection is closed", what: "a request at the end");
+    failed = failed + check(ok: heard(flushed: flushed) == "closed", what: "a flush at the end");
+    failed = failed + check(ok: publishing(c: c, subject: "a", text: "x") == "the connection is closed" && subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 9i64, bell: bell) == -1i64 && c.status() == Status::Closed, what: "nothing goes after the end");
+    return failed;
+}
+
+// Who waits for room is rung when there is enough for what it wants to say, and not before.
+fn int32 waiting() {
+    int32 failed = 0;
+    Core c = opened(limit: 100i64);
+    string w = publishing(c: c, subject: "p", text: "1234567890123456789012345678901234567890");
+    Channel<Bell> large = Channel.bounded(capacity: 1);
+    Channel<Bell> small = Channel.bounded(capacity: 1);
+    Receiver<Bell> largeRings = large.receiver();
+    Receiver<Bell> smallRings = small.receiver();
+    c.awaitRoom(bytes: 99i64, bell: large.sender());
+    c.awaitRoom(bytes: 60i64, bell: small.sender());
+    failed = failed + check(ok: !rang(rings: largeRings) && !rang(rings: smallRings), what: "there is no room yet");
+    DynamicArray<uint8> out = DynamicArray.empty();
+    c.takeOut(into: out);
+    c.setWriting(left: 30i64);
+    failed = failed + check(ok: rang(rings: smallRings) && !rang(rings: largeRings), what: "room for the small one");
+    c.setWriting(left: 0i64);
+    failed = failed + check(ok: rang(rings: largeRings), what: "and for the large one");
+    c.awaitRoom(bytes: 99i64, bell: large.sender());
+    failed = failed + check(ok: rang(rings: largeRings), what: "with nothing waiting there is room at once");
+    // What was published while a batch was on its way is still there to write.
+    w = publishing(c: c, subject: "p", text: "x");
+    DynamicArray<uint8> batch = DynamicArray.empty();
+    c.takeOut(into: batch);
+    w = publishing(c: c, subject: "p", text: "y");
+    bool more = c.wrote();
+    string rest = written(c: c);
+    failed = failed + check(ok: more && !c.wrote() && rest == "PUB p 1\r\ny\r\n", what: "more came while a batch was written: ".concat(other: rest));
+    // A span no clock can hold.
+    Deadline far = Deadline.after(span: Duration.fromSecs(s: 9223372036i64));
+    Deadline past = Deadline.after(span: Duration.fromNanos(n: -5i64));
+    failed = failed + check(ok: !far.hasPassed() && far.remainingMs() == 2147483647 && past.hasPassed(), what: "a deadline beyond the clock, and one before it");
+    return failed;
+}

@@ -1,0 +1,94 @@
+import { nats::ServerError };
+export { Event, EventKind, Status, Stats };
+
+// What happened to a connection that no call was there to be told of. `Client.events` hands them out; an application
+// logs them. Nothing has to listen: a connection behaves the same either way.
+@nonExhaustive
+type enum EventKind implements Sendable {
+    // The first server was reached, on a connection that retries its first connect.
+    Connected,
+    // The connection was lost; `detail` says why, and `error` has the server's words when it ended the connection. It is
+    // being made again, unless reconnecting is off.
+    Disconnected,
+    // It was made again, to `server`. Subscriptions go on; what was published while it was down has been sent.
+    Reconnected,
+    // One server could not be reached, or refused, while connecting again; `detail` says why, and `error` has a refusal.
+    // A refused login (`error.kind().isAuth()`) is tried again too, since credentials are renewed; an application that
+    // knows its own are not may close.
+    ConnectFailed,
+    // The server is about to stop (lame duck mode) and asks its clients to leave. The connection moves on when it does.
+    LameDuck,
+    // The server refused something no call was waiting on: `error` has it. A publish without permission ends here, since
+    // a publish does not wait for an answer.
+    Refused,
+    // A subscription (`detail` is its subject) began to drop messages, being full. `Subscription.dropped` counts them.
+    SlowConsumer,
+    // A message came whose headers cannot be read: `detail` says why, and `server` is its subject. It is handed out without
+    // them. The server passes on whatever a publisher sends.
+    BadHeaders,
+    // The connection is over for good; `detail` says why. Nothing follows it.
+    Closed
+}
+
+type resource Event implements Sendable, Copyable<This>(bare: give) {
+    EventKind what;
+    string words;
+    string place;
+    Optional<ServerError> refusal;
+
+    public ctor make(EventKind kind, string detail, string server, Optional<ServerError> error) {
+        this.what = kind; this.words = give detail; this.place = give server; this.refusal = give error;
+    }
+    public ctor copy(ref Event source) {
+        this.what = source.what; this.words = copy source.words; this.place = copy source.place; this.refusal = copy source.refusal;
+    }
+
+    public const fn EventKind kind() { return this.what; }
+    public const fn const ref string detail() { return this.words; }
+    // The server it is about, as host:port.
+    public const fn const ref string server() { return this.place; }
+    public const fn Optional<ServerError> error() { return copy this.refusal; }
+
+    // The event in one line, for a log. It never holds a login.
+    public const fn string message() {
+        string at = "";
+        if (this.place.length() > 0) { at = " ".concat(other: this.place); }
+        string why = "";
+        if (this.words.length() > 0) { why = ": ".concat(other: this.words); }
+        string verb = match (this.what) {
+            case Connected: "connected to";
+            case Disconnected: "disconnected from";
+            case Reconnected: "reconnected to";
+            case ConnectFailed: "could not connect to";
+            case LameDuck: "server is stopping:";
+            case Refused: "refused by";
+            case SlowConsumer: "slow consumer, dropping messages of";
+            case BadHeaders: "unreadable headers on";
+            case Closed: "connection closed";
+        };
+        return verb.concat(other: at).concat(other: why);
+    }
+}
+
+type enum Status implements Sendable {
+    // Not yet connected to any server (Config.setRetryOnFailedConnect).
+    Connecting,
+    Connected,
+    // The connection was lost, and is being made again.
+    Reconnecting,
+    // Its subscriptions are ending (`Client.drain`), and what they received is still being handled.
+    Draining,
+    Closed
+}
+
+// What a connection has carried since it was made.
+type value Stats implements Sendable {
+    public int64 messagesIn = 0i64;
+    public int64 bytesIn = 0i64;
+    public int64 messagesOut = 0i64;
+    public int64 bytesOut = 0i64;
+    public int64 reconnects = 0i64;
+    // Messages dropped by subscriptions that were full.
+    public int64 dropped = 0i64;
+    public ctor zero() { }
+}

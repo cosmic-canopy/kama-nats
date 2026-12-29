@@ -1,0 +1,552 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::OrderedMap, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error,
+         std::time::Duration, std::time::Timestamp, std::time::unixNow, nats::NatsError, nats::Headers, nats::Message,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::Discard,
+         nats::jetstream::ConsumerConfig, nats::jetstream::Deliver, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PublishOptions,
+         nats::jetstream::PubAck, nats::jetstream::StoredMessage, nats::jetstream::Purge, nats::wire::Deadline };
+export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOptions, Change };
+
+// nats::kv — keys and values, kept in a JetStream stream: read and write them, change one only if nobody else has, look
+// at what a key was before, and watch keys change. (NATS's ADR-8, so every NATS client reads the same buckets.)
+//
+//     Bucket b = … Bucket.make(js: js, config: BucketConfig.make(bucket: "settings")) …
+//     b.putText(key: "app.theme", text: "dark");
+//
+// A bucket's name has letters, digits, _ and -. A key has those and / = . too, where the dots make tokens as in a
+// subject: `app.*` and `app.>` are patterns to watch.
+
+comptime string STREAM = "KV_";
+comptime string SUBJECT = "$KV.";
+comptime int64 MOST_HISTORY = 64i64;
+
+// What a bucket is made of: one value for each key and no limits, on disk, unless set.
+type resource BucketConfig implements Sendable, Copyable<This>(bare: give) {
+    string name;
+    StreamConfig config;
+    int64 depth = 1i64;
+
+    public ctor make(string bucket) {
+        this.config = StreamConfig.make(name: STREAM.concat(other: bucket));
+        this.config.addSubject(subject: SUBJECT.concat(other: bucket).concat(other: ".>"));
+        this.config.setMaxMessagesPerSubject(count: 1i64);
+        this.config.setDiscard(policy: Discard::New);
+        this.config.setAllowRollup(on: true);
+        this.config.setDenyDelete(on: true);
+        this.config.setAllowDirect(on: true);
+        this.config.setDuplicateWindow(window: Duration.fromSecs(s: 120i64));
+        this.name = give bucket;
+    }
+    public ctor copy(ref BucketConfig source) { this.name = copy source.name; this.config = copy source.config; this.depth = source.depth; }
+
+    public fn void setDescription(string text) { this.config.setDescription(text: give text); }
+    // How many values of each key are kept, the present one included: 1 to 64.
+    public fn void setHistory(int32 values) { this.depth = cast<int64>(values); this.config.setMaxMessagesPerSubject(count: this.depth); }
+    // How long a value is kept after it was put.
+    public fn void setTtl(Duration ttl) {
+        this.config.setMaxAge(age: ttl);
+        // The server wants it no longer than a value lives.
+        Duration window = Duration.fromSecs(s: 120i64);
+        if (ttl.asNanos() > 0i64 && ttl.asNanos() < window.asNanos()) { window = ttl; }
+        this.config.setDuplicateWindow(window: window);
+    }
+    // Let a value have a life of its own (`Bucket.createFor`), and tell watchers of one that went by age, with a marker that
+    // is kept this long. From nats-server 2.11.
+    public fn void setMarkerTtl(Duration ttl) { this.config.setAllowMessageTtl(on: true); this.config.setMarkerTtl(ttl: ttl); }
+    public fn void setStorage(Storage storage) { this.config.setStorage(storage: storage); }
+    public fn void setReplicas(int32 count) { this.config.setReplicas(count: count); }
+    public fn void setMaxValueSize(int32 bytes) { this.config.setMaxMessageSize(bytes: bytes); }
+    // The most the bucket holds; once it is full, a put is refused.
+    public fn void setMaxBytes(int64 bytes) { this.config.setMaxBytes(bytes: bytes); }
+    public fn void setCompressed(bool on) { this.config.setCompressed(on: on); }
+    public fn void setPlacement(string cluster, const ref DynamicArray<string> tags) { this.config.setPlacement(cluster: give cluster, tags: tags); }
+    public fn void setMetadata(string name, string value) { this.config.setMetadata(name: give name, value: give value); }
+
+    public const fn const ref string bucket() { return this.name; }
+    fn Result<StreamConfig, NatsError> checked() {
+        Optional<NatsError> wrong = checkBucket(name: this.name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        if (this.depth < 1i64 || this.depth > MOST_HISTORY) { return Result::Err(error: NatsError::Usage(detail: "a bucket keeps from 1 to 64 values of a key")); }
+        return Result::Ok(value: copy this.config);
+    }
+    friend Bucket::make[checked];
+    friend Bucket::makeOrUpdate[checked];
+}
+
+type enum Operation implements Sendable {
+    // The key was given a value.
+    Put,
+    // It was deleted, and what it was before is still kept.
+    Delete,
+    // It was deleted with all it was before; or its value went by age.
+    Purge
+}
+
+// A key at one of its revisions.
+type resource Entry implements Sendable, Copyable<This>(bare: give) {
+    string inBucket;
+    string name;
+    DynamicArray<uint8> body;
+    uint64 number;
+    Optional<Timestamp> at;
+    Operation what;
+
+    ctor make(string bucket, string key, DynamicArray<uint8> value, uint64 revision, Optional<Timestamp> time, Operation operation) {
+        this.inBucket = give bucket; this.name = give key; this.body = give value; this.number = revision; this.at = time; this.what = operation;
+    }
+    friend Bucket::entryOf[make];
+    friend Watcher::next[make];
+    public ctor copy(ref Entry source) {
+        this.inBucket = copy source.inBucket; this.name = copy source.name; this.body = copy source.body; this.number = source.number; this.at = source.at; this.what = source.what;
+    }
+    public const fn const ref string bucket() { return this.inBucket; }
+    public const fn const ref string key() { return this.name; }
+    public const fn ConstView<uint8> value() { return this.body.view(); }
+    public give fn DynamicArray<uint8> intoValue() { return give this.body; }
+    public const fn Result<string, NatsError> text() {
+        Result<string, Utf8Error> t = decode(bytes: this.body.view());
+        return match (give t) { case Ok(value: s): Result::Ok(value: give s); case Err(error: e): Result::Err(error: NatsError::Value(detail: "the value is not text: ".concat(other: e.message()))); };
+    }
+    // Its number, to `update` the key if it is still at this one. It goes up with every change in the bucket.
+    public const fn uint64 revision() { return this.number; }
+    public const fn Optional<Timestamp> created() { return this.at; }
+    // Whether it is a value, or marks that there is none any more.
+    public const fn Operation operation() { return this.what; }
+}
+
+// What a bucket holds, and how it was made.
+type resource BucketStatus implements Sendable, Copyable<This>(bare: give) {
+    StreamInfo info;
+    ctor of(StreamInfo info) { this.info = give info; }
+    friend Bucket::status[of];
+    public ctor copy(ref BucketStatus source) { this.info = copy source.info; }
+    public const fn string bucket() { string n = this.info.name(); return n.substring(start: STREAM.length(), end: n.length()); }
+    // Values kept, earlier ones and markers included, and their bytes.
+    public const fn uint64 values() { return this.info.state().messages; }
+    public const fn uint64 bytes() { return this.info.state().bytes; }
+    public const fn int64 history() { return this.info.config().maxMessagesPerSubject(); }
+    public const fn Duration ttl() { return this.info.config().maxAge(); }
+    public const fn Duration markerTtl() { return this.info.config().markerTtl(); }
+    public const fn bool isCompressed() { return this.info.config().isCompressed(); }
+    // The stream it is.
+    public const fn const ref StreamInfo stream() { return this.info; }
+}
+
+type resource Bucket implements Sendable, Copyable<This>(bare: give) {
+    JetStream js;
+    string name;
+    string stream;
+    // What a key's subject starts with; and what it starts with to write, which goes through another domain's API.
+    string root;
+    string writeRoot;
+    bool direct;
+    // Whether the bucket lets any replica answer.
+    bool allowed;
+
+    // A bucket that is there. `Api` 10059 when it is not.
+    public ctor Result<Bucket, NatsError> open(JetStream js, string bucket) {
+        Optional<NatsError> wrong = checkBucket(name: bucket);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<StreamInfo, NatsError> got = js.streamInfo(name: STREAM.concat(other: bucket));
+        StreamInfo info = match (give got) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+        if (info.config().maxMessagesPerSubject() < 1i64) { return Result::Err(error: NatsError::Usage(detail: "the stream KV_".concat(other: bucket).concat(other: " is not a bucket"))); }
+        return Result::Ok(value: Bucket.over(js: give js, bucket: give bucket, direct: info.config().allowDirect()));
+    }
+    // Make one. One of the same name and configuration is no error; one that differs is (`Api`, 10058).
+    public ctor Result<Bucket, NatsError> make(JetStream js, BucketConfig config) {
+        Result<StreamConfig, NatsError> checked = config.checked();
+        StreamConfig c = match (give checked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<StreamInfo, NatsError> made = js.createStream(config: c);
+        match (give made) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Bucket.over(js: give js, bucket: copy config.bucket(), direct: true));
+    }
+    // Make one, or change the one there is to this.
+    public ctor Result<Bucket, NatsError> makeOrUpdate(JetStream js, BucketConfig config) {
+        Result<StreamConfig, NatsError> checked = config.checked();
+        StreamConfig c = match (give checked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<StreamInfo, NatsError> made = js.createOrUpdateStream(config: c);
+        match (give made) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Bucket.over(js: give js, bucket: copy config.bucket(), direct: true));
+    }
+    ctor over(JetStream js, string bucket, bool direct) {
+        this.stream = STREAM.concat(other: bucket);
+        this.root = SUBJECT.concat(other: bucket).concat(other: ".");
+        this.writeRoot = js.writePrefix().concat(other: this.root);
+        this.js = give js; this.name = give bucket; this.direct = direct; this.allowed = direct;
+    }
+    public ctor copy(ref Bucket source) {
+        this.js = copy source.js; this.name = copy source.name; this.stream = copy source.stream; this.root = copy source.root; this.writeRoot = copy source.writeRoot; this.direct = source.direct; this.allowed = source.allowed;
+    }
+    // Delete a bucket with everything in it.
+    public static fn Result<Unit, NatsError> destroy(ref JetStream js, const ref string bucket) {
+        Optional<NatsError> wrong = checkBucket(name: bucket);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return js.deleteStream(name: STREAM.concat(other: bucket));
+    }
+    // The buckets there are.
+    public static fn Result<DynamicArray<string>, NatsError> names(ref JetStream js) {
+        Result<DynamicArray<string>, NatsError> got = js.streamNames(subject: "$KV.*.>");
+        DynamicArray<string> streams = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<string> all = DynamicArray.empty();
+        foreach (const ref string s in streams) { if (s.startsWith(prefix: STREAM)) { all.add(item: s.substring(start: STREAM.length(), end: s.length())); } }
+        return Result::Ok(value: give all);
+    }
+
+    public const fn const ref string bucket() { return this.name; }
+    // Read from the stream's leader alone, so that every put acknowledged before is seen. Without it any replica answers,
+    // which is quicker, and in a cluster may be a moment behind. A bucket that does not allow that is always read from its
+    // leader.
+    public fn void setReadFromLeader(bool on) { this.direct = !on && this.allowed; }
+
+    // ---- One key ----
+
+    // A key's value; None when it has none: never had, or was deleted.
+    public fn Result<Optional<Entry>, NatsError> get(const ref string key) {
+        Result<Optional<Entry>, NatsError> got = this.latest(key: key);
+        Optional<Entry> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        bool there = match (o) { case Some(value: e): e.operation() == Operation::Put; case None: false; };
+        if (!there) { return Result::Ok(value: Optional::None); }
+        return Result::Ok(value: give o);
+    }
+    // What a key was at a revision, a deletion included; None when that revision is not kept or is another key's.
+    public fn Result<Optional<Entry>, NatsError> getRevision(const ref string key, uint64 revision) {
+        Optional<NatsError> wrong = checkKey(key: key);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<StoredMessage, NatsError> got = Result::Err(error: NatsError::Timeout);
+        if (this.direct) { got = this.js.getMessageDirect(stream: this.stream, sequence: revision); } else { got = this.js.getMessage(stream: this.stream, sequence: revision); }
+        Result<Optional<Entry>, NatsError> read = this.entryOf(got: give got);
+        Optional<Entry> o = match (give read) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        bool same = match (o) { case Some(value: e): e.key() == key; case None: false; };
+        if (!same) { return Result::Ok(value: Optional::None); }
+        return Result::Ok(value: give o);
+    }
+    fn Result<Optional<Entry>, NatsError> latest(const ref string key) {
+        Optional<NatsError> wrong = checkKey(key: key);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        string subject = this.root.concat(other: key);
+        if (this.direct) { return this.entryOf(got: this.js.getLastMessageDirect(stream: this.stream, subject: subject)); }
+        return this.entryOf(got: this.js.getLastMessage(stream: this.stream, subject: subject));
+    }
+    fn Result<Optional<Entry>, NatsError> entryOf(Result<StoredMessage, NatsError> got) {
+        StoredMessage m = match (give got) {
+            case Ok(value: x): give x;
+            case Err(error: e): {
+                // 10037: no such message.
+                if (e.apiCode() == 10037) { return Result::Ok(value: Optional::None); }
+                return Result::Err(error: give e);
+            }
+        };
+        string subject = copy m.subject();
+        if (!subject.startsWith(prefix: this.root)) { return Result::Ok(value: Optional::None); }
+        uint64 revision = m.sequence();
+        Optional<Timestamp> time = m.time();
+        Operation what = operationOf(h: m.headers());
+        return Result::Ok(value: Optional::Some(value: Entry.make(bucket: copy this.name, key: subject.substring(start: this.root.length(), end: subject.length()), value: give m.intoData(), revision: revision, time: time, operation: what)));
+    }
+
+    // Give a key a value, whatever it had. The answer is its revision.
+    public fn Result<uint64, NatsError> put(const ref string key, ConstView<uint8> value) {
+        PublishOptions asIs = PublishOptions.make();
+        return this.write(key: key, value: value, options: asIs);
+    }
+    public fn Result<uint64, NatsError> putText(const ref string key, const ref string text) { return this.put(key: key, value: text.bytes()); }
+    // Give a key a value only when it has none. An error whose `isConflict` is true says that it has one.
+    public fn Result<uint64, NatsError> create(const ref string key, ConstView<uint8> value) {
+        PublishOptions asIs = PublishOptions.make();
+        return this.createAs(key: key, value: value, options: asIs);
+    }
+    // The same for a value that goes away by itself after `ttl`, of whole seconds: a lock, a session. The bucket must be made
+    // for it (`BucketConfig.setMarkerTtl`).
+    public fn Result<uint64, NatsError> createFor(const ref string key, ConstView<uint8> value, Duration ttl) {
+        PublishOptions brief = PublishOptions.make();
+        Result<Unit, NatsError> set = brief.setTtl(ttl: ttl);
+        match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return this.createAs(key: key, value: value, options: brief);
+    }
+    fn Result<uint64, NatsError> createAs(const ref string key, ConstView<uint8> value, const ref PublishOptions options) {
+        PublishOptions first = copy options;
+        first.setExpectedLastSubjectSequence(sequence: 0ui64);
+        Result<uint64, NatsError> made = this.write(key: key, value: value, options: first);
+        bool taken = match (made) { case Ok(value: r): false; case Err(error: e): e.isConflict(); };
+        if (!taken) { return give made; }
+        // A deleted key has a marker, and may be made again after it.
+        Result<Optional<Entry>, NatsError> got = this.latest(key: key);
+        Optional<Entry> last = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        uint64 marker = match (last) { case Some(value: e): e.operation() == Operation::Put ? 0ui64 : e.revision(); case None: 0ui64; };
+        if (marker == 0ui64) { return give made; }
+        PublishOptions next = copy options;
+        next.setExpectedLastSubjectSequence(sequence: marker);
+        return this.write(key: key, value: value, options: next);
+    }
+    // Give a key a value only when it is still at `revision`: read, change, and write without losing another's change. An
+    // error whose `isConflict` is true says that somebody else was first.
+    public fn Result<uint64, NatsError> update(const ref string key, ConstView<uint8> value, uint64 revision) {
+        PublishOptions at = PublishOptions.make();
+        at.setExpectedLastSubjectSequence(sequence: revision);
+        return this.write(key: key, value: value, options: at);
+    }
+    // Delete a key. What it was before stays in its history.
+    public fn Result<Unit, NatsError> remove(const ref string key) { return this.mark(key: key, rollup: false, at: Optional::None, ttl: Optional::None); }
+    // Delete a key only when it is still at `revision`.
+    public fn Result<Unit, NatsError> removeAt(const ref string key, uint64 revision) { return this.mark(key: key, rollup: false, at: Optional::Some(value: revision), ttl: Optional::None); }
+    // Delete a key and all it was before, but for a marker that says so.
+    public fn Result<Unit, NatsError> purge(const ref string key) { return this.mark(key: key, rollup: true, at: Optional::None, ttl: Optional::None); }
+    public fn Result<Unit, NatsError> purgeAt(const ref string key, uint64 revision) { return this.mark(key: key, rollup: true, at: Optional::Some(value: revision), ttl: Optional::None); }
+    // The same, and the marker goes too after `ttl` (`BucketConfig.setMarkerTtl`).
+    public fn Result<Unit, NatsError> purgeFor(const ref string key, Duration ttl) { return this.mark(key: key, rollup: true, at: Optional::None, ttl: Optional::Some(value: ttl)); }
+
+    fn Result<Unit, NatsError> mark(const ref string key, bool rollup, Optional<uint64> at, Optional<Duration> ttl) {
+        PublishOptions options = PublishOptions.make();
+        match (at) { case Some(value: r): { options.setExpectedLastSubjectSequence(sequence: r); } case None: { } };
+        match (ttl) {
+            case Some(value: t): {
+                Result<Unit, NatsError> set = options.setTtl(ttl: t);
+                match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+            }
+            case None: { }
+        };
+        Headers h = Headers.empty();
+        if (rollup) { _ = h.set(name: "KV-Operation", value: "PURGE"); _ = h.set(name: "Nats-Rollup", value: "sub"); }
+        else { _ = h.set(name: "KV-Operation", value: "DEL"); }
+        DynamicArray<uint8> nothing = DynamicArray.empty();
+        Result<uint64, NatsError> sent = this.send(key: key, headers: h, value: nothing.view(), options: options);
+        return match (give sent) { case Ok(value: r): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
+    }
+    fn Result<uint64, NatsError> write(const ref string key, ConstView<uint8> value, const ref PublishOptions options) {
+        Headers none = Headers.empty();
+        return this.send(key: key, headers: none, value: value, options: options);
+    }
+    fn Result<uint64, NatsError> send(const ref string key, const ref Headers headers, ConstView<uint8> value, const ref PublishOptions options) {
+        Optional<NatsError> wrong = checkKey(key: key);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<PubAck, NatsError> kept = this.js.publishWith(subject: this.writeRoot.concat(other: key), headers: headers, options: options, data: value);
+        return match (give kept) { case Ok(value: a): Result::Ok(value: a.sequence()); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // ---- Many keys ----
+
+    // The keys that have a value; those that match `pattern`, unless it is "". Each once, in no order to rely on.
+    public fn Result<DynamicArray<string>, NatsError> keys(const ref string pattern) {
+        WatchOptions options = WatchOptions.make();
+        options.setHeadersOnly(on: true);
+        Result<DynamicArray<Entry>, NatsError> got = this.collect(pattern: pattern, options: options);
+        DynamicArray<Entry> entries = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        // One that changes meanwhile comes twice; the last word counts.
+        OrderedMap<string, bool> seen = OrderedMap.empty();
+        foreach (const ref Entry e in entries) { seen.put(key: copy e.key(), value: e.operation() == Operation::Put); }
+        DynamicArray<string> all = DynamicArray.empty();
+        foreach (string k in seen) { if (seen.getRef(key: k)) { all.add(item: copy k); } }
+        return Result::Ok(value: give all);
+    }
+    // What a key was, as far as the bucket keeps it, the oldest first; deletions included. Nothing when it never was.
+    public fn Result<DynamicArray<Entry>, NatsError> history(const ref string key) {
+        Optional<NatsError> wrong = checkKey(key: key);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        WatchOptions options = WatchOptions.make();
+        options.setHistory(on: true);
+        return this.collect(pattern: key, options: options);
+    }
+    // Everything a watch begins with. No longer than the JetStream's timeout may pass between two of them.
+    fn Result<DynamicArray<Entry>, NatsError> collect(const ref string pattern, const ref WatchOptions options) {
+        string of = copy pattern;
+        if (of.length() == 0) { of = ">"; }
+        DynamicArray<string> patterns = DynamicArray.empty();
+        patterns.add(item: give of);
+        Result<Watcher, NatsError> begun = this.watchWith(patterns: patterns, options: options);
+        Watcher w = match (give begun) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<Entry> all = DynamicArray.empty();
+        while (true) {
+            Result<Optional<Change>, NatsError> got = w.next(timeout: Optional::Some(value: this.js.timeout()));
+            Optional<Change> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            Change c = match (give o) { case Some(value: x): give x; case None: { return Result::Err(error: NatsError::Timeout); } };
+            match (give c) { case Entry(entry: e): { all.add(item: give e); } case UpToDate: { return Result::Ok(value: give all); } };
+        }
+    }
+
+    // Watch the keys that match a pattern: first what they are now, then each change as it is made.
+    public fn Result<Watcher, NatsError> watch(const ref string pattern) {
+        DynamicArray<string> one = DynamicArray.empty();
+        one.add(item: copy pattern);
+        WatchOptions asIs = WatchOptions.make();
+        return this.watchWith(patterns: one, options: asIs);
+    }
+    public fn Result<Watcher, NatsError> watchAll() { return this.watch(pattern: ">"); }
+    // Of several patterns, which must not overlap; and as `options` says.
+    public fn Result<Watcher, NatsError> watchWith(const ref DynamicArray<string> patterns, const ref WatchOptions options) {
+        if (patterns.length() == 0) { return Result::Err(error: NatsError::Usage(detail: "a watch needs a pattern; \">\" is every key")); }
+        DynamicArray<string> filters = DynamicArray.empty();
+        foreach (const ref string p in patterns) {
+            Optional<NatsError> wrong = checkKeys(pattern: p);
+            match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+            filters.add(item: this.root.concat(other: p));
+        }
+        Result<ConsumerConfig, NatsError> asked = options.consumer(filters: filters);
+        ConsumerConfig c = match (give asked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<OrderedMessages, NatsError> begun = this.js.orderedWith(stream: this.stream, config: c);
+        OrderedMessages all = match (give begun) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Watcher.make(messages: give all, bucket: copy this.name, root: copy this.root, ignoreDeletes: options.ignoresDeletes(), updatesOnly: options.isUpdatesOnly()));
+    }
+
+    // Take away what deleted keys leave behind: their history, and their markers too once they are older than `age`. A
+    // younger one is kept, for watchers that are away to find it.
+    public fn Result<Unit, NatsError> purgeDeleted(Duration age) {
+        WatchOptions options = WatchOptions.make();
+        options.setHeadersOnly(on: true);
+        Result<DynamicArray<Entry>, NatsError> got = this.collect(pattern: "", options: options);
+        DynamicArray<Entry> entries = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Timestamp now = unixNow();
+        foreach (const ref Entry e in entries) {
+            if (e.operation() == Operation::Put) { continue; }
+            Purge what = Purge.all();
+            what.setFilter(subject: this.root.concat(other: e.key()));
+            bool young = match (e.created()) { case Some(value: t): now.durationSince(earlier: t).asNanos() < age.asNanos(); case None: false; };
+            if (young) { what.setKeep(count: 1ui64); }
+            else { what.setBefore(sequence: e.revision() + 1ui64); }
+            Result<uint64, NatsError> done = this.js.purgeStream(name: this.stream, what: what);
+            match (give done) { case Ok(value: n): { } case Err(error: x): { return Result::Err(error: give x); } };
+        }
+        return Result::Ok(value: Unit::Unit);
+    }
+    public fn Result<BucketStatus, NatsError> status() {
+        Result<StreamInfo, NatsError> got = this.js.streamInfo(name: this.stream);
+        return match (give got) { case Ok(value: i): Result::Ok(value: BucketStatus.of(info: give i)); case Err(error: e): Result::Err(error: give e); };
+    }
+}
+
+// What a watch begins with, and what it tells.
+type value WatchOptions implements Sendable {
+    bool past = false;
+    bool onlyNew = false;
+    bool skipDeletes = false;
+    bool bare = false;
+    uint64 since = 0ui64;
+
+    // The present value of each key, or its deletion, then every change.
+    public ctor make() { }
+    // Begin with all that is kept of each key, not the last alone.
+    public fn void setHistory(bool on) { this.past = on; }
+    // Begin with nothing: only what changes from now on.
+    public fn void setUpdatesOnly(bool on) { this.onlyNew = on; }
+    // Begin at a revision: with everything from it on, to go on where a watch ended.
+    public fn void setFromRevision(uint64 revision) { this.since = revision; }
+    // Leave deletions out.
+    public fn void setIgnoreDeletes(bool on) { this.skipDeletes = on; }
+    // Leave the values out: entries have none.
+    public fn void setHeadersOnly(bool on) { this.bare = on; }
+
+    const fn Result<ConsumerConfig, NatsError> consumer(const ref DynamicArray<string> filters) {
+        int32 starts = 0;
+        if (this.past) { starts = starts + 1; }
+        if (this.onlyNew) { starts = starts + 1; }
+        if (this.since > 0ui64) { starts = starts + 1; }
+        if (starts > 1) { return Result::Err(error: NatsError::Usage(detail: "a watch begins with the history, or at a revision, or with updates only: one of them")); }
+        ConsumerConfig c = ConsumerConfig.ephemeral();
+        if (this.onlyNew) { c.setDeliver(from: Deliver::New); }
+        else if (this.since > 0ui64) { c.setDeliver(from: Deliver::BySequence(sequence: this.since)); }
+        else if (!this.past) { c.setDeliver(from: Deliver::LastPerSubject); }
+        if (filters.length() == 1) { c.setFilter(subject: copy filters[0]); } else { c.setFilters(subjects: filters); }
+        if (this.bare) { c.setHeadersOnly(on: true); }
+        return Result::Ok(value: give c);
+    }
+    const fn bool ignoresDeletes() { return this.skipDeletes; }
+    const fn bool isUpdatesOnly() { return this.onlyNew; }
+    friend Bucket::watchWith[consumer, ignoresDeletes, isUpdatesOnly];
+}
+
+type enum Change implements Sendable {
+    // A key's value, or its deletion.
+    Entry(Entry entry),
+    // Everything that was there when the watch began has been handed out; what follows is new. It comes once, and not at all
+    // with updates only.
+    UpToDate
+}
+
+// Keys as they change (`Bucket.watch`), in order, each change once. It goes on after the connection was lost, or a server
+// restarted, without missing one that the bucket still keeps.
+type resource Watcher implements Sendable {
+    OrderedMessages messages;
+    string bucket;
+    string root;
+    bool ignoreDeletes;
+    bool current;
+    bool told;
+
+    ctor make(OrderedMessages messages, string bucket, string root, bool ignoreDeletes, bool updatesOnly) {
+        messages.tellRenewals();
+        this.current = updatesOnly || messages.isLevel();
+        this.told = updatesOnly;
+        this.messages = give messages; this.bucket = give bucket; this.root = give root; this.ignoreDeletes = ignoreDeletes;
+    }
+    friend Bucket::watchWith[make];
+
+    // The next change, waiting for it: up to `timeout`, or for as long as it takes with None. Nothing in time is `Ok(None)`.
+    // An error is the end: `Closed` with the connection, `Api` when the bucket is gone.
+    public fn Result<Optional<Change>, NatsError> next(Optional<Duration> timeout) {
+        Deadline until = match (timeout) { case Some(value: d): Deadline.after(span: d); case None: Deadline.none(); };
+        while (true) {
+            if (this.current && !this.told) { this.told = true; return Result::Ok(value: Optional::Some(value: Change::UpToDate)); }
+            Optional<Duration> left = Optional::None;
+            if (until.isBounded()) { left = Optional::Some(value: until.remaining()); }
+            Result<Optional<Delivery>, NatsError> got = this.messages.next(timeout: left);
+            Optional<Delivery> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            Delivery d = match (give o) { case Some(value: x): give x; case None: {
+                // The time is over, or there is another consumer, for which nothing more may be there to begin with.
+                if (until.hasPassed()) { return Result::Ok(value: Optional::None); }
+                if (this.messages.isLevel()) { this.current = true; }
+                continue;
+            } };
+            if (d.pending() == 0i64 || this.messages.isLevel()) { this.current = true; }
+            Operation what = operationOf(h: d.headers());
+            if (this.ignoreDeletes && what != Operation::Put) { continue; }
+            string subject = copy d.subject();
+            if (!subject.startsWith(prefix: this.root)) { continue; }
+            uint64 revision = d.sequence();
+            Timestamp time = d.time();
+            Message m = give d.intoMessage();
+            Entry e = Entry.make(bucket: copy this.bucket, key: subject.substring(start: this.root.length(), end: subject.length()), value: give m.intoData(), revision: revision, time: Optional::Some(value: time), operation: what);
+            return Result::Ok(value: Optional::Some(value: Change::Entry(entry: give e)));
+        }
+    }
+}
+
+// Clients mark a deletion with a header of the bucket's; the server marks a value that went by age with one of its own.
+fn Operation operationOf(const ref Headers h) {
+    if (h.isEmpty()) { return Operation::Put; }
+    string word = match (h.get(name: "KV-Operation")) { case Some(value: s): give s; case None: ""; };
+    if (word == "DEL") { return Operation::Delete; }
+    if (word == "PURGE") { return Operation::Purge; }
+    if (word.length() > 0) { return Operation::Put; }
+    string why = match (h.get(name: "Nats-Marker-Reason")) { case Some(value: s): give s; case None: ""; };
+    if (why == "MaxAge" || why == "Purge") { return Operation::Purge; }
+    if (why == "Remove") { return Operation::Delete; }
+    return Operation::Put;
+}
+
+fn bool plain(uint8 b) { return (b >= 97ui8 && b <= 122ui8) || (b >= 65ui8 && b <= 90ui8) || (b >= 48ui8 && b <= 57ui8) || b == 95ui8 || b == 45ui8; }
+
+fn Optional<NatsError> checkBucket(const ref string name) {
+    bool bad = name.length() == 0;
+    foreach (uint8 b in name) { if (!plain(b: b)) { bad = true; } }
+    if (!bad) { return Optional::None; }
+    return Optional::Some(value: NatsError::Usage(detail: "a bucket cannot be named \"".concat(other: name).concat(other: "\": a name has letters, digits, _ and - alone")));
+}
+fn Optional<NatsError> checkKey(const ref string key) { return checkTokens(key: key, wildcards: false); }
+fn Optional<NatsError> checkKeys(const ref string pattern) { return checkTokens(key: pattern, wildcards: true); }
+fn Optional<NatsError> checkTokens(const ref string key, bool wildcards) {
+    bool bad = key.length() == 0;
+    uint8 before = 46ui8;
+    isize i = 0;
+    while (i < key.length()) {
+        uint8 b = key[i];
+        bool last = i + 1 == key.length();
+        bool alone = before == 46ui8 && (last || key[i + 1] == 46ui8);
+        // A dot at neither end, nor two together. A wildcard is a whole token, and > the last.
+        bool good = plain(b: b) || b == 47ui8 || b == 61ui8 || (b == 46ui8 && before != 46ui8 && !last);
+        if (wildcards && alone && (b == 42ui8 || (b == 62ui8 && last))) { good = true; }
+        if (!good) { bad = true; }
+        before = b;
+        i = i + 1;
+    }
+    if (!bad) { return Optional::None; }
+    string what = "a key cannot be \"";
+    if (wildcards) { what = "a pattern of keys cannot be \""; }
+    return Optional::Some(value: NatsError::Usage(detail: what.concat(other: key).concat(other: "\": it has letters, digits and - _ / = in tokens between dots")));
+}

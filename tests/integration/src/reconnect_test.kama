@@ -1,0 +1,256 @@
+import { std::collections::DynamicArray, std::concurrent::Isolate, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::EventKind, nats::Message, nats::NatsError,
+         nats::Status, nats::Stats,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, freePort, failureOf, eventually, echo };
+export { reconnectTests, clusterTests };
+
+fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+
+// A configuration that comes back fast, so that the tests do.
+fn Config quick(const ref string url) {
+    Config c = configFor(url: url);
+    _ = c.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    return give c;
+}
+
+fn int32 reconnectTests() {
+    int32 failed = 0;
+    failed = failed + restart();
+    failed = failed + down();
+    failed = failed + never();
+    failed = failed + gaveUp();
+    failed = failed + frozen();
+    failed = failed + full();
+    failed = failed + limited();
+    return failed;
+}
+
+// A server that is killed and comes back: subscriptions go on, and what was published meanwhile arrives.
+fn int32 restart() {
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    Connection conn = connectWith(config: config, what: "restart");
+    Client c = conn.client();
+    Events events = c.events();
+    Subscription sub = subscribeTo(client: c, subject: "r");
+    Subscription queue = match (c.queueSubscribe(subject: "rq", queue: "g")) { case Ok(value: s): give s; case Err(error: e): { return 1; } };
+    Subscription work = subscribeTo(client: c, subject: "r.echo");
+    Isolate worker = spawn echo(client: copy c, sub: give work);
+    int32 failed = check(ok: eventually(client: c, subject: "r.echo"), what: "a request before the restart");
+    int32 round = 0;
+    while (round < 3) {
+        server.kill();
+        failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Disconnected) != "-", what: "Disconnected is an event");
+        failed = failed + check(ok: c.status() == Status::Reconnecting, what: "status is Reconnecting");
+        _ = c.publishText(subject: "r", text: "while down ${round}");
+        _ = c.publishText(subject: "rq", text: "queued ${round}");
+        server.launch();
+        failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Reconnected) != "-", what: "Reconnected is an event");
+        failed = failed + same(got: heard(sub: sub, wait: secs(n: 5i64)), want: "while down ${round}", what: "what was published while down");
+        failed = failed + same(got: heard(sub: queue, wait: secs(n: 5i64)), want: "queued ${round}", what: "a queue subscription after a restart");
+        failed = failed + check(ok: eventually(client: c, subject: "r.echo"), what: "a request after a restart");
+        round = round + 1;
+    }
+    failed = failed + check(ok: c.stats().reconnects == 3i64, what: "stats count reconnects");
+    failed = failed + same(got: heard(sub: sub, wait: ms(n: 100i64)), want: "-", what: "nothing is sent twice");
+    conn.close();
+    return failed;
+}
+
+// What may be done while there is no server.
+fn int32 down() {
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    _ = config.setPendingLimit(bytes: 1000i64, timeout: secs(n: 1i64));
+    Connection conn = connectWith(config: config, what: "down");
+    Client c = conn.client();
+    Events events = c.events();
+    Subscription three = subscribeTo(client: c, subject: "d.three");
+    _ = three.unsubscribeAfter(messages: 3i64);
+    _ = c.publishText(subject: "d.three", text: "1");
+    int32 failed = same(got: heard(sub: three, wait: secs(n: 5i64)), want: "1", what: "one of three before the server goes");
+    server.kill();
+    _ = awaitEvent(events: events, kind: EventKind::Disconnected);
+    // A subscription made while down, and one ended while down.
+    Subscription born = subscribeTo(client: c, subject: "d.born");
+    Subscription gone = subscribeTo(client: c, subject: "d.gone");
+    gone.unsubscribe();
+    failed = failed + same(got: heard(sub: gone, wait: secs(n: 1i64)), want: "! the subscription has ended", what: "a subscription ended while down");
+    _ = c.publishText(subject: "d.born", text: "hello");
+    int32 kept = 0;
+    string last = "ok";
+    while (last == "ok" && kept < 1000) { last = outcome(r: c.publishText(subject: "d.fill", text: "0123456789")); if (last == "ok") { kept = kept + 1; } }
+    failed = failed + same(got: give last, want: "too much is waiting to be sent: the pending limit is reached", what: "publishing past the limit while down");
+    failed = failed + check(ok: kept > 20 && kept < 50, what: "the limit is in bytes: ${kept} kept");
+    failed = failed + same(got: outcome(r: c.flush(timeout: ms(n: 100i64))), want: "timed out", what: "a flush while down, with too little time");
+    server.launch();
+    failed = failed + same(got: outcome(r: c.flush(timeout: secs(n: 10i64))), want: "ok", what: "a flush while down waits for the server");
+    failed = failed + same(got: heard(sub: born, wait: secs(n: 5i64)), want: "hello", what: "a subscription made while down");
+    int32 i = 2;
+    while (i < 6) { _ = c.publishText(subject: "d.three", text: "${i}"); i = i + 1; }
+    string all = "";
+    i = 0;
+    while (i < 3) { all = all.concat(other: heard(sub: three, wait: secs(n: 2i64))).concat(other: ","); i = i + 1; }
+    failed = failed + same(got: give all, want: "2,3,! the subscription has ended,", what: "a limited subscription keeps its count over a restart");
+    // Closing while down is prompt.
+    server.kill();
+    _ = awaitEvent(events: events, kind: EventKind::Disconnected);
+    Instant from = monotonicNow();
+    conn.close();
+    int64 took = from.elapsed().asMillis();
+    return failed + check(ok: took < 500i64, what: "closing while reconnecting is prompt: ${took} ms");
+}
+
+// Reconnecting turned off; and a first connect that is retried.
+fn int32 never() {
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    config.setReconnect(on: false);
+    Connection conn = connectWith(config: config, what: "never");
+    Client c = conn.client();
+    Events events = c.events();
+    Subscription sub = subscribeTo(client: c, subject: "n");
+    server.kill();
+    int32 failed = same(got: heard(sub: sub, wait: secs(n: 5i64)), want: "! the connection is closed", what: "without reconnecting, the end is the end");
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Closed).startsWith(prefix: "connection closed: "), what: "and Closed is an event");
+    failed = failed + check(ok: c.status() == Status::Closed, what: "and the status is Closed");
+
+    uint16 port = freePort();
+    Config early = quick(url: "nats://127.0.0.1:${port}");
+    early.setRetryOnFailedConnect(on: true);
+    Connection first = connectWith(config: early, what: "retry");
+    Client e = first.client();
+    failed = failed + check(ok: e.status() == Status::Connecting, what: "status is Connecting before the first server");
+    Subscription s = subscribeTo(client: e, subject: "early");
+    _ = e.publishText(subject: "early", text: "bird");
+    Server late = Server.startAt(port: port, config: "");
+    failed = failed + same(got: heard(sub: s, wait: secs(n: 10i64)), want: "bird", what: "a connection made before its server");
+    failed = failed + check(ok: e.stats().reconnects == 0i64, what: "the first connect is no reconnect");
+    first.close();
+    return failed;
+}
+
+fn int32 gaveUp() {
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    _ = config.setMaxReconnects(rounds: Optional::Some(value: 3i64));
+    Connection conn = connectWith(config: config, what: "gives up");
+    Client c = conn.client();
+    Events events = c.events();
+    server.kill();
+    return same(got: awaitEvent(events: events, kind: EventKind::Closed), want: "connection closed: no server could be reached in 3 rounds", what: "giving up after 3 rounds");
+}
+
+// A server that is there and does nothing: pings find it out.
+fn int32 frozen() {
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    _ = config.setPing(interval: ms(n: 100i64), outstanding: 2);
+    _ = config.setConnectTimeout(timeout: ms(n: 300i64));
+    Connection conn = connectWith(config: config, what: "frozen");
+    Client c = conn.client();
+    Events events = c.events();
+    sleep(d: ms(n: 500i64));
+    int32 failed = check(ok: c.stats().reconnects == 0i64 && c.status() == Status::Connected, what: "pings that are answered keep the connection");
+    server.freeze();
+    Instant from = monotonicNow();
+    string words = awaitEvent(events: events, kind: EventKind::Disconnected);
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: words.endsWith(suffix: ": the server stopped answering PING"), what: "a frozen server: ${words}");
+    failed = failed + check(ok: took < 1000i64, what: "is found out by the pings: ${took} ms");
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::ConnectFailed).endsWith(suffix: ": timed out"), what: "a connect to a frozen server times out");
+    server.thaw();
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Reconnected) != "-", what: "and it is used again when it wakes");
+    conn.close();
+    return failed;
+}
+
+// A server that takes nothing: publishers wait for room, then are told; nothing accepted is lost once it goes on.
+fn int32 full() {
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    _ = config.setPendingLimit(bytes: 2000000i64, timeout: ms(n: 300i64));
+    Connection conn = connectWith(config: config, what: "full");
+    Client c = conn.client();
+    Connection other = connectTo(url: server.url());
+    Client o = other.client();
+    Subscription sub = subscribeTo(client: o, subject: "f");
+    _ = sub.setLimits(messages: 1000000i64, bytes: 1000000000i64);
+    _ = o.flush(timeout: secs(n: 2i64));
+    server.freeze();
+    DynamicArray<uint8> body = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 10000) { body.add(item: 97ui8); i = i + 1; }
+    int64 sent = 0i64;
+    string last = "ok";
+    Instant from = monotonicNow();
+    while (last == "ok" && sent < 100000i64) { from = monotonicNow(); last = outcome(r: c.publish(subject: "f", data: body.view())); if (last == "ok") { sent = sent + 1i64; } }
+    int64 took = from.elapsed().asMillis();
+    int32 failed = same(got: give last, want: "too much is waiting to be sent: the pending limit is reached", what: "a server that takes nothing");
+    failed = failed + check(ok: took >= 299i64 && took < 2000i64, what: "the publisher waits for room as long as it was told: ${took} ms");
+    failed = failed + check(ok: c.pendingBytes() <= 2000000i64, what: "what waits stays under the limit");
+    server.thaw();
+    failed = failed + same(got: outcome(r: c.flush(timeout: secs(n: 10i64))), want: "ok", what: "the server goes on");
+    _ = o.flush(timeout: secs(n: 10i64));
+    failed = failed + check(ok: sub.pending() == sent, what: "every accepted message arrived: ${sent}");
+    conn.close();
+    return failed;
+}
+
+// The server ends the connection itself: the reason is its own words.
+fn int32 limited() {
+    Server server = Server.start(config: "max_connections: 1\n");
+    Config config = quick(url: server.url());
+    sleep(d: ms(n: 300i64));     // the server forgets the connection that found it was up
+    Connection conn = connectWith(config: config, what: "limited");
+    string words = failureOf(config: config);
+    return check(ok: words.contains(substring: "maximum connections exceeded"), what: "a server that is full says so: ${words}");
+}
+
+// ---- A cluster ----
+
+fn string clusterConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
+    return "cluster { name: test, listen: \"127.0.0.1:${self}\", routes: [\"nats://127.0.0.1:${a}\", \"nats://127.0.0.1:${b}\", \"nats://127.0.0.1:${c}\"] }\nlame_duck_duration: \"30s\"\nlame_duck_grace_period: \"1s\"\n";
+}
+
+fn int32 clusterTests() {
+    uint16 ra = freePort();
+    uint16 rb = freePort();
+    uint16 rc = freePort();
+    Server a = Server.start(config: clusterConfig(self: ra, a: ra, b: rb, c: rc));
+    Server b = Server.start(config: clusterConfig(self: rb, a: ra, b: rb, c: rc));
+    Server d = Server.start(config: clusterConfig(self: rc, a: ra, b: rb, c: rc));
+    // Until the routes are up.
+    Config config = quick(url: a.url());
+    Connection conn = connectWith(config: config, what: "cluster");
+    Client c = conn.client();
+    Instant from = monotonicNow();
+    while (c.serverInfo().connectUrls().length() < 3 && from.elapsed().asMillis() < 10000i64) { sleep(d: ms(n: 50i64)); }
+    int32 failed = check(ok: c.serverInfo().connectUrls().length() == 3, what: "a server tells of its cluster's others");
+    // The one server configured goes: the connection finds another by itself.
+    Events events = c.events();
+    Connection far = connectTo(url: d.url());
+    Client f = far.client();
+    Subscription work = subscribeTo(client: f, subject: "cl.echo");
+    Isolate worker = spawn echo(client: copy f, sub: give work);
+    failed = failed + check(ok: eventually(client: c, subject: "cl.echo"), what: "a request through the cluster");
+    a.kill();
+    string back = awaitEvent(events: events, kind: EventKind::Reconnected);
+    failed = failed + check(ok: back == "reconnected to ".concat(other: b.address()) || back == "reconnected to ".concat(other: d.address()), what: "another server is found: ${back}");
+    failed = failed + check(ok: eventually(client: c, subject: "cl.echo"), what: "and requests go on");
+    // A connection that does not learn has only the one it was given.
+    Config alone = quick(url: b.url());
+    alone.setDiscover(on: false);
+    _ = alone.setMaxReconnects(rounds: Optional::Some(value: 2i64));
+    Connection single = connectWith(config: alone, what: "alone");
+    Client s = single.client();
+    Events mine = s.events();
+    // Lame duck mode: the server asks its clients to leave.
+    b.lameDuck();
+    failed = failed + check(ok: awaitEvent(events: mine, kind: EventKind::LameDuck) != "-", what: "lame duck mode is an event");
+    b.kill();
+    failed = failed + check(ok: awaitEvent(events: mine, kind: EventKind::Closed) != "-", what: "discovery off: the others are not tried");
+    failed = failed + check(ok: eventually(client: c, subject: "cl.echo"), what: "the last server of the cluster carries on");
+    far.close();
+    return failed;
+}

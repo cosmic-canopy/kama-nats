@@ -1,0 +1,385 @@
+import { std::collections::DynamicArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Locked, std::concurrent::Waker, std::concurrent::Isolate, std::io::IoError,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::Watch, nats::wire::Core,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::Batch, nats::jetstream::Messages,
+         nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::Deliver,
+         nats::kv::Bucket, nats::kv::Watcher, nats::kv::Change, check, same, textOf };
+export { pullTests, fakeClient };
+
+// JetStream's readers against a server that is played: an isolate reads what the connection would send, and hands back what
+// a server may answer at the worst moment. What it was asked is noted, for the test to look at.
+
+type enum Scene implements Sendable {
+    // The connection is made again, and what the consumer gave to the old one is lost.
+    Lost,
+    // One message is lost on its way, and only the heartbeat tells.
+    Skipped,
+    // A fetch's connection is made again, and the server remembers what it was asked before.
+    Remembered,
+    // The same with bytes: what is left of the first request is too small.
+    Leftover,
+    // Requests may not be as large as this client's.
+    Capped,
+    // The server refuses every request for good.
+    Refusing,
+    // Every consumer is deleted as soon as it is asked.
+    Deleted,
+    // Nobody answers for any consumer.
+    Dead,
+    // The bytes asked for are filled exactly.
+    Exact,
+    // The consumer has too much unacknowledged: the server keeps a request, and says nothing.
+    Full,
+    // A stranger answers a publish.
+    Stranger,
+    // A bucket's watch loses its consumer half way through what is there.
+    HalfWay,
+    // The next consumer is given to a server that is gone, so nobody answers; the one after is not.
+    Misplaced,
+    // A bucket's watch again, and then nothing is left to give.
+    Emptied
+}
+
+type resource Fake implements Sendable {
+    Locked<Core> core;
+    Scene scene;
+    Sender<string> notes;
+    int64 muxSid = 0i64;
+    int64 pullSid = 0i64;
+    int64 oldSid = 0i64;
+    int32 creates = 0;
+    int32 pulls = 0;
+    string consumer = "";
+    string inbox = "";
+    bool over = false;
+    ctor make(Locked<Core> core, Scene scene, Sender<string> notes) { this.core = give core; this.scene = scene; this.notes = give notes; }
+    friend stage[make];
+    friend play[run];
+
+    fn void note(string text) { _ = this.notes.trySend(item: give text); }
+    fn void hand(int64 sid, string subject, string reply, int32 code, string words, string header, string value, isize size) {
+        Headers h = Headers.empty();
+        if (header.length() > 0) { _ = h.add(name: copy header, value: copy value); }
+        DynamicArray<uint8> data = DynamicArray.empty();
+        while (data.length() < size) { data.add(item: 120ui8); }
+        borrow this.core.lock().value() as c { c.deliver(sid: sid, message: Message.make(subject: give subject, reply: give reply, headers: give h, status: StatusLine.make(code: code, text: give words), data: give data, wireSize: size)); }
+    }
+    fn void json(string to, string body) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        data.addAll(items: body.bytes());
+        isize n = data.length();
+        borrow this.core.lock().value() as c { c.deliver(sid: this.muxSid, message: Message.make(subject: give to, reply: "", headers: Headers.empty(), status: StatusLine.none(), data: give data, wireSize: n)); }
+    }
+    // Message `seq` of the stream, the consumer's `dseq`, with `pending` to come.
+    fn void stored(int64 sid, string subject, uint64 seq, uint64 dseq, int64 pending, isize size) {
+        this.hand(sid: sid, subject: give subject, reply: "$JS.ACK.S.${this.consumer}.1.${seq}.${dseq}.1700000000000000000.${pending}", code: 0, words: "", header: "", value: "", size: size);
+    }
+    fn void status(int32 code, string words, string header, string value) {
+        this.hand(sid: this.pullSid, subject: copy this.inbox, reply: "", code: code, words: give words, header: give header, value: give value, size: 0);
+    }
+    unsafe fn void reconnect() {
+        DynamicArray<uint8> none = DynamicArray.empty();
+        borrow this.core.lock().value() as c { c.lose(taken: none.view(), written: 0, why: "cut", error: Optional::None); }
+        sleep(d: Duration.fromMillis(ms: 30i64));
+        borrow this.core.lock().value() as c { c.open(info: ServerInfo.none(), place: "one:1"); }
+    }
+
+    unsafe fn void run() {
+        while (!this.over) {
+            DynamicArray<uint8> out = DynamicArray.empty();
+            borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+            isize at = 0;
+            while (at < out.length()) {
+                isize end = at;
+                while (out[end] != 10ui8) { end = end + 1; }
+                string line = textOf(bytes: out.slice(from: at, count: end - at - 1));
+                at = end + 1;
+                DynamicArray<string> w = DynamicArray.empty();
+                foreach (string p in line.split(separator: " ")) { w.add(item: give p); }
+                if (w[0] == "SUB") {
+                    int64 sid = numberIn(s: w[w.length() - 1]);
+                    if (w[1].endsWith(suffix: ".*")) { this.muxSid = sid; } else if (sid != this.pullSid) { this.oldSid = this.pullSid; this.pullSid = sid; }
+                } else if (w[0] == "PUB") {
+                    isize size = cast<isize>(numberIn(s: w[w.length() - 1]));
+                    string body = textOf(bytes: out.slice(from: at, count: size));
+                    at = at + size + 2;
+                    string reply = "";
+                    if (w.length() >= 4) { reply = copy w[2]; }
+                    this.asked(subject: copy w[1], reply: give reply, body: give body);
+                }
+            }
+            sleep(d: Duration.fromMillis(ms: 1i64));
+        }
+    }
+
+    unsafe fn void asked(string subject, string reply, string body) {
+        if (subject == "stop") { this.over = true; return; }
+        if (subject == "trap") { this.json(to: give reply, body: "{\"error\":{\"code\":5000000000,\"err_code\":-5000000000,\"description\":\"no\"}}"); return; }
+        if (subject.startsWith(prefix: "$JS.API.DIRECT.GET.")) { this.note(text: subject.concat(other: " ").concat(other: body)); this.json(to: give reply, body: ""); return; }
+        if (subject.startsWith(prefix: "$JS.API.CONSUMER.CREATE.")) {
+            this.creates = this.creates + 1;
+            this.note(text: "CREATE ".concat(other: body));
+            isize dot = subject.length();
+            while (subject[dot - 1] != 46ui8) { dot = dot - 1; }
+            if (this.scene == Scene::Misplaced && this.creates == 2) { return; }
+            this.consumer = subject.substring(start: dot, end: subject.length());
+            int32 pending = 1;
+            if (this.scene == Scene::Dead) { pending = 0; }
+            if (this.scene == Scene::HalfWay) { pending = 2; if (this.creates > 1) { pending = 5; } }
+            if (this.scene == Scene::Emptied) { pending = 2; if (this.creates > 1) { pending = 0; } }
+            string limits = "";
+            if (this.scene == Scene::Capped) { limits = ",\"max_batch\":100,\"max_expires\":4000000000"; }
+            this.json(to: give reply, body: "{\"name\":\"${this.consumer}\",\"config\":{\"name\":\"x\"${limits}},\"num_pending\":${pending},\"delivered\":{\"consumer_seq\":0,\"stream_seq\":0}}");
+            return;
+        }
+        if (subject.startsWith(prefix: "$JS.API.CONSUMER.INFO.")) { this.json(to: give reply, body: "{\"name\":\"c\"}"); return; }
+        if (subject.startsWith(prefix: "$JS.API.STREAM.INFO.")) { this.json(to: give reply, body: "{\"config\":{\"name\":\"KV_b\",\"max_msgs_per_subject\":5,\"allow_direct\":true}}"); return; }
+        if (!subject.startsWith(prefix: "$JS.API.CONSUMER.MSG.NEXT.")) { return; }
+        this.pulls = this.pulls + 1;
+        this.inbox = give reply;
+        this.note(text: "NEXT ".concat(other: body));
+        int32 n = this.pulls;
+        match (this.scene) {
+            case Lost: {
+                if (n == 1) { this.stored(sid: this.pullSid, subject: "s", seq: 1ui64, dseq: 1ui64, pending: 0i64, size: 5); sleep(d: Duration.fromMillis(ms: 50i64)); this.reconnect(); }
+                else if (this.creates > 1) { this.stored(sid: this.pullSid, subject: "s", seq: 2ui64, dseq: 1ui64, pending: 0i64, size: 5); }
+            }
+            case Misplaced: {
+                if (n == 1) { this.stored(sid: this.pullSid, subject: "s", seq: 1ui64, dseq: 1ui64, pending: 0i64, size: 5); this.status(code: 409, words: "Consumer Deleted", header: "", value: ""); }
+                else { this.stored(sid: this.pullSid, subject: "s", seq: 2ui64, dseq: 1ui64, pending: 0i64, size: 5); }
+            }
+            case Skipped: {
+                if (n == 1) { this.stored(sid: this.pullSid, subject: "s", seq: 1ui64, dseq: 1ui64, pending: 0i64, size: 5); this.status(code: 100, words: "Idle Heartbeat", header: "Nats-Last-Consumer", value: "2"); }
+                else { this.stored(sid: this.pullSid, subject: "s", seq: 2ui64, dseq: 1ui64, pending: 0i64, size: 5); this.status(code: 100, words: "Idle Heartbeat", header: "Nats-Last-Consumer", value: "1"); }
+            }
+            case Remembered: {
+                if (n == 1) { this.reconnect(); return; }
+                // The first request, and then the second.
+                uint64 s = 1ui64;
+                int64 before = this.oldSid;
+                if (before == 0i64) { before = this.pullSid; }
+                while (s <= 3ui64) { this.stored(sid: before, subject: "s", seq: s, dseq: s, pending: 0i64, size: 5); s = s + 1ui64; }
+                while (s <= 6ui64) { this.stored(sid: this.pullSid, subject: "s", seq: s, dseq: s, pending: 0i64, size: 5); s = s + 1ui64; }
+            }
+            case Leftover: {
+                if (n == 1) { this.reconnect(); return; }
+                this.status(code: 409, words: "Message Size Exceeds MaxBytes", header: "Nats-Pending-Bytes", value: "100");
+                this.stored(sid: this.pullSid, subject: "s", seq: 1ui64, dseq: 1ui64, pending: 0i64, size: 300);
+            }
+            case Refusing: { this.status(code: 409, words: "Exceeded MaxRequestBatch of 100", header: "", value: ""); }
+            case Deleted: { this.status(code: 409, words: "Consumer Deleted", header: "", value: ""); }
+            case Dead: { this.status(code: 503, words: "", header: "", value: ""); }
+            case Exact: {
+                this.stored(sid: this.pullSid, subject: "s", seq: 1ui64, dseq: 1ui64, pending: 1i64, size: 100);
+                this.stored(sid: this.pullSid, subject: "s", seq: 2ui64, dseq: 2ui64, pending: 0i64, size: 100);
+            }
+            case HalfWay: {
+                // The one between was lost: another consumer, from after the first.
+                if (n == 1) { this.stored(sid: this.pullSid, subject: "$KV.b.k1", seq: 10ui64, dseq: 1ui64, pending: 1i64, size: 1); this.stored(sid: this.pullSid, subject: "$KV.b.k2", seq: 16ui64, dseq: 3ui64, pending: 0i64, size: 1); return; }
+                uint64 s = 11ui64;
+                while (s <= 15ui64) { this.stored(sid: this.pullSid, subject: "$KV.b.k2", seq: s, dseq: s - 10ui64, pending: 15i64 - cast<int64>(s), size: 1); s = s + 1ui64; }
+            }
+            case Emptied: { if (n == 1) { this.stored(sid: this.pullSid, subject: "$KV.b.k1", seq: 10ui64, dseq: 1ui64, pending: 1i64, size: 1); this.stored(sid: this.pullSid, subject: "$KV.b.k2", seq: 16ui64, dseq: 3ui64, pending: 0i64, size: 1); } }
+            case _: { }
+        };
+    }
+}
+fn int64 numberIn(const ref string s) { int64 n = 0i64; foreach (uint8 b in s) { if (b >= 48ui8 && b <= 57ui8) { n = n * 10i64 + cast<int64>(b - 48ui8); } } return n; }
+fn void play(Fake fake) { fake.run(); }
+
+// tools/test.sh grants this the client's own constructor, in the copy that it builds.
+unsafe fn Client fakeClient(Locked<Core> core) {
+    Watch watch = match (Watch.open()) { case Ok(value: w): give w; case Err(error: e): { panic(msg: "no poller"); } };
+    Waker waker = match (watch.waker()) { case Ok(value: w): give w; case Err(error: e): { panic(msg: "no waker"); } };
+    return Client.make(core: give core, waker: give waker, sendLimit: Duration.fromSecs(s: 1i64), subMessages: 1000i64, subBytes: 1000000i64);
+}
+// A client of a server that plays `scene`, and what the server notes.
+fn Client stage(Scene scene, Sender<string> notes, ref DynamicArray<Isolate> running) {
+    Locked<Core> core = Locked.make(value: Core.make(limit: 1000000i64, inbox: "_INBOX"));
+    borrow core.lock().value() as c { c.openFirst(info: ServerInfo.none(), place: "one:1"); }
+    Client client = fakeClient(core: copy core);
+    Isolate server = spawn play(fake: Fake.make(core: give core, scene: scene, notes: give notes));
+    running.add(item: give server);
+    return give client;
+}
+fn DynamicArray<string> noted(ref Receiver<string> notes) {
+    DynamicArray<string> all = DynamicArray.empty();
+    while (true) { match (notes.tryRecv()) { case Ok(value: s): { all.add(item: give s); } case Err(error: e): { break; } }; }
+    return give all;
+}
+fn isize beginning(const ref DynamicArray<string> all, const ref string prefix) { isize n = 0; foreach (const ref string s in all) { if (s.startsWith(prefix: prefix)) { n = n + 1; } } return n; }
+
+fn T must<T>(Result<T, NatsError> r) { return match (give r) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } }; }
+fn string shown(Result<Optional<Delivery>, NatsError> r) {
+    return match (give r) {
+        case Ok(value: o): match (give o) { case Some(value: d): { uint64 s = d.sequence(); := "${s}"; } case None: "-"; };
+        case Err(error: e): "! ".concat(other: e.message());
+    };
+}
+fn Optional<Duration> within(int64 ms) { return Optional::Some(value: Duration.fromMillis(ms: ms)); }
+
+fn int32 pullTests() {
+    int32 failed = 0;
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    failed = failed + orderedOnes(running: running);
+    failed = failed + batches(running: running);
+    failed = failed + watches(running: running);
+    failed = failed + answers(running: running);
+    return failed;
+}
+
+fn int32 orderedOnes(ref DynamicArray<Isolate> running) {
+    int32 failed = 0;
+    Channel<string> ch = Channel.bounded(capacity: 4096);
+    Receiver<string> notes = ch.receiver();
+
+    Client lost = stage(scene: Scene::Lost, notes: ch.sender(), running: running);
+    OrderedMessages a = must::<OrderedMessages>(r: JetStream.of(client: copy lost).ordered(stream: "S", subject: ""));
+    string got = shown(r: a.next(timeout: within(ms: 2000i64))).concat(other: ",").concat(other: shown(r: a.next(timeout: within(ms: 2000i64))));
+    failed = failed + same(got: copy got, want: "1,2", what: "an ordered reader has what was lost with a connection");
+    _ = lost.publishText(subject: "stop", text: "");
+
+    Client misplaced = stage(scene: Scene::Misplaced, notes: ch.sender(), running: running);
+    OrderedMessages m = must::<OrderedMessages>(r: JetStream.of(client: copy misplaced).ordered(stream: "S", subject: ""));
+    Instant from = monotonicNow();
+    got = shown(r: m.next(timeout: within(ms: 2000i64))).concat(other: ",").concat(other: shown(r: m.next(timeout: within(ms: 8000i64))));
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: got == "1,2" && took < 3500i64, what: "a consumer nobody answers for is not waited for long: ${got} after ${took} ms");
+    _ = misplaced.publishText(subject: "stop", text: "");
+
+    Client skipped = stage(scene: Scene::Skipped, notes: ch.sender(), running: running);
+    OrderedMessages b = must::<OrderedMessages>(r: JetStream.of(client: copy skipped).ordered(stream: "S", subject: ""));
+    got = shown(r: b.next(timeout: within(ms: 2000i64))).concat(other: ",").concat(other: shown(r: b.next(timeout: within(ms: 2000i64)))).concat(other: ",").concat(other: shown(r: b.next(timeout: within(ms: 300i64))));
+    failed = failed + same(got: copy got, want: "1,2,-", what: "a heartbeat that counts one more tells of a lost message");
+    _ = skipped.publishText(subject: "stop", text: "");
+    DynamicArray<string> seen = noted(notes: notes);
+
+    Client capped = stage(scene: Scene::Capped, notes: ch.sender(), running: running);
+    OrderedMessages c = must::<OrderedMessages>(r: JetStream.of(client: copy capped).ordered(stream: "S", subject: ""));
+    _ = c.next(timeout: within(ms: 100i64));
+    seen = noted(notes: notes);
+    failed = failed + same(got: copy seen[1], want: "NEXT {\"batch\":100,\"expires\":4000000000,\"idle_heartbeat\":2000000000}", what: "no more is asked than the consumer allows");
+    _ = capped.publishText(subject: "stop", text: "");
+
+    Client refusing = stage(scene: Scene::Refusing, notes: ch.sender(), running: running);
+    OrderedMessages d = must::<OrderedMessages>(r: JetStream.of(client: copy refusing).ordered(stream: "S", subject: ""));
+    failed = failed + check(ok: shown(r: d.next(timeout: within(ms: 2000i64))).contains(substring: "Exceeded MaxRequestBatch of 100"), what: "a refusal for good ends an ordered reader");
+    _ = refusing.publishText(subject: "stop", text: "");
+    seen = noted(notes: notes);
+
+    Client deleted = stage(scene: Scene::Deleted, notes: ch.sender(), running: running);
+    OrderedMessages g = must::<OrderedMessages>(r: JetStream.of(client: copy deleted).ordered(stream: "S", subject: ""));
+    got = shown(r: g.next(timeout: within(ms: 1000i64)));
+    _ = deleted.publishText(subject: "stop", text: "");
+    seen = noted(notes: notes);
+    isize tries = beginning(all: seen, prefix: "CREATE");
+    failed = failed + check(ok: got == "-" && tries >= 2 && tries <= 5, what: "consumers that end at once are not made in haste: ${tries} in 1 s");
+
+    ConsumerConfig fresh = ConsumerConfig.ephemeral();
+    fresh.setDeliver(from: Deliver::New);
+    Client dead = stage(scene: Scene::Dead, notes: ch.sender(), running: running);
+    OrderedMessages e = must::<OrderedMessages>(r: JetStream.of(client: copy dead).orderedWith(stream: "S", config: fresh));
+    got = shown(r: e.next(timeout: within(ms: 3000i64)));
+    _ = dead.publishText(subject: "stop", text: "");
+    seen = noted(notes: notes);
+    isize made = beginning(all: seen, prefix: "CREATE");
+    failed = failed + check(ok: got == "-" && made >= 2 && made <= 5, what: "consumers that nobody answers for are not made in haste: ${made} in 3 s");
+    string second = "";
+    isize i = seen.length() - 1;
+    while (i > 0) { if (seen[i].startsWith(prefix: "CREATE")) { second = copy seen[i]; } i = i - 1; }
+    failed = failed + check(ok: seen[0].contains(substring: "\"deliver_policy\":\"new\"") && second.contains(substring: "\"opt_start_seq\":1"), what: "what is new in an empty stream begins at its first message, whichever consumer gives it: ".concat(other: second));
+    return failed;
+}
+
+fn int32 batches(ref DynamicArray<Isolate> running) {
+    int32 failed = 0;
+    Channel<string> ch = Channel.bounded(capacity: 4096);
+
+    Client twice = stage(scene: Scene::Remembered, notes: ch.sender(), running: running);
+    Batch a = must::<Batch>(r: JetStream.of(client: copy twice).consumer(stream: "S", name: "c").fetch(count: 3i64, wait: Duration.fromSecs(s: 2i64)));
+    string got = "";
+    int32 i = 0;
+    while (i < 4) { got = got.concat(other: shown(r: a.next())).concat(other: ","); i = i + 1; }
+    failed = failed + same(got: copy got, want: "4,5,6,-,", what: "a fetch asked again takes nothing of what the first request brings");
+    _ = twice.publishText(subject: "stop", text: "");
+
+    Client leftover = stage(scene: Scene::Leftover, notes: ch.sender(), running: running);
+    ConsumeOptions o = ConsumeOptions.make();
+    _ = o.setMaxBytes(count: 1000i64);
+    Messages b = must::<Messages>(r: JetStream.of(client: copy leftover).consumer(stream: "S", name: "c").messagesWith(options: o));
+    failed = failed + same(got: shown(r: b.next(timeout: within(ms: 2000i64))), want: "1", what: "a request with few bytes left says nothing of one with all");
+    _ = leftover.publishText(subject: "stop", text: "");
+
+    Client exact = stage(scene: Scene::Exact, notes: ch.sender(), running: running);
+    // The subject, the reply subject and 100 bytes, twice.
+    int64 bytes = 2i64 * cast<int64>("s$JS.ACK.S..1.1.1.1700000000000000000.1".length() + 100);
+    Batch c = must::<Batch>(r: JetStream.of(client: copy exact).consumer(stream: "S", name: "c").fetchBytes(bytes: bytes, wait: Duration.fromSecs(s: 4i64)));
+    Instant from = monotonicNow();
+    got = "";
+    i = 0;
+    while (i < 3) { got = got.concat(other: shown(r: c.next())).concat(other: ","); i = i + 1; }
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: got == "1,2,-," && took < 2000i64, what: "a fetch ends with its last byte: ${got} after ${took} ms");
+    _ = exact.publishText(subject: "stop", text: "");
+
+    Client full = stage(scene: Scene::Full, notes: ch.sender(), running: running);
+    Batch d = must::<Batch>(r: JetStream.of(client: copy full).consumer(stream: "S", name: "c").fetchNoWait(count: 3i64));
+    from = monotonicNow();
+    got = shown(r: d.next());
+    took = from.elapsed().asMillis();
+    failed = failed + check(ok: got == "-" && took < 3000i64, what: "a consumer with too much unacknowledged has nothing now: ${got} after ${took} ms");
+    _ = full.publishText(subject: "stop", text: "");
+    return failed;
+}
+
+fn string changes(ref Watcher w, int32 count) {
+    string all = "";
+    int32 i = 0;
+    while (i < count) {
+        string s = match (w.next(timeout: within(ms: 2000i64))) {
+            case Err(error: e): "! ".concat(other: e.message());
+            case Ok(value: o): match (give o) {
+                case None: "-";
+                case Some(value: c): match (give c) { case UpToDate: "now"; case Entry(entry: e): { uint64 r = e.revision(); := "${r}"; } };
+            };
+        };
+        all = all.concat(other: s).concat(other: ",");
+        i = i + 1;
+    }
+    return give all;
+}
+fn int32 watches(ref DynamicArray<Isolate> running) {
+    int32 failed = 0;
+    Channel<string> ch = Channel.bounded(capacity: 4096);
+    Client half = stage(scene: Scene::HalfWay, notes: ch.sender(), running: running);
+    Bucket a = must::<Bucket>(r: Bucket.open(js: JetStream.of(client: copy half), bucket: "b"));
+    Watcher w = must::<Watcher>(r: a.watchAll());
+    failed = failed + same(got: changes(w: w, count: 7), want: "10,11,12,13,14,15,now,", what: "a watch is up to date once the consumer that took over has given all");
+    _ = half.publishText(subject: "stop", text: "");
+
+    Client emptied = stage(scene: Scene::Emptied, notes: ch.sender(), running: running);
+    Bucket b = must::<Bucket>(r: Bucket.open(js: JetStream.of(client: copy emptied), bucket: "b"));
+    Watcher v = must::<Watcher>(r: b.watchAll());
+    failed = failed + same(got: changes(w: v, count: 2), want: "10,now,", what: "and when that has nothing to give");
+    _ = emptied.publishText(subject: "stop", text: "");
+    return failed;
+}
+
+fn int32 answers(ref DynamicArray<Isolate> running) {
+    int32 failed = 0;
+    Channel<string> ch = Channel.bounded(capacity: 4096);
+    Receiver<string> notes = ch.receiver();
+    Client c = stage(scene: Scene::Stranger, notes: ch.sender(), running: running);
+    JetStream js = JetStream.of(client: copy c);
+    string said = match (js.publishText(subject: "trap", text: "x")) { case Ok(value: a): "ok"; case Err(error: e): e.message(); };
+    failed = failed + check(ok: said.contains(substring: "no"), what: "an answer with a code no error has: ${said}");
+    _ = js.getLastMessageDirect(stream: "S", subject: "a.*");
+    _ = js.getLastMessageDirect(stream: "S", subject: "a.b");
+    DynamicArray<string> seen = noted(notes: notes);
+    failed = failed + check(ok: seen.length() == 2 && seen[0] == "$JS.API.DIRECT.GET.S {\"last_by_subj\":\"a.*\"}" && seen[1] == "$JS.API.DIRECT.GET.S.a.b ", what: "the last message of several subjects");
+    StreamConfig sc = StreamConfig.make(name: "S");
+    sc.setMetadata(name: "a\"b", value: "v\\");
+    failed = failed + same(got: sc.field(name: "metadata"), want: "{\"a\\\"b\":\"v\\\\\"}", what: "a name that has to be escaped");
+    _ = c.publishText(subject: "stop", text: "");
+    return failed;
+}
