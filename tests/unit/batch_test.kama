@@ -1,0 +1,440 @@
+import { std::collections::DynamicArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Locked, std::concurrent::Isolate,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::wire::Core,
+         nats::jetstream::JetStream, nats::jetstream::PublishOptions, nats::jetstream::PublishBatch, nats::jetstream::BatchAck,
+         nats::kv::Bucket, nats::kv::KeyChanges, check, same, textOf, words, fakeClient, infoOf };
+export { batchTests };
+
+// Batches, against a server that goes by a script: one it could be, and one that goes wrong.
+
+fn T must<T>(Result<T, NatsError> r) { return match (give r) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } }; }
+fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
+
+fn int32 batchTests() {
+    int32 failed = 0;
+    failed = failed + checked();
+    failed = failed + asking();
+    failed = failed + onTheWire();
+    failed = failed + causes();
+    failed = failed + window();
+    failed = failed + commits();
+    return failed;
+}
+
+// What the server answers to a message, one word for each that comes, and then the last word again:
+//   yes            to the asking: 10176, from the stream S
+//   ok             taken, no bytes
+//   ack            to the last: that all of it was kept, ending at 10 + its number
+//   e<code>[@T]    a refusal, from the stream S or T
+//   503            nobody there
+//   -              nothing
+//   late<code>@T   a refusal that comes 50 ms later
+//   kept@T         an acknowledgement as for a message by itself
+//   ackof@X        one for a batch of another name
+//   short          one that counts too few
+//   text           something else
+//   cut            the connection is lost, and made again
+type resource Player {
+    Locked<Core> core;
+    DynamicArray<string> script;
+    Sender<string> notes;
+    isize turn = 0;
+    int64 mux = 0i64;
+    bool over = false;
+    // Answers that are held back, as subject and body, until this many messages have come.
+    isize hold;
+    DynamicArray<string> heldTo;
+    DynamicArray<string> heldBody;
+
+    public ctor make(Locked<Core> core, DynamicArray<string> script, isize hold, Sender<string> notes) {
+        this.core = give core; this.script = give script; this.hold = hold; this.notes = give notes; this.heldTo = DynamicArray.empty(); this.heldBody = DynamicArray.empty();
+    }
+    fn void hand(const ref string to, int32 code, const ref string body) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        data.addAll(items: body.bytes());
+        isize n = data.length();
+        borrow this.core.lock().value() as c { c.deliver(sid: this.mux, message: Message.make(subject: copy to, reply: "", headers: Headers.empty(), status: StatusLine.make(code: code, text: ""), data: give data, wireSize: n)); }
+    }
+    fn void refuse(const ref string to, const ref string word) {
+        DynamicArray<string> p = words(text: word, separator: "@");
+        string from = "S";
+        if (p.length() > 1) { from = copy p[1]; }
+        string code = copy p[0];
+        this.hand(to: to, code: 0, body: "{\"error\":{\"code\":400,\"err_code\":${code},\"description\":\"no\"},\"stream\":\"${from}\",\"seq\":0}");
+    }
+    // One message: its headers as one line, and where it wants its answer.
+    fn void take(const ref string to, const ref string id, const ref string number) {
+        isize n = this.turn;
+        if (n >= this.script.length()) { n = this.script.length() - 1; }
+        this.turn = this.turn + 1;
+        string word = copy this.script[n];
+        if (word == "-") { return; }
+        if (word == "yes") { this.refuse(to: to, word: "10176"); return; }
+        if (word == "ok" && this.hold > 0) {
+            this.heldTo.add(item: copy to);
+            return;
+        }
+        if (word == "ok") { this.hand(to: to, code: 0, body: ""); return; }
+        if (word == "503") { this.hand(to: to, code: 503, body: ""); return; }
+        if (word == "text") { this.hand(to: to, code: 0, body: "hello"); return; }
+        if (word == "cut") {
+            DynamicArray<uint8> none = DynamicArray.empty();
+            borrow this.core.lock().value() as c { c.lose(taken: none.view(), written: 0, why: "cut", error: Optional::None); }
+            ServerInfo info = infoOf(json: INFO_JSON);
+            borrow this.core.lock().value() as c { c.open(info: give info, place: "one:1"); }
+            return;
+        }
+        if (word == "ack" || word == "short" || word.startsWith(prefix: "ackof@")) {
+            string batch = copy id;
+            if (word != "ack" && word != "short") { batch = "X"; }
+            string count = copy number;
+            if (word == "short") { count = "1"; }
+            this.hand(to: to, code: 0, body: "{\"stream\":\"S\",\"seq\":1${number},\"batch\":\"${batch}\",\"count\":${count}}");
+            return;
+        }
+        if (word.startsWith(prefix: "kept@")) { string s = word.substring(start: 5, end: word.length()); this.hand(to: to, code: 0, body: "{\"stream\":\"${s}\",\"seq\":3}"); return; }
+        if (word.startsWith(prefix: "late")) { this.heldTo.add(item: copy to); this.heldBody.add(item: word.substring(start: 4, end: word.length())); return; }
+        this.refuse(to: to, word: word.substring(start: 1, end: word.length()));
+    }
+    public unsafe fn void run() {
+        while (!this.over) {
+            DynamicArray<uint8> out = DynamicArray.empty();
+            borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+            string to = "";
+            string subject = "";
+            string id = "";
+            string number = "";
+            string rest = "";
+            bool inside = false;
+            isize came = 0;
+            foreach (string line in textOf(bytes: out.view()).split(separator: "\r\n")) {
+                if (line.startsWith(prefix: "SUB ")) { DynamicArray<string> w = words(text: line, separator: " "); this.mux = numberIn(s: w[w.length() - 1]); }
+                if (line.startsWith(prefix: "PUB stop ")) { this.over = true; }
+                if (line.startsWith(prefix: "PUB $JS.API.STREAM.MSG.GET.")) { string at = copy words(text: line, separator: " ")[2]; this.stored(to: at); }
+                if (line.startsWith(prefix: "PUB $JS.API.STREAM.INFO.")) { string at = copy words(text: line, separator: " ")[2]; this.hand(to: at, code: 0, body: "{\"config\":{\"name\":\"KV_b\",\"max_msgs_per_subject\":1}}"); }
+                if (line.startsWith(prefix: "HPUB ")) { DynamicArray<string> w = words(text: line, separator: " "); subject = copy w[1]; to = copy w[2]; inside = true; id = ""; number = ""; rest = ""; continue; }
+                if (!inside) { continue; }
+                if (line.length() > 0) {
+                    if (line.startsWith(prefix: "Nats-Batch-Id: ")) { id = line.substring(start: 15, end: line.length()); }
+                    else if (line.startsWith(prefix: "Nats-Batch-Sequence: ")) { number = line.substring(start: 21, end: line.length()); }
+                    else if (line != "NATS/1.0") { rest = rest.concat(other: " ").concat(other: line); }
+                    continue;
+                }
+                inside = false;
+                came = came + 1;
+                _ = this.notes.send(item: "${subject} ${number}${rest}");
+                this.take(to: to, id: id, number: number);
+            }
+            this.release(came: came);
+            sleep(d: ms(n: 1i64));
+        }
+    }
+    // The last message of a key: a deletion at 7, or for one that ends in "full" a value.
+    fn void stored(const ref string to) {
+        string mark = ",\"hdrs\":\"TkFUUy8xLjANCktWLU9wZXJhdGlvbjogREVMDQoNCg==\"";
+        this.lastAsked = this.lastAsked + 1;
+        if (this.lastAsked == this.fullAt) { mark = ""; }
+        int32 n = this.lastAsked;
+        this.hand(to: to, code: 0, body: "{\"message\":{\"subject\":\"$KV.b.k${n}\",\"seq\":7${mark},\"time\":\"2026-12-29T00:00:00Z\"}}");
+    }
+    int32 lastAsked = 0;
+    int32 fullAt = 0;
+    public fn void setFull(int32 at) { this.fullAt = at; }
+    // Held answers go out when nothing more has come, all at once.
+    fn void release(isize came) {
+        if (this.heldTo.length() == 0 || came > 0) { return; }
+        if (this.hold > 0) { isize n = this.heldTo.length(); _ = this.notes.send(item: "held ${n}"); }
+        sleep(d: ms(n: 50i64));
+        isize i = 0;
+        while (i < this.heldTo.length()) {
+            string to = copy this.heldTo[i];
+            string word = "";
+            if (i < this.heldBody.length()) { word = copy this.heldBody[i]; }
+            if (word.length() > 0) { this.refuse(to: to, word: word); } else { this.hand(to: to, code: 0, body: ""); }
+            i = i + 1;
+        }
+        this.heldTo.clear(); this.heldBody.clear();
+    }
+}
+comptime string INFO_JSON = "{\"max_payload\":3000000,\"headers\":true}";
+fn int64 numberIn(const ref string s) { int64 n = 0i64; foreach (uint8 b in s) { if (b >= 48ui8 && b <= 57ui8) { n = n * 10i64 + cast<int64>(b - 48ui8); } } return n; }
+fn void play(Locked<Core> core, DynamicArray<string> script, isize hold, int32 full, Sender<string> notes) {
+    Player p = Player.make(core: give core, script: give script, hold: hold, notes: give notes);
+    p.setFull(at: full);
+    p.run();
+}
+
+type resource Scene {
+    JetStream js;
+    Client client;
+    Receiver<string> notes;
+    Isolate server;
+    // The words of `script`, separated by blanks. With `hold`, answers wait until no more messages come.
+    public ctor make(const ref string script, isize hold, int32 full) {
+        Locked<Core> core = Locked.make(value: Core.make(limit: 100000000i64, inbox: "_INBOX"));
+        ServerInfo info = infoOf(json: INFO_JSON);
+        borrow core.lock().value() as c { c.openFirst(info: give info, place: "one:1"); }
+        this.client = fakeClient(core: copy core);
+        this.js = JetStream.of(client: copy this.client);
+        _ = this.js.setTimeout(limit: ms(n: 1500i64));
+        Channel<string> ch = Channel.bounded(capacity: 5000);
+        this.notes = ch.receiver();
+        Isolate i = spawn play(core: give core, script: words(text: script, separator: " "), hold: hold, full: full, notes: ch.sender());
+        this.server = give i;
+    }
+    public fn JetStream jetStream() { return copy this.js; }
+    // The messages that came since the last time: subject, number in the batch, headers.
+    public fn DynamicArray<string> came() {
+        DynamicArray<string> all = DynamicArray.empty();
+        while (true) { match (this.notes.tryRecv()) { case Ok(value: s): { all.add(item: give s); } case Err(error: e): { break; } }; }
+        return give all;
+    }
+    ~Scene() { _ = this.client.publishText(subject: "stop", text: ""); }
+}
+
+fn PublishBatch batchOf(int32 count) {
+    PublishBatch b = PublishBatch.make();
+    int32 i = 1;
+    while (i <= count) { b.addText(subject: "s.${i}", text: "m${i}"); i = i + 1; }
+    return give b;
+}
+fn string outcome(ref JetStream js, const ref PublishBatch batch) {
+    return match (js.publishBatch(batch: batch)) {
+        case Ok(value: a): { uint64 f = a.firstSequence(); uint64 l = a.lastSequence(); := "${f}-${l} in ".concat(other: a.stream()); }
+        case Err(error: e): { int32 c = e.apiCode(); if (c != 0) { return "${c}"; } := e.message(); }
+    };
+}
+// How three messages fare.
+fn string three(const ref string script) {
+    Scene s = Scene.make(script: script, hold: 0, full: 0);
+    JetStream js = s.jetStream();
+    PublishBatch b = batchOf(count: 3);
+    return outcome(js: js, batch: b);
+}
+
+// What is wrong with a batch is said before anything is sent.
+fn int32 checked() {
+    int32 failed = 0;
+    Scene s = Scene.make(script: "yes ok", hold: 0, full: 0);
+    JetStream js = s.jetStream();
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    PublishBatch b = PublishBatch.make();
+    failed = failed + same(got: outcome(js: js, batch: b), want: "a batch without messages cannot be published", what: "an empty batch");
+    b = batchOf(count: 2); b.addText(subject: "s.*", text: "");
+    failed = failed + check(ok: outcome(js: js, batch: b).contains(substring: "s.*"), what: "no subject to publish to");
+    Headers other = Headers.empty();
+    _ = other.add(name: "Nats-Batch-Commit", value: "1");
+    b = batchOf(count: 1); b.addWith(subject: "a", headers: other, options: plain, data: "".bytes());
+    failed = failed + same(got: outcome(js: js, batch: b), want: "message 2 of the batch, to a, has a batch's header already", what: "a batch's header of the caller's");
+    PublishOptions last = PublishOptions.make();
+    last.setExpectedLastSequence(sequence: 4ui64);
+    b = batchOf(count: 1); b.addWith(subject: "a", headers: none, options: last, data: "".bytes());
+    failed = failed + same(got: outcome(js: js, batch: b), want: "message 2 of the batch, to a, expects the stream's last sequence, which only the first of a batch may", what: "a last sequence expected later than first");
+    PublishOptions id = PublishOptions.make();
+    _ = id.setExpectedLastId(id: "x");
+    b = PublishBatch.make(); b.addWith(subject: "a", headers: none, options: id, data: "".bytes());
+    failed = failed + same(got: outcome(js: js, batch: b), want: "message 1 of the batch, to a, expects the last message's id, which none of a batch may", what: "a last id expected");
+    PublishOptions own = PublishOptions.make();
+    own.setExpectedLastSubjectSequence(sequence: 4ui64);
+    b = PublishBatch.make(); b.addWith(subject: "a", headers: none, options: own, data: "".bytes()); b.addText(subject: "b", text: ""); b.addWith(subject: "a", headers: none, options: own, data: "".bytes());
+    failed = failed + same(got: outcome(js: js, batch: b), want: "message 3 of the batch, to a, expects its subject's last sequence, and one before it in the batch is to that subject", what: "a subject's sequence that the batch itself changes");
+    PublishOptions once = PublishOptions.make();
+    _ = once.setId(id: "x");
+    b = PublishBatch.make(); b.addWith(subject: "a", headers: none, options: once, data: "".bytes()); b.addWith(subject: "b", headers: none, options: once, data: "".bytes());
+    failed = failed + same(got: outcome(js: js, batch: b), want: "message 2 of the batch, to b, has the id of one before it in the batch", what: "an id twice");
+    DynamicArray<uint8> large = DynamicArray.empty();
+    while (large.length() < 2999980) { large.add(item: 120ui8); }
+    b = batchOf(count: 2); b.add(subject: "a", data: large.view());
+    failed = failed + check(ok: outcome(js: js, batch: b).contains(substring: "the server takes at most 3000000"), what: "one that is too large only with a batch's headers");
+    sleep(d: ms(n: 20i64));
+    failed = failed + check(ok: s.came().length() == 0, what: "and none of it was sent");
+    return failed;
+}
+
+fn int32 asking() {
+    int32 failed = 0;
+    failed = failed + same(got: three(script: "yes ok ok ack"), want: "11-13 in S", what: "a batch");
+    failed = failed + same(got: three(script: "e10175 ok ok ack"), want: "11-13 in S", what: "a server that misses the number first");
+    failed = failed + same(got: three(script: "503 503 yes ok ok ack"), want: "11-13 in S", what: "a stream that has no leader for a moment");
+    // The rest of each script would do, if anything more were sent.
+    DynamicArray<string> answers = words(text: "e10060 e10174 e10199 503,503,503 - text kept@S ok", separator: " ");
+    DynamicArray<string> wants = words(text: "messages are kept in batches from nats-server 2.12 on, and this one is older|10174|10199|no responders are available for the request|timed out|the answer is not JSON|the answer to a batch is not a stream's|the answer to a batch is not a stream's", separator: "|");
+    isize i = 0;
+    while (i < answers.length()) {
+        Scene s = Scene.make(script: answers[i].replace(old: ",", with: " ").concat(other: " ok ok ack"), hold: 0, full: 0);
+        JetStream js = s.jetStream();
+        PublishBatch b = batchOf(count: 3);
+        string got = outcome(js: js, batch: b);
+        failed = failed + check(ok: got.startsWith(prefix: wants[i]), what: "asked first, told ".concat(other: answers[i]).concat(other: ": ").concat(other: got));
+        sleep(d: ms(n: 10i64));
+        isize most = words(text: answers[i], separator: ",").length();
+        failed = failed + check(ok: s.came().length() == most, what: "and nothing sent after ".concat(other: answers[i]));
+        i = i + 1;
+    }
+    return failed;
+}
+
+fn int32 onTheWire() {
+    int32 failed = 0;
+    Scene s = Scene.make(script: "yes ok ack yes ack", hold: 0, full: 0);
+    JetStream js = s.jetStream();
+    Headers own = Headers.empty();
+    _ = own.add(name: "X", value: "y");
+    PublishOptions options = PublishOptions.make();
+    options.setExpectedLastSequence(sequence: 4ui64);
+    PublishBatch b = PublishBatch.make();
+    b.addWith(subject: "a", headers: own, options: options, data: "".bytes());
+    b.addText(subject: "b", text: "");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "11-12 in S", what: "two messages");
+    DynamicArray<string> came = s.came();
+    failed = failed + check(ok: came.length() == 3, what: "the asking and two messages");
+    if (came.length() == 3) {
+        failed = failed + same(got: copy came[0], want: "a 2 Nats-Expected-Stream: -", what: "asked as one that no server keeps");
+        failed = failed + same(got: copy came[1], want: "a 1 X: y Nats-Expected-Last-Sequence: 4", what: "the first");
+        failed = failed + same(got: copy came[2], want: "b 2 Nats-Batch-Commit: 1", what: "the last ends it");
+    }
+    b = batchOf(count: 1);
+    failed = failed + same(got: outcome(js: js, batch: b), want: "11-11 in S", what: "one message");
+    came = s.came();
+    // The first number would begin a batch, on a server that takes them.
+    failed = failed + check(ok: came.length() == 2 && came[0] == "s.1 2 Nats-Expected-Stream: -" && came[1] == "s.1 1 Nats-Batch-Commit: 1", what: "is not asked for as the first of a batch");
+    return failed;
+}
+
+fn int32 causes() {
+    int32 failed = 0;
+    failed = failed + same(got: three(script: "yes e10054 e10176"), want: "10054", what: "the cause, not what follows from it");
+    failed = failed + same(got: three(script: "yes ok e10054 e10176"), want: "10054", what: "a cause in the middle");
+    failed = failed + same(got: three(script: "yes ok 503 e10176"), want: "no responders are available for the request", what: "a message no stream takes");
+    failed = failed + same(got: three(script: "yes ok e10176@T e10176"), want: "message 2 of the batch, to s.2, is for the stream T, and the first for S: a batch is for one stream", what: "a message for another stream");
+    failed = failed + same(got: three(script: "yes ok late10174@T e10176"), want: "message 2 of the batch, to s.2, is for the stream T, and the first for S: a batch is for one stream", what: "whose answer comes last");
+    failed = failed + same(got: three(script: "yes ok ok e10176@T"), want: "message 3 of the batch, to s.3, is for the stream T, and the first for S: a batch is for one stream", what: "the last for another stream");
+    failed = failed + same(got: three(script: "yes ok kept@T e10176"), want: "message 2 of the batch, to s.2, was kept alone, by the stream T", what: "a stream that knows no batches, beside one that does");
+    failed = failed + same(got: three(script: "yes ok ok e10176"), want: "10176", what: "a refusal without a cause");
+    failed = failed + same(got: three(script: "yes ok ok e10071"), want: "10071", what: "a conflict");
+    failed = failed + same(got: three(script: "yes ok ok -"), want: "timed out", what: "an end without an answer");
+    failed = failed + same(got: three(script: "yes e10054 -"), want: "10054", what: "without an answer, but one was refused");
+    failed = failed + same(got: three(script: "yes - - ack"), want: "11-13 in S", what: "answers that were lost do not matter when the last is there");
+    failed = failed + same(got: three(script: "yes ok cut"), want: "timed out", what: "a connection lost in the middle");
+    failed = failed + same(got: three(script: "yes ok ok ackof@X"), want: "the answer to a batch is not a stream's", what: "an acknowledgement of something else");
+    failed = failed + same(got: three(script: "yes ok ok short"), want: "the answer to a batch is not a stream's", what: "one of fewer messages");
+    failed = failed + same(got: three(script: "yes ok ok ok"), want: "the answer to a batch is not a stream's", what: "an end that is taken as any other message");
+    return failed;
+}
+
+// No more is on its way than may be, and a refusal ends it there.
+fn int32 window() {
+    int32 failed = 0;
+    {
+        Scene s = Scene.make(script: "yes ok", hold: 1, full: 0);
+        JetStream js = s.jetStream();
+        PublishBatch b = batchOf(count: 700);
+        string got = outcome(js: js, batch: b);
+        int64 most = 0i64;
+        foreach (string n in s.came()) { if (n.startsWith(prefix: "held ")) { int64 k = numberIn(s: n); if (k > most) { most = k; } } }
+        failed = failed + check(ok: most == 500i64, what: "messages without an answer: ${most}");
+    }
+    {
+        Scene s = Scene.make(script: "yes ok", hold: 1, full: 0);
+        JetStream js = s.jetStream();
+        DynamicArray<uint8> large = DynamicArray.empty();
+        while (large.length() < 2000000) { large.add(item: 120ui8); }
+        PublishBatch b = PublishBatch.make();
+        int32 i = 0;
+        while (i < 9) { b.add(subject: "a", data: large.view()); i = i + 1; }
+        string got = outcome(js: js, batch: b);
+        int64 most = 0i64;
+        foreach (string n in s.came()) { if (n.startsWith(prefix: "held ")) { int64 k = numberIn(s: n); if (k > most) { most = k; } } }
+        failed = failed + check(ok: most == 5i64, what: "8 MiB without an answer, and the last: ${most} messages of 2 MB");
+    }
+    {
+        Scene s = Scene.make(script: "yes ok e10054 e10176", hold: 0, full: 0);
+        JetStream js = s.jetStream();
+        PublishBatch b = batchOf(count: 1000);
+        failed = failed + same(got: outcome(js: js, batch: b), want: "10054", what: "a refusal while there is more to send");
+        sleep(d: ms(n: 10i64));
+        bool ended = false;
+        foreach (string n in s.came()) { if (n.contains(substring: "Nats-Batch-Commit")) { ended = true; } }
+        failed = failed + check(ok: !ended, what: "and the batch is not ended");
+    }
+    return failed;
+}
+
+// ---- Keys ----
+
+fn string revisions(Result<DynamicArray<uint64>, NatsError> r) {
+    string all = "";
+    match (r) {
+        case Ok(value: x): { foreach (uint64 n in x) { all = all.concat(other: "${n} "); } }
+        case Err(error: e): { int32 c = e.apiCode(); if (c != 0) { all = "${c}"; } else { all = e.message(); } }
+    };
+    return give all;
+}
+fn KeyChanges twoNew() {
+    KeyChanges c = KeyChanges.make();
+    c.create(key: "k1", value: "".bytes()); c.putText(key: "x", text: ""); c.create(key: "k2", value: "".bytes());
+    return give c;
+}
+
+fn int32 commits() {
+    int32 failed = 0;
+    {
+        // Both keys were deleted.
+        Scene s = Scene.make(script: "yes ok ok e10071 yes ok ok ack", hold: 0, full: 0);
+        Bucket b = must(r: Bucket.open(js: s.jetStream(), bucket: "b"));
+        KeyChanges c = twoNew();
+        failed = failed + same(got: revisions(r: b.commit(changes: c)), want: "11 12 13 ", what: "keys made over their deletions");
+        DynamicArray<string> came = s.came();
+        failed = failed + check(ok: came.length() == 8, what: "tried twice");
+        if (came.length() == 8) {
+            failed = failed + same(got: copy came[1], want: "$KV.b.k1 1 Nats-Expected-Last-Subject-Sequence: 0", what: "first as new");
+            failed = failed + same(got: copy came[5], want: "$KV.b.k1 1 Nats-Expected-Last-Subject-Sequence: 7", what: "then after its deletion");
+            failed = failed + same(got: copy came[6], want: "$KV.b.x 2", what: "one that is put as it was");
+        }
+    }
+    {
+        // The second has a value.
+        Scene s = Scene.make(script: "yes ok ok e10071 yes ok ok ack", hold: 0, full: 2);
+        Bucket b = must(r: Bucket.open(js: s.jetStream(), bucket: "b"));
+        KeyChanges c = twoNew();
+        failed = failed + same(got: revisions(r: b.commit(changes: c)), want: "10071", what: "a key that has a value is not made");
+        failed = failed + check(ok: s.came().length() == 4, what: "and it is not tried again");
+    }
+    {
+        Scene s = Scene.make(script: "yes ok ok e10071 yes ok ok e10164", hold: 0, full: 0);
+        Bucket b = must(r: Bucket.open(js: s.jetStream(), bucket: "b"));
+        KeyChanges c = twoNew();
+        failed = failed + same(got: revisions(r: b.commit(changes: c)), want: "10164", what: "a second conflict is the answer");
+    }
+    {
+        Scene s = Scene.make(script: "yes ok", hold: 0, full: 0);
+        Bucket b = must(r: Bucket.open(js: s.jetStream(), bucket: "b"));
+        KeyChanges c = KeyChanges.make();
+        failed = failed + same(got: revisions(r: b.commit(changes: c)), want: "", what: "no changes");
+        c.putText(key: "a", text: ""); c.remove(key: "a");
+        failed = failed + same(got: revisions(r: b.commit(changes: c)), want: "the key \"a\" is changed twice: a commit changes each once", what: "a key twice");
+        c = KeyChanges.make(); c.putText(key: "a.*", text: "");
+        failed = failed + check(ok: revisions(r: b.commit(changes: c)).startsWith(prefix: "a key cannot be"), what: "no key");
+        c = KeyChanges.make(); c.purgeFor(key: "a", ttl: ms(n: 10i64));
+        failed = failed + same(got: revisions(r: b.commit(changes: c)), want: "a message's life is at least a second", what: "too short a life");
+        sleep(d: ms(n: 10i64));
+        failed = failed + check(ok: s.came().length() == 0, what: "and nothing was sent for any of them");
+    }
+    {
+        Scene s = Scene.make(script: "yes ok ok ok ack", hold: 0, full: 0);
+        Bucket b = must(r: Bucket.open(js: s.jetStream(), bucket: "b"));
+        KeyChanges c = KeyChanges.make();
+        c.update(key: "a", value: "".bytes(), revision: 3ui64); c.removeAt(key: "b", revision: 4ui64); c.purge(key: "c"); c.purgeFor(key: "d", ttl: Duration.fromSecs(s: 5i64));
+        failed = failed + same(got: revisions(r: b.commit(changes: c)), want: "11 12 13 14 ", what: "each kind of change");
+        DynamicArray<string> came = s.came();
+        failed = failed + check(ok: came.length() == 5, what: "each a message");
+        if (came.length() == 5) {
+            failed = failed + same(got: copy came[1], want: "$KV.b.a 1 Nats-Expected-Last-Subject-Sequence: 3", what: "an update");
+            failed = failed + same(got: copy came[2], want: "$KV.b.b 2 KV-Operation: DEL Nats-Expected-Last-Subject-Sequence: 4", what: "a deletion");
+            failed = failed + same(got: copy came[3], want: "$KV.b.c 3 KV-Operation: PURGE Nats-Rollup: sub", what: "a purge");
+            failed = failed + same(got: copy came[4], want: "$KV.b.d 4 KV-Operation: PURGE Nats-Rollup: sub Nats-TTL: 5s Nats-Batch-Commit: 1", what: "a purge for a time");
+        }
+    }
+    return failed;
+}

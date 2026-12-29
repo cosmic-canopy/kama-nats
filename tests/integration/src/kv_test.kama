@@ -1,7 +1,7 @@
 import { core::println, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::Connection, nats::Client, nats::NatsError, nats::Events, nats::EventKind, nats::Config,
          nats::jetstream::JetStream, nats::jetstream::Storage, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo,
-         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::BucketStatus, nats::kv::Entry, nats::kv::Operation, nats::kv::Watcher, nats::kv::WatchOptions, nats::kv::Change,
+         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::BucketStatus, nats::kv::Entry, nats::kv::Operation, nats::kv::Watcher, nats::kv::WatchOptions, nats::kv::Change, nats::kv::KeyChanges,
          check, same, ms, secs, Server, configFor, connectWith, connectTo, awaitEvent, versionAtLeast, must, JS_CONFIG };
 export { kvTests };
 
@@ -19,6 +19,7 @@ fn int32 kvTests() {
         failed = failed + manyKeys(js: js);
         failed = failed + whileWritten(js: js);
         if (versionAtLeast(minor: 11)) { failed = failed + brief(js: js); }
+        if (versionAtLeast(minor: 12)) { failed = failed + committing(js: js); failed = failed + moving(js: js); }
     }
     failed = failed + watchThroughRestart();
     failed = failed + watchCut();
@@ -412,6 +413,128 @@ fn int32 watchCut() {
     conn.close();
     return failed;
 }
+// ---- Several keys together ----
+
+fn string revisions(Result<DynamicArray<uint64>, NatsError> r) {
+    string all = "";
+    match (r) {
+        case Ok(value: x): { foreach (uint64 n in x) { all = all.concat(other: "${n} "); } }
+        case Err(error: e): { int32 c = e.apiCode(); if (e.isConflict()) { all = "conflict"; } else if (c != 0) { all = "${c}"; } else { all = e.message(); } }
+    };
+    return give all;
+}
+fn int32 committing(ref JetStream js) {
+    int32 failed = 0;
+    Bucket b = bucketOf(js: js, name: "user", history: 5);
+    KeyChanges changes = KeyChanges.make();
+    failed = failed + same(got: revisions(r: b.commit(changes: changes)), want: "", what: "no changes");
+    changes.putText(key: "city", text: "Paris");
+    changes.create(key: "zip", value: "75001".bytes());
+    failed = failed + same(got: revisions(r: b.commit(changes: changes)), want: "10174", what: "a bucket that was not made for it");
+    // It is changed as it is, with all that is in it.
+    uint64 before = must(r: b.putText(key: "old", text: "x"), what: "put");
+    BucketConfig open = inMemory(name: "user");
+    open.setHistory(values: 5); open.setMarkerTtl(ttl: secs(n: 60i64)); open.setAllowAtomicPublish(on: true);
+    b = must(r: Bucket.makeOrUpdate(js: copy js, config: copy open), what: "makeOrUpdate");
+    failed = failed + check(ok: must(r: b.status(), what: "status").stream().config().allowAtomicPublish(), what: "one that is there can be changed to it");
+    failed = failed + same(got: revisions(r: b.commit(changes: changes)), want: "2 3 ", what: "a value put and one made");
+    failed = failed + same(got: got(r: b.get(key: "city")), want: "2 Paris", what: "the one");
+    failed = failed + same(got: got(r: b.get(key: "zip")), want: "3 75001", what: "the other");
+    failed = failed + same(got: revisions(r: b.commit(changes: changes)), want: "conflict", what: "it is made only once");
+    failed = failed + same(got: got(r: b.get(key: "city")), want: "2 Paris", what: "and then the first is not put either");
+
+    KeyChanges all = KeyChanges.make();
+    all.update(key: "city", value: "Rome".bytes(), revision: 2ui64);
+    all.removeAt(key: "zip", revision: 3ui64);
+    all.purgeAt(key: "old", revision: before);
+    all.createFor(key: "lock", value: "me".bytes(), ttl: secs(n: 30i64));
+    all.remove(key: "never");
+    failed = failed + same(got: revisions(r: b.commit(changes: all)), want: "4 5 6 7 8 ", what: "every kind of change");
+    failed = failed + same(got: got(r: b.get(key: "city")), want: "4 Rome", what: "changed");
+    failed = failed + same(got: got(r: b.get(key: "zip")), want: "-", what: "deleted");
+    failed = failed + same(got: got(r: b.get(key: "old")), want: "-", what: "purged");
+    failed = failed + same(got: got(r: b.get(key: "lock")), want: "7 me", what: "made for a time");
+    failed = failed + check(ok: must(r: b.history(key: "zip"), what: "history").length() == 2 && must(r: b.history(key: "old"), what: "history").length() == 1, what: "a deletion leaves the history, a purge does not");
+
+    // Of deleted keys, one is made again and one is put; then one that has a value cannot be.
+    KeyChanges again = KeyChanges.make();
+    again.create(key: "zip", value: "00100".bytes()); again.create(key: "old", value: "new".bytes()); again.create(key: "first", value: "1".bytes());
+    failed = failed + same(got: revisions(r: b.commit(changes: again)), want: "9 10 11 ", what: "deleted keys made again");
+    Unit u = must(r: b.remove(key: "zip"), what: "remove");
+    failed = failed + same(got: revisions(r: b.commit(changes: again)), want: "conflict", what: "but not when one of them has a value");
+    failed = failed + same(got: got(r: b.get(key: "zip")), want: "-", what: "and then none is");
+    KeyChanges late = KeyChanges.make();
+    late.update(key: "zip", value: "x".bytes(), revision: 0ui64);
+    failed = failed + same(got: revisions(r: b.commit(changes: late)), want: "conflict", what: "an update does not go over a deletion");
+    // From the leader.
+    b.setReadFromLeader(on: true);
+    late = KeyChanges.make();
+    late.create(key: "zip", value: "x".bytes()); late.putText(key: "city", text: "Oslo");
+    failed = failed + same(got: revisions(r: b.commit(changes: late)), want: "13 14 ", what: "a deleted key made again, read from the leader");
+    u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "user"), what: "destroy");
+    return failed;
+}
+
+// Move an amount from one key to the other, back and forth, each time as it was read.
+fn void move(Bucket mine, int32 times, Sender<int32> done) {
+    DynamicArray<string> keys = DynamicArray.empty();
+    keys.add(item: "left"); keys.add(item: "right");
+    mine.setReadFromLeader(on: true);
+    int32 lost = 0;
+    int32 i = 0;
+    while (i < times) {
+        DynamicArray<Optional<Entry>> now = must(r: mine.getMany(keys: keys), what: "getMany");
+        int32 left = amountOf(o: now[0]);
+        int32 right = amountOf(o: now[1]);
+        int32 by = 1;
+        if (i % 2 == 0) { by = -2; }
+        left = left - by; right = right + by;
+        KeyChanges both = KeyChanges.make();
+        both.update(key: "left", value: "${left}".bytes(), revision: revisionOf(o: now[0]));
+        both.update(key: "right", value: "${right}".bytes(), revision: revisionOf(o: now[1]));
+        Result<DynamicArray<uint64>, NatsError> r = mine.commit(changes: both);
+        bool conflict = match (r) { case Ok(value: x): false; case Err(error: e): e.isConflict(); };
+        if (conflict) { lost = lost + 1; continue; }
+        DynamicArray<uint64> made = must(r: give r, what: "commit");
+        i = i + 1;
+    }
+    _ = done.send(item: lost);
+}
+fn uint64 revisionOf(const ref Optional<Entry> o) { return match (o) { case Some(value: e): e.revision(); case None: 0ui64; }; }
+fn int32 amountOf(const ref Optional<Entry> o) {
+    string t = match (o) { case Some(value: e): match (e.text()) { case Ok(value: x): give x; case Err(error: x): ""; }; case None: ""; };
+    int32 n = 0;
+    foreach (uint8 c in t) { if (c != 45ui8) { n = n * 10 + cast<int32>(c - 48ui8); } }
+    if (t.startsWith(prefix: "-")) { return -n; }
+    return n;
+}
+fn int32 moving(ref JetStream js) {
+    BucketConfig config = inMemory(name: "sums");
+    config.setAllowAtomicPublish(on: true);
+    Bucket b = must(r: Bucket.make(js: copy js, config: give config), what: "make");
+    KeyChanges begin = KeyChanges.make();
+    begin.create(key: "left", value: "500".bytes()); begin.create(key: "right", value: "500".bytes());
+    DynamicArray<uint64> made = must(r: b.commit(changes: begin), what: "commit");
+    Channel<int32> ch = Channel.bounded(capacity: 2);
+    Receiver<int32> done = ch.receiver();
+    int32 lost = 0;
+    {
+        Isolate one = spawn move(mine: copy b, times: 200, done: ch.sender());
+        Isolate two = spawn move(mine: copy b, times: 200, done: ch.sender());
+        lost = match (done.recv()) { case Some(value: n): n; case None: 0; };
+        int32 more = match (done.recv()) { case Some(value: n): n; case None: 0; };
+        lost = lost + more;
+    }
+    DynamicArray<string> keys = DynamicArray.empty();
+    keys.add(item: "left"); keys.add(item: "right");
+    DynamicArray<Optional<Entry>> now = must(r: b.getMany(keys: keys), what: "getMany");
+    int32 left = amountOf(o: now[0]);
+    int32 right = amountOf(o: now[1]);
+    int32 failed = check(ok: left + right == 1000 && left == 700, what: "two writers move amounts, were too late ${lost} times, and lose none: ${left} and ${right}");
+    Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "sums"), what: "destroy");
+    return failed;
+}
+
 fn void put(Bucket bucket, string text, Sender<uint64> done) {
     uint64 r = match (bucket.putText(key: "k", text: text)) { case Ok(value: n): n; case Err(error: e): 0ui64; };
     _ = done.send(item: r);
@@ -428,5 +551,15 @@ fn int32 inDomain() {
     uint64 r = must(r: b.putText(key: "k", text: "v"), what: "put in a domain");
     failed = failed + same(got: got(r: b.get(key: "k")), want: "1 v", what: "get in a domain");
     failed = failed + check(ok: must(r: b.keys(pattern: ""), what: "keys").length() == 1, what: "keys in a domain");
+    if (versionAtLeast(minor: 12)) {
+        BucketConfig open = inMemory(name: "d");
+        open.setAllowAtomicPublish(on: true);
+        b = must(r: Bucket.makeOrUpdate(js: copy js, config: give open), what: "makeOrUpdate");
+        KeyChanges two = KeyChanges.make();
+        two.update(key: "k", value: "w".bytes(), revision: 1ui64);
+        two.putText(key: "l", text: "x");
+        failed = failed + same(got: revisions(r: b.commit(changes: two)), want: "2 3 ", what: "a commit in a domain");
+        failed = failed + same(got: got(r: b.get(key: "k")), want: "2 w", what: "and what it made");
+    }
     return failed;
 }

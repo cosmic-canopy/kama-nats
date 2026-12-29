@@ -96,6 +96,8 @@ type enum NatsError implements Error, Sendable {
     // Whether JetStream refused a message because its stream, or its key, is not at the sequence it was to follow: somebody
     // else wrote first. (10071, and 10164 from a stream with replicas.)
     public const fn bool isConflict() { int32 c = this.apiCode(); return c == 10071 || c == 10164; }
+    // Whether JetStream refused a batch because it has a message with the id of one of the batch's already (10201).
+    public const fn bool isDuplicate() { return this.apiCode() == 10201; }
     // Whether JetStream has no such stream, consumer or message (10059, 10014, 10037).
     public const fn bool isNotFound() { int32 c = this.apiCode(); return c == 10059 || c == 10014 || c == 10037; }
 }

@@ -2,8 +2,9 @@ import { std::collections::ConstView, std::collections::DynamicArray, std::colle
          std::time::Duration, std::time::Timestamp, std::time::unixNow, nats::NatsError, nats::Headers, nats::Message,
          nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::Discard,
          nats::jetstream::ConsumerConfig, nats::jetstream::Deliver, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PublishOptions,
-         nats::jetstream::PubAck, nats::jetstream::StoredMessage, nats::jetstream::StoredMessages, nats::jetstream::AsOf, nats::jetstream::Purge, nats::wire::Deadline, nats::wire::Feed, nats::wire::Fed, nats::wire::checkBucket, nats::wire::plain };
-export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOptions, Change };
+         nats::jetstream::PubAck, nats::jetstream::StoredMessage, nats::jetstream::StoredMessages, nats::jetstream::AsOf, nats::jetstream::Purge, nats::jetstream::PublishBatch, nats::jetstream::BatchAck, nats::wire::Deadline, nats::wire::Feed, nats::wire::Fed, nats::wire::checkBucket, nats::wire::plain,
+         KeyChanges, markHeaders, changeOptions };
+export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOptions, Change, checkKey };
 
 // nats::kv — keys and values, kept in a JetStream stream: read and write them, change one only if nobody else has, look
 // at what a key was before, and watch keys change. (NATS's ADR-8, so every NATS client reads the same buckets.)
@@ -53,6 +54,9 @@ type resource BucketConfig implements Sendable, Copyable<This>(bare: give) {
     // Let a value have a life of its own (`Bucket.createFor`), and tell watchers of one that went by age, with a marker that
     // is kept this long. From nats-server 2.11.
     public fn void setMarkerTtl(Duration ttl) { this.config.setAllowMessageTtl(on: true); this.config.setMarkerTtl(ttl: ttl); }
+    // Let several keys be changed together (`Bucket.commit`). A bucket that is there is changed to it by `Bucket.makeOrUpdate`. From
+    // nats-server 2.12.
+    public fn void setAllowAtomicPublish(bool on) { this.config.setAllowAtomicPublish(on: on); }
     public fn void setStorage(Storage storage) { this.config.setStorage(storage: storage); }
     public fn void setReplicas(int32 count) { this.config.setReplicas(count: count); }
     public fn void setMaxValueSize(int32 bytes) { this.config.setMaxMessageSize(bytes: bytes); }
@@ -258,9 +262,8 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
     // The same for a value that goes away by itself after `ttl`, of whole seconds: a lock, a session. The bucket must be made
     // for it (`BucketConfig.setMarkerTtl`).
     public fn Result<uint64, NatsError> createFor(const ref string key, ConstView<uint8> value, Duration ttl) {
-        PublishOptions brief = PublishOptions.make();
-        Result<Unit, NatsError> set = brief.setTtl(ttl: ttl);
-        match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        Result<PublishOptions, NatsError> made = changeOptions(at: Optional::None, ttl: Optional::Some(value: ttl));
+        PublishOptions brief = match (give made) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
         return this.createAs(key: key, value: value, options: brief);
     }
     fn Result<uint64, NatsError> createAs(const ref string key, ConstView<uint8> value, const ref PublishOptions options) {
@@ -286,28 +289,19 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         return this.write(key: key, value: value, options: at);
     }
     // Delete a key. What it was before stays in its history.
-    public fn Result<Unit, NatsError> remove(const ref string key) { return this.mark(key: key, rollup: false, at: Optional::None, ttl: Optional::None); }
+    public fn Result<Unit, NatsError> remove(const ref string key) { return this.mark(key: key, what: Operation::Delete, at: Optional::None, ttl: Optional::None); }
     // Delete a key only when it is still at `revision`.
-    public fn Result<Unit, NatsError> removeAt(const ref string key, uint64 revision) { return this.mark(key: key, rollup: false, at: Optional::Some(value: revision), ttl: Optional::None); }
+    public fn Result<Unit, NatsError> removeAt(const ref string key, uint64 revision) { return this.mark(key: key, what: Operation::Delete, at: Optional::Some(value: revision), ttl: Optional::None); }
     // Delete a key and all it was before, but for a marker that says so.
-    public fn Result<Unit, NatsError> purge(const ref string key) { return this.mark(key: key, rollup: true, at: Optional::None, ttl: Optional::None); }
-    public fn Result<Unit, NatsError> purgeAt(const ref string key, uint64 revision) { return this.mark(key: key, rollup: true, at: Optional::Some(value: revision), ttl: Optional::None); }
+    public fn Result<Unit, NatsError> purge(const ref string key) { return this.mark(key: key, what: Operation::Purge, at: Optional::None, ttl: Optional::None); }
+    public fn Result<Unit, NatsError> purgeAt(const ref string key, uint64 revision) { return this.mark(key: key, what: Operation::Purge, at: Optional::Some(value: revision), ttl: Optional::None); }
     // The same, and the marker goes too after `ttl` (`BucketConfig.setMarkerTtl`).
-    public fn Result<Unit, NatsError> purgeFor(const ref string key, Duration ttl) { return this.mark(key: key, rollup: true, at: Optional::None, ttl: Optional::Some(value: ttl)); }
+    public fn Result<Unit, NatsError> purgeFor(const ref string key, Duration ttl) { return this.mark(key: key, what: Operation::Purge, at: Optional::None, ttl: Optional::Some(value: ttl)); }
 
-    fn Result<Unit, NatsError> mark(const ref string key, bool rollup, Optional<uint64> at, Optional<Duration> ttl) {
-        PublishOptions options = PublishOptions.make();
-        match (at) { case Some(value: r): { options.setExpectedLastSubjectSequence(sequence: r); } case None: { } };
-        match (ttl) {
-            case Some(value: t): {
-                Result<Unit, NatsError> set = options.setTtl(ttl: t);
-                match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
-            }
-            case None: { }
-        };
-        Headers h = Headers.empty();
-        if (rollup) { _ = h.set(name: "KV-Operation", value: "PURGE"); _ = h.set(name: "Nats-Rollup", value: "sub"); }
-        else { _ = h.set(name: "KV-Operation", value: "DEL"); }
+    fn Result<Unit, NatsError> mark(const ref string key, Operation what, Optional<uint64> at, Optional<Duration> ttl) {
+        Result<PublishOptions, NatsError> made = changeOptions(at: at, ttl: ttl);
+        PublishOptions options = match (give made) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
+        Headers h = markHeaders(what: what);
         DynamicArray<uint8> nothing = DynamicArray.empty();
         Result<uint64, NatsError> sent = this.send(key: key, headers: h, value: nothing.view(), options: options);
         return match (give sent) { case Ok(value: r): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
@@ -325,6 +319,38 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
 
     // ---- Many keys ----
 
+    // Change several keys together: all of them, or none. The answer is the revision of each, in the order they were added. An
+    // error whose `isConflict` is true says that one of them was not at the revision it was to be at, or has a value and was only
+    // to be made: read them again, and see. After `Timeout`, or `Closed`, all may have been changed, or none.
+    //
+    // Those who read may still see one key as it is now and another as it was: see `getMany`.
+    public fn Result<DynamicArray<uint64>, NatsError> commit(const ref KeyChanges changes) {
+        if (changes.count() == 0) { return Result::Ok(value: DynamicArray.empty()); }
+        Map<string, uint64> markers = Map.empty();
+        Result<DynamicArray<uint64>, NatsError> done = this.commitOver(changes: changes, markers: markers);
+        DynamicArray<string> fresh = changes.fresh();
+        bool taken = match (done) { case Ok(value: r): false; case Err(error: e): e.isConflict(); };
+        if (!taken || fresh.length() == 0) { return give done; }
+        // Deleted keys have markers, and may be made again after them. One that has a value may not.
+        Result<DynamicArray<Optional<Entry>>, NatsError> got = this.lastOf(keys: fresh);
+        DynamicArray<Optional<Entry>> last = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        foreach (const ref Optional<Entry> o in last) {
+            match (o) { case Some(value: e): { if (e.operation() == Operation::Put) { return give done; } markers.put(key: copy e.key(), value: e.revision()); } case None: { } };
+        }
+        if (markers.length() == 0) { return give done; }
+        return this.commitOver(changes: changes, markers: markers);
+    }
+    fn Result<DynamicArray<uint64>, NatsError> commitOver(const ref KeyChanges changes, const ref Map<string, uint64> markers) {
+        Result<PublishBatch, NatsError> made = changes.batch(root: this.writeRoot, markers: markers);
+        PublishBatch batch = match (give made) { case Ok(value: b): give b; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<BatchAck, NatsError> kept = this.js.publishBatch(batch: batch);
+        BatchAck ack = match (give kept) { case Ok(value: a): give a; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<uint64> revisions = DynamicArray.empty();
+        uint64 r = ack.firstSequence();
+        while (r <= ack.lastSequence()) { revisions.add(item: r); r = r + 1ui64; }
+        return Result::Ok(value: give revisions);
+    }
+
     // The values of many keys, as `get` has them: one for each key asked, in that order, and None for a key that has none. It takes
     // one request for every 1,024 keys, and one more for every 8 MiB of values. The keys are read at once but not at one moment:
     // of two that change together, one may be new and the other old. From nats-server 2.11.
@@ -332,6 +358,18 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
     // After `setReadFromLeader(on: true)`, and for a bucket that does not allow another, it takes a request for each key,
     // with 64 of them on their way at a time.
     public fn Result<DynamicArray<Optional<Entry>>, NatsError> getMany(const ref DynamicArray<string> keys) {
+        Result<DynamicArray<Optional<Entry>>, NatsError> got = this.lastOf(keys: keys);
+        DynamicArray<Optional<Entry>> all = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        isize i = 0;
+        while (i < all.length()) {
+            bool gone = match (all[i]) { case Some(value: e): e.operation() != Operation::Put; case None: false; };
+            if (gone) { all[i] = Optional::None; }
+            i = i + 1;
+        }
+        return Result::Ok(value: give all);
+    }
+    // The last of each key, a deletion included.
+    fn Result<DynamicArray<Optional<Entry>>, NatsError> lastOf(const ref DynamicArray<string> keys) {
         DynamicArray<Optional<Entry>> all = DynamicArray.empty();
         Map<string, isize> places = Map.empty();
         DynamicArray<string> subjects = DynamicArray.empty();
@@ -373,8 +411,6 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         }
         isize i = 0;
         while (i < all.length()) {
-            bool gone = match (all[i]) { case Some(value: e): e.operation() != Operation::Put; case None: false; };
-            if (gone) { all[i] = Optional::None; }
             // One that was asked for again.
             isize first = places.getRef(key: keys[i]);
             if (first != i) { all[i] = copy all[first]; }

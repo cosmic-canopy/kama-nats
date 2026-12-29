@@ -2,7 +2,7 @@ import { std::collections::ConstView, std::collections::Deque, std::collections:
          std::time::Timestamp, std::time::TimeError, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::PendingReply, nats::Nuid,
          nats::readHeaders, nats::checkPattern, nats::checkSubject,
          nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::Deadline, nats::wire::checkName, nats::wire::isStatus, nats::wire::statusFailure, nats::wire::NO_MESSAGE, nats::wire::STREAM_GONE, nats::wire::CONSUMER_GONE,
-         StreamConfig, StreamInfo, ConsumerConfig, ConsumerInfo, AckPolicy, Deliver, Consumer, OrderedMessages, PubAck, PublishOptions, PendingAck, StoredMessages, MessageRange, AsOf };
+         StreamConfig, StreamInfo, ConsumerConfig, ConsumerInfo, AckPolicy, Deliver, Consumer, OrderedMessages, PubAck, PublishOptions, PendingAck, joined, PublishBatch, BatchAck, sendBatch, StoredMessages, MessageRange, AsOf };
 export { JetStream, StoredMessage, AccountInfo, Purge, wholeNumber };
 
 // How many requests for the last message of a subject are on their way at once (`lastOfEach`).
@@ -79,17 +79,21 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
     // Publish, and go on: `PendingAck.wait` has the stream's answer, later. This is how one isolate publishes fast: send some
     // hundreds, then wait for each. It is tried once.
     public fn Result<PendingAck, NatsError> startPublish(const ref string subject, const ref Headers headers, const ref PublishOptions options, ConstView<uint8> data) {
-        Headers all = copy headers;
-        isize n = options.headers().length();
-        isize i = 0;
-        while (i < n) {
-            Result<Unit, NatsError> set = all.set(name: copy options.headers().nameAt(index: i), value: copy options.headers().valueAt(index: i));
-            match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
-            i = i + 1;
-        }
+        Headers all = joined(headers: headers, options: options);
         Result<PendingReply, NatsError> sent = this.nc.startRequest(subject: subject, headers: all, data: data);
         return match (give sent) { case Ok(value: r): Result::Ok(value: PendingAck.of(reply: give r)); case Err(error: e): Result::Err(error: give e); };
     }
+
+    // Publish messages that are kept together or not at all, and wait until a stream has. An error whose `isConflict` is true says
+    // that the stream, or a subject, was not where one of them expected it.
+    //
+    // When the stream refuses it (`Api`), or it could not be sent, none of the batch is kept. After `Timeout`, or `Closed`, all of it
+    // may be, or none. If every message has an id (`PublishOptions.setId`) that is in no other batch, it can be published again
+    // safely: an error whose `isDuplicate` is true then says that it was kept the first time.
+    //
+    // The stream is asked first whether it takes batches, which costs a round trip: a server before 2.12 would keep the messages
+    // one by one. Then they are sent, and nats-server 2.12 gives them 10 s for that.
+    public fn Result<BatchAck, NatsError> publishBatch(const ref PublishBatch batch) { return sendBatch(nc: this.nc, span: this.span, batch: batch); }
 
     // ---- Streams ----
 
@@ -280,7 +284,7 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
         }
         return Result::Ok(value: give all);
     }
-    friend nats::kv::Bucket::getMany[lastOfEach];
+    friend nats::kv::Bucket::lastOf[lastOfEach];
     // Delete one message. With `erase` its bytes are overwritten on disk, which takes longer.
     public fn Result<Unit, NatsError> deleteMessage(const ref string stream, uint64 sequence, bool erase) {
         Optional<NatsError> wrong = checkName(what: "a stream", name: stream);

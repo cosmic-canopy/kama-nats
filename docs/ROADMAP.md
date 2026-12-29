@@ -1,75 +1,34 @@
 # Roadmap
 
 Where this is, 2026-12-29: 0.1.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, on kama
-v0.9.1331 (the floor and CI's pin). On `main` since, and in no release yet: requests with many answers, and stored messages and
-keys read many at a time. What each does is in [README.md](../README.md); this file has what comes next, and why things are as
-they are.
+v0.9.1331 (the floor and CI's pin). On `main` since, and in no release yet: requests with many answers, stored messages and keys
+read many at a time, and messages and changes to keys that are kept together or not at all. What each does is in
+[README.md](../README.md); this file has what comes next, and why things are as they are.
 
-The tag `v0.1.0` is the commit that is published. The owner has the registry publish it, from a machine that has
-`../kama-registry`; <https://registry.kama-lang.org/@kama/nats/index.json> tells whether that has been done.
+The registry has 0.1.0, made from the tag `v0.1.0`: <https://registry.kama-lang.org/@kama/nats/index.json>.
 
-On macOS arm64 everything passed on that day: the unit tests, all 104 live runs (thirteen groups, nats-server 2.11, 2.12, 2.14
-and 2.15, debug and release), the README's programs and the examples. The unit tests, and the check the registry makes of a
-package, passed with kama's newest build too (`0.9.1331+gb668f5aa`).
+On macOS arm64 everything passed on that day: the unit tests, all 120 live runs (fifteen groups, nats-server 2.11, 2.12, 2.14
+and 2.15, debug and release), the README's programs and the examples.
 
-CI on `776cf36`, the last commit with code: Linux and all four servers passed. The macOS job never ran, as GitHub had no machine
-free, so the run says failure. It runs again with the next push: look at it then.
+**The next kama will not build 0.1.0**: what a copy constructor copies from is read-only there (its KR-677), and `Config`'s calls `fork` on
+the credentials and on the dialer, which was not a `const fn`. On `main` it is, and the unit tests pass on the floor and on kama's
+`dev` branch (`0.9.1390+g68ad78c1`). So the next version of this package should be out before kama's is.
+
+CI on `776cf36`: Linux and all four servers passed. The macOS job never ran, as GitHub had no machine free, so the run says failure.
+What CI says of the commits after it is in its runs.
 
 ## Next, in the order their use suggests
 
 | | what | notes |
 |---|---|---|
-| 1 | Atomic batch publish | ADR-50, server 2.12. Fast ingest, the other half of that ADR (server 2.14), is a protocol of its own and not part of this |
-| 2 | Priority groups and pinned consumers | ADR-42, server 2.11 |
-| 3 | KV buckets that mirror or source others | |
-| 4 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
-| 5 | Windows | nothing here is known to stand in the way, and nothing has been tried |
-
-### The first of them: where it starts
-
-Read on 2026-12-29: ADR-50 (revision 11), orbit.go's `jetstreamext/publishbatch.go` (nats.go v1.56.0 has the stream's
-setting, `AllowAtomicPublish`, and no publisher), and `jetstream_batching.go` and `stream.go` in nats-server. Then all four servers were asked, on streams in memory with one replica.
-
-Each message carries `Nats-Batch-Id` (64 characters at most) and `Nats-Batch-Sequence` (from 1), and the last one `Nats-Batch-Commit: 1`.
-Until then nothing is in the stream. The stream needs `allow_atomic`, which `StreamConfig` has no method for yet. What the servers do:
-
-- **2.11 knows none of this and stores every message by itself**, with an ordinary acknowledgement: no error, and nothing atomic. It
-  also ignores `allow_atomic` in a configuration, and `Nats-Required-Api-Level`. Waiting for the first answer, as orbit.go does, is too
-  late: that message is stored by then. A message with a batch id, *no* sequence, and `Nats-Expected-Stream: -` tells them apart, and none
-  of the servers stores it: 10060 is 2.11, 10174 a stream without `allow_atomic`, 10175 one that can.
-- An answer to a message before the last has no bytes. The last gets the acknowledgement, with `batch`, `count`, and the sequence of
-  the last message; the others are right before it.
-- **10176 (incomplete) says that nothing was stored, but not why**, and comes for every message after the cause. The cause is told only to the
-  message it is about, if that asked for an answer: 10054 when it is too large for the stream, a 503 when no stream has its subject,
-  and 10176 from another stream that takes batches. Past 1,000 messages it is 10199, for that one and all that follow.
-- **A commit whose answer was lost cannot be asked for again**: 10176 too, whether it was stored or not. With an id on every message
-  (`Nats-Msg-Id`) the whole batch can be sent again under a new batch id: 10201 then says that it was stored. The same id twice within
-  one batch is 10201 as well, so that has to be ruled out before.
-- **On 2.12 a batch lives 10 s from its beginning**, whatever comes meanwhile; from 2.14 on, 10 s from its last message.
-- 50 batches at once for a stream. The 51st is refused with 10210, on 2.12 with 10176.
-- Expectations are checked at the commit, against the stream as it was before the batch, and one that fails refuses all of it (10071).
-  `Nats-Expected-Last-Subject-Sequence` works on each message, but not for a subject that an earlier one of the batch writes (10164).
-  `Nats-Expected-Last-Sequence` works on the first message only (10071), `Nats-Expected-Last-Msg-Id` on none (10177).
-- `Nats-Batch-Commit: eob` commits without a message of its own from 2.14 on; 2.12 answers 10200.
-- A batch belongs to the stream and not to the connection: begun on one, it was ended on another.
-- In a bucket's stream it works for puts, deletes and purges, each expecting its key's revision.
-
-Not asked yet: a cluster whose leader changes in the middle of a batch, and a commit while a server is stopped.
-
-**To be decided**, with what seems right now:
-
-- *Whether messages go out as they are added, or all at the commit.* At the commit: a batch is 1,000 messages at most, 2.12's 10 s
-  cannot run out while the caller thinks, a batch that is dropped has cost the server nothing, and what is wrong is found before anything is
-  sent.
-- *Whether to ask first if the stream can.* Yes, with the message above, once for each batch: a round trip is little for "all or nothing"
-  being true.
-- *Whether a commit without an answer is tried again.* Not by itself, as for `publish`. If every message has an id, sending the batch again could
-  say "stored already" in place of 10201.
-- *Whether a bucket gets it*: several keys changed together, each at the revision it was read at, is what the ADR was written for. The bucket
-  must be made for it, and those that exist are not.
+| 1 | Priority groups and pinned consumers | ADR-42, server 2.11 |
+| 2 | KV buckets that mirror or source others | |
+| 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
+| 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
-for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read.
+for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
+(server 2.14): it is a protocol of its own.
 
 ## Decisions
 
@@ -152,6 +111,34 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   - *More than 1,024 subjects are an error* (413), whatever the page's size: the server counts all that match.
 - **Such a request goes to `DIRECT.GET.<stream>`**, as the protocol has it. A user who may only use `DIRECT.GET.<stream>.<subject>` can
   read single messages, and gets no answer to this.
+- **A batch is gathered first, and sent whole when it is published** (ADR-50; nats.go has the stream's setting and no publisher,
+  orbit.go sends each message as it is added). One that was begun holds one of the 50 places a stream has for them, and 2.12 ends
+  it 10 s after its beginning, whatever comes meanwhile: here that time does not run while the caller thinks. What is wrong with a
+  message is found before any is sent, a batch that is dropped has cost the server nothing, and one that failed can be published
+  again as it is.
+- **The stream is asked first whether it takes the batch**, once for each. nats-server 2.11 knows nothing of batches, and stores
+  every message of one by itself without an error; waiting for the first answer, as orbit.go does, is too late, for that message
+  is stored by then. So a message is sent that no server stores: it has the batch's id, expects the stream `-`, and is in the
+  middle of a batch that nobody began. 10060 is a server that is too old, 10174 a stream that takes no batches, and 10176 (or
+  10175) is yes. Its sequence is the batch's length, and 10199 says that this is too long: how many a server takes is a setting of
+  its own, 1,000 unless it is changed, so nothing here knows it.
+- **Every message of a batch asks for an answer**, for 10176, all that the last one gets, says that nothing was stored and not
+  why. The cause is told only to the message that it is about: so the first one refused is the error. After a 10176 it is waited
+  for, up to 1 s, as another stream's answer may come later than the refusal it is the cause of. 500 messages or 8 MiB are without
+  an answer at most.
+- **A batch without an answer is not published again by itself**, like a single message. Its id is no help: asked again, the
+  server says 10176 whether it was stored or not. The caller can publish it again when every message has an id, and `isDuplicate`
+  (10201) says that one of them is there already. That stays an error, for it may have been another batch's.
+- **What else four servers were seen to do with batches**, 2.12 to 2.15, 2.11 having none:
+  - A batch belongs to the stream and not to the connection: begun on one, it was ended on another.
+  - From 2.14 on it lives 10 s from its last message. The 51st at once is refused with 10210, on 2.12 with 10176.
+  - What messages expect is held against the stream as it was before the batch, and when one is wrong all are refused (10071). A
+    subject's last sequence may be expected by any message but one whose subject was written earlier in the batch (10164), the
+    stream's by the first alone, the last message's id by none (10177). What can be seen beforehand is refused here, by the name
+    of the message.
+  - `Nats-Batch-Commit: eob` ends a batch without a message of its own from 2.14 on; 2.12 answers 10200, so it is not used.
+  - *In a cluster of three, whose leader was killed or frozen again and again under four writers*, each batch was there whole or
+    not at all, some 26,000 of them; every one that was acknowledged was there, and none that was refused.
 - **Configurations keep what they do not know.** A stream's configuration read from a newer server and written back loses
   nothing, and `setField` reaches a setting this client has no name for.
 
@@ -163,6 +150,13 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   answers for each key asked, in that order, so a key that has no value is seen.
 - **After `setReadFromLeader`, `getMany` asks for each key by itself**, 64 at a time, for only single messages can be had from the
   leader. Whoever set it wants to read their own writes, and a replica that is behind would quietly not give them.
+- **`commit` changes a key once.** Changed twice, the second change could not expect a revision: the first has none before it is
+  stored.
+- **A `create` in a commit goes over a deleted key**, as it does alone. It expects that there is nothing; when that is refused,
+  the keys that are to be made are looked at once, and if only deletions are in the way, all is sent once more, expecting those. A
+  value in the way is the conflict it was.
+- **The revisions a commit answers come from its acknowledgement**: the messages of a batch follow one another in the stream, so
+  the last one's place gives the others.
 - **`entries` reads through an ordered consumer**, as `keys` does, not in batches: a pattern may match more than 1,024 keys, and nobody
   can know before.
 
@@ -223,9 +217,9 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   nkey vectors are OpenSSL's. The driver runs against a server that is played on loopback, slow or odd as no real one is
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
   worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
-- `tools/test-integration.sh`: thirteen groups against four server versions, debug and release. They kill and restart
-  servers under load, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, and
-  let credentials expire and be renewed.
+- `tools/test-integration.sh`: fifteen groups against four server versions, debug and release. They kill and restart
+  servers under load, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
+  freeze it under those who publish batches and then read back what was kept, and let credentials expire and be renewed.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
   metadata, and the streams' configurations compared. They are the same.
 - Once, by hand, on 2026-12-29, with the same CLI: `nats micro list`, `ping`, `info`, `request` and `stats` against a service of this

@@ -1,11 +1,11 @@
 import { std::collections::ConstView, std::collections::Deque, std::digest::sha256::Sha256, nats::NatsError, nats::Headers, nats::wire::Deadline, nats::wire::digestText,
          nats::jetstream::JetStream, nats::jetstream::PublishOptions, nats::jetstream::PendingAck, nats::jetstream::PubAck, nats::jetstream::Purge };
-export { Upload, aheadFor };
+export { Upload, aheadFor, MOST_BYTES };
 
 // nats::wire — an object's chunks on their way into a stream: one after the other, without waiting for each, and with an
 // account of them. One that fails ends it. It is not sent again: others are behind it already, and it would come after them.
 
-// The most bytes of one object to have on their way, in either direction.
+// The most bytes of one object, or of one batch, to have on their way.
 comptime int64 MOST_BYTES = 8388608i64;
 
 // How many chunks of this size that is.

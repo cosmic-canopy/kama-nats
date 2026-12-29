@@ -1,11 +1,17 @@
 import { std::time::Duration, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::wire::Fields };
-export { Api, apiFailure, isStatus, statusFailure, checkName, checkBucket, plain, JS_OFF, CONSUMER_GONE, STREAM_GONE, NO_MESSAGE };
+export { Api, apiFailure, isStatus, statusFailure, checkName, checkBucket, plain, JS_OFF, CONSUMER_GONE, STREAM_GONE, NO_MESSAGE,
+         OTHER_STREAM, BATCH_UNNUMBERED, BATCH_INCOMPLETE };
 
 // JetStream's own numbers for what this package acts on.
 comptime int32 JS_OFF = 10076;
 comptime int32 CONSUMER_GONE = 10014;
 comptime int32 STREAM_GONE = 10059;
 comptime int32 NO_MESSAGE = 10037;
+// It is not the stream that the message expects.
+comptime int32 OTHER_STREAM = 10060;
+// Of a batch: a message without its number in it, and one that does not follow the one before, or whose batch is not known.
+comptime int32 BATCH_UNNUMBERED = 10175;
+comptime int32 BATCH_INCOMPLETE = 10176;
 
 // nats::wire — JetStream's API: JSON requests to subjects under a prefix, each answered with JSON that has an `error` in
 // it or has not.

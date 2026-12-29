@@ -242,6 +242,11 @@ fn uint8 main() {
   which is how to publish fast; it is not tried again by itself. With `PublishOptions.setId`, a message published again within the stream's duplicate
   window is kept once, so **publish again after a `Timeout` only with an id**. The options also set a message's time to live
   and what the stream's last sequence must be.
+- **Publishing together.** `publishBatch(batch:)` has a stream keep all messages of a `PublishBatch` or none, next to one another. Fill it with
+  `add`, `addText` and `addWith`; nothing is sent before `publishBatch`. What its messages expect of the stream is checked for all at once: if
+  one is wrong, none is kept, and `isConflict()` says so. After a `Timeout` the whole batch may be there, or nothing of it: with an id on
+  every message it can be published again, and `isDuplicate()` then says that it was kept before. It takes nats-server 2.12, a stream with
+  `setAllowAtomicPublish(on: true)`, and no more than 1,000 messages.
 - **Reading.** `messages()` goes on for ever: it asks for more as you read, notices a silent server when two
   heartbeats are missed (30 s; `ConsumeOptions.setExpires` makes it less), and asks again after a reconnect. `fetch(count:, wait:)` gets one batch, and `next(timeout:)` one message.
 - **Acknowledging.** `ack`, or `ackSync` to know that the server has it; `nak` or `nakAfter` to have it again; `term` never
@@ -300,6 +305,12 @@ is not there, `createFor` lets it expire, `history` has a key's earlier values, 
 the order of the keys, with `None` where `get` would say `None`. With a round trip of 20 ms to the server, 1,000 small values took
 about 30 ms like this, and 22 s with one `get` after another. `entries(pattern:)` gives every key that has a value, with its value, however
 many there are.
+
+`commit(changes:)` changes several keys together, or none of them. `KeyChanges` has the bucket's own methods: `put`, `create`, `update`
+at a revision, `remove`, `purge`. So an amount can move from one key to another: read both with `getMany`, `update` each at the revision it was read
+at, and read again when `isConflict()` says that somebody else was first. It takes nats-server 2.12 and a bucket whose configuration has
+`setAllowAtomicPublish(on: true)`, which `makeOrUpdate` can give to one that is there. Whoever reads both keys at that moment may still see one
+as it was and the other as it is.
 
 In a replicated bucket, `get` and `getMany` may be answered by a replica that is a moment behind. `setReadFromLeader(on: true)`
 always reads what was last written; `getMany` then takes a request for each key, 64 at a time.
@@ -440,7 +451,7 @@ Everything that can fail answers `Result<…, NatsError>`, and `message()` puts 
 | `Closed` | the connection is closed for good |
 | `Ended` | the subscription has ended, and all it had has been read |
 | `Server` | the server refused, in its own words; `serverKind()` to match on |
-| `Api` | JetStream refused; `apiCode()`, `isNotFound()` and `isConflict()` to match on |
+| `Api` | JetStream refused; `apiCode()`, `isNotFound()`, `isConflict()` and `isDuplicate()` to match on |
 | `Connect` | no server could be reached; it has the reason for each |
 | `Local` | a file or a reader of yours failed, not the connection |
 | `Tls`, `Credentials`, `Io`, `Protocol`, `Unresponsive` | the connection, or making it, failed |
@@ -459,7 +470,7 @@ Each is a project of its own that reads `NATS_URL` and checks its own result. `t
 | [request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) | a service and its client; a hundred requests at once |
 | [queue_workers](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
 | [jetstream_worker](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
-| [key_value](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/key_value/src/main.kama) | settings that are watched or read together, and a counter many can change |
+| [key_value](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/key_value/src/main.kama) | settings that are watched, read and changed together, and a counter many can change |
 | [object_store](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |
 | [service](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/service/src/main.kama) | a service with two endpoints, five readers and an error; found, and its statistics read |
 | [resilient](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/resilient/src/main.kama) | what a long-running service sets and logs |

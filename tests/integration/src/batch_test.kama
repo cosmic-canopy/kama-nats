@@ -1,0 +1,328 @@
+import { std::collections::DynamicArray, std::collections::Map, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::Headers, nats::Message, nats::NatsError,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::PubAck, nats::jetstream::PublishOptions,
+         nats::jetstream::PublishBatch, nats::jetstream::BatchAck, nats::jetstream::StoredMessage, nats::jetstream::OrderedMessages, nats::jetstream::Delivery,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, freePort, versionAtLeast, must, again, memberConfig, JS_CONFIG };
+export { batchTests, batchClusterTests };
+
+// Batches that are kept whole or not at all: on one server, and on three while they are killed and frozen.
+
+fn StreamConfig streamOf(string name, string subject) {
+    StreamConfig c = StreamConfig.make(name: give name);
+    c.addSubject(subject: give subject);
+    c.setStorage(storage: Storage::Memory);
+    c.setAllowAtomicPublish(on: true);
+    return give c;
+}
+fn void makeStream(ref JetStream js, const ref StreamConfig config) { StreamInfo i = must(r: js.createStream(config: config), what: "createStream"); }
+fn uint64 held(ref JetStream js, const ref string stream) { return must(r: js.streamInfo(name: stream), what: "streamInfo").state().messages; }
+// Where a batch was kept, or why it was not.
+fn string outcome(ref JetStream js, const ref PublishBatch batch) {
+    return match (js.publishBatch(batch: batch)) {
+        case Ok(value: a): { uint64 f = a.firstSequence(); uint64 l = a.lastSequence(); := "${f}-${l}"; }
+        case Err(error: e): { int32 c = e.apiCode(); if (c != 0) { return "${c}"; } := e.message(); }
+    };
+}
+fn string textAt(ref JetStream js, const ref string stream, uint64 sequence) {
+    return match (js.getMessage(stream: stream, sequence: sequence)) { case Ok(value: m): match (m.text()) { case Ok(value: t): m.subject().concat(other: " ").concat(other: t); case Err(error: e): e.message(); }; case Err(error: e): e.message(); };
+}
+
+fn int32 batchTests() {
+    Server server = Server.start(config: JS_CONFIG);
+    Connection conn = connectTo(url: server.url());
+    JetStream js = JetStream.of(client: conn.client());
+    if (!versionAtLeast(minor: 12)) { return without(js: js); }
+    int32 failed = together(js: js);
+    failed = failed + refusals(js: js);
+    return failed + limits(js: js);
+}
+
+// A server that knows no batches would keep each message by itself.
+fn int32 without(ref JetStream js) {
+    StreamConfig config = streamOf(name: "AT", subject: "at.*");
+    makeStream(js: js, config: config);
+    PublishBatch two = PublishBatch.make();
+    two.addText(subject: "at.a", text: "1"); two.addText(subject: "at.b", text: "2");
+    int32 failed = same(got: outcome(js: js, batch: two), want: "messages are kept in batches from nats-server 2.12 on, and this one is older", what: "a server before batches");
+    return failed + check(ok: held(js: js, stream: "AT") == 0ui64, what: "keeps none of one");
+}
+
+fn int32 together(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "AT", subject: "at.*");
+    makeStream(js: js, config: config);
+    failed = failed + check(ok: must(r: js.streamInfo(name: "AT"), what: "streamInfo").config().allowAtomicPublish(), what: "a stream that takes batches says so");
+    PubAck a = must(r: js.publishText(subject: "at.a", text: "alone"), what: "publish");
+    Headers own = Headers.empty();
+    _ = own.add(name: "X", value: "y");
+    PublishOptions after = PublishOptions.make();
+    after.setExpectedLastSequence(sequence: 1ui64);
+    PublishOptions fresh = PublishOptions.make();
+    fresh.setExpectedLastSubjectSequence(sequence: 0ui64);
+    PublishBatch b = PublishBatch.make();
+    b.addWith(subject: "at.a", headers: own, options: after, data: "one".bytes());
+    b.addText(subject: "at.a", text: "");
+    b.addWith(subject: "at.c", headers: own, options: fresh, data: "three".bytes());
+    BatchAck ack = must(r: js.publishBatch(batch: b), what: "publishBatch");
+    failed = failed + check(ok: ack.stream() == "AT" && ack.count() == 3ui64 && ack.firstSequence() == 2ui64 && ack.lastSequence() == 4ui64, what: "a batch's ack");
+    failed = failed + same(got: textAt(js: js, stream: "AT", sequence: 2ui64), want: "at.a one", what: "its first message");
+    failed = failed + same(got: textAt(js: js, stream: "AT", sequence: 3ui64), want: "at.a ", what: "its second");
+    failed = failed + same(got: textAt(js: js, stream: "AT", sequence: 4ui64), want: "at.c three", what: "its last");
+    StoredMessage first = must(r: js.getMessage(stream: "AT", sequence: 2ui64), what: "getMessage");
+    string mine = match (first.header(name: "X")) { case Some(value: s): give s; case None: ""; };
+    string id = match (first.header(name: "Nats-Batch-Id")) { case Some(value: s): give s; case None: ""; };
+    failed = failed + check(ok: mine == "y" && id == ack.id(), what: "with its own headers, and the batch's");
+    // What it expected is no longer so.
+    failed = failed + same(got: outcome(js: js, batch: b), want: "10071", what: "a stream that went on");
+    PublishBatch late = PublishBatch.make();
+    late.addText(subject: "at.d", text: "x");
+    late.addWith(subject: "at.c", headers: own, options: fresh, data: "x".bytes());
+    late.addText(subject: "at.e", text: "x");
+    bool conflict = match (js.publishBatch(batch: late)) { case Ok(value: x): false; case Err(error: e): e.isConflict(); };
+    failed = failed + check(ok: conflict && held(js: js, stream: "AT") == 4ui64, what: "one message that is too late, and none is kept");
+    PublishBatch single = PublishBatch.make();
+    single.addText(subject: "at.a", text: "one");
+    failed = failed + same(got: outcome(js: js, batch: single), want: "5-5", what: "a batch of one");
+    failed = failed + same(got: outcome(js: js, batch: single), want: "6-6", what: "published again");
+
+    // With ids it is kept once.
+    PublishBatch known = PublishBatch.make();
+    int32 i = 0;
+    while (i < 3) { PublishOptions once = PublishOptions.make(); _ = once.setId(id: "id${i}"); known.addWith(subject: "at.i", headers: own, options: once, data: "x".bytes()); i = i + 1; }
+    failed = failed + same(got: outcome(js: js, batch: known), want: "7-9", what: "a batch with ids");
+    bool before = match (js.publishBatch(batch: known)) { case Ok(value: x): false; case Err(error: e): e.isDuplicate(); };
+    failed = failed + check(ok: before && held(js: js, stream: "AT") == 9ui64, what: "is a duplicate the second time");
+    Unit u = must(r: js.deleteStream(name: "AT"), what: "deleteStream");
+    return failed;
+}
+
+fn int32 refusals(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "ONE", subject: "one.*");
+    config.setMaxMessageSize(bytes: 1000);
+    makeStream(js: js, config: config);
+    StreamConfig other = streamOf(name: "TWO", subject: "two.*");
+    makeStream(js: js, config: other);
+    StreamConfig plain = streamOf(name: "NOT", subject: "not.*");
+    plain.setAllowAtomicPublish(on: false);
+    makeStream(js: js, config: plain);
+
+    PublishBatch b = PublishBatch.make();
+    b.addText(subject: "not.a", text: "1"); b.addText(subject: "not.b", text: "2");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "10174", what: "a stream that takes no batches");
+    DynamicArray<uint8> large = DynamicArray.empty();
+    while (large.length() < 2000) { large.add(item: 120ui8); }
+    b = PublishBatch.make();
+    b.addText(subject: "one.a", text: "1"); b.add(subject: "one.b", data: large.view()); b.addText(subject: "one.c", text: "3"); b.addText(subject: "one.d", text: "4");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "10054", what: "a message too large for the stream, in the middle");
+    b = PublishBatch.make();
+    b.addText(subject: "one.a", text: "1"); b.addText(subject: "two.b", text: "2"); b.addText(subject: "one.c", text: "3");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "message 2 of the batch, to two.b, is for the stream TWO, and the first for ONE: a batch is for one stream", what: "two streams");
+    b = PublishBatch.make();
+    b.addText(subject: "one.a", text: "1"); b.addText(subject: "not.b", text: "2");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "message 2 of the batch, to not.b, is for the stream NOT, and the first for ONE: a batch is for one stream", what: "two streams, and the last message is the other's");
+    b = PublishBatch.make();
+    b.addText(subject: "one.a", text: "1"); b.addText(subject: "nobody.b", text: "2"); b.addText(subject: "one.c", text: "3");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "no responders are available for the request", what: "a message no stream takes, in the middle");
+    b = PublishBatch.make();
+    b.addText(subject: "nobody.a", text: "1"); b.addText(subject: "one.c", text: "2");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "no responders are available for the request", what: "a message no stream takes, the first");
+    failed = failed + check(ok: held(js: js, stream: "ONE") == 0ui64 && held(js: js, stream: "TWO") == 0ui64 && held(js: js, stream: "NOT") == 0ui64, what: "and nothing is kept of any");
+    return failed;
+}
+
+fn int32 limits(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "MANY", subject: "many.*");
+    makeStream(js: js, config: config);
+    PublishBatch b = PublishBatch.make();
+    int32 i = 1;
+    while (i <= 1000) { b.addText(subject: "many.a", text: "m${i}"); i = i + 1; }
+    failed = failed + same(got: outcome(js: js, batch: b), want: "1-1000", what: "as many as a server takes");
+    failed = failed + same(got: textAt(js: js, stream: "MANY", sequence: 777ui64), want: "many.a m777", what: "in their order");
+    b.addText(subject: "many.a", text: "one more");
+    failed = failed + same(got: outcome(js: js, batch: b), want: "10199", what: "one more than that");
+    // More bytes than may wait to be sent, and than are sent without an answer.
+    DynamicArray<uint8> half = DynamicArray.empty();
+    while (half.length() < 500000) { half.add(item: 120ui8); }
+    b = PublishBatch.make();
+    i = 0;
+    while (i < 40) { b.add(subject: "many.b", data: half.view()); i = i + 1; }
+    failed = failed + same(got: outcome(js: js, batch: b), want: "1001-1040", what: "20 MB");
+    // Fifty that were begun elsewhere and not ended.
+    Client nc = js.client();
+    i = 0;
+    while (i < 50) {
+        Headers h = Headers.empty();
+        _ = h.add(name: "Nats-Batch-Id", value: "open${i}"); _ = h.add(name: "Nats-Batch-Sequence", value: "1");
+        Message m = must(r: nc.requestWith(subject: "many.c", headers: h, data: "x".bytes(), timeout: secs(n: 5i64)), what: "a batch begun");
+        i = i + 1;
+    }
+    b = PublishBatch.make();
+    b.addText(subject: "many.a", text: "1"); b.addText(subject: "many.a", text: "2");
+    string want = "10210";
+    if (!versionAtLeast(minor: 14)) { want = "10176"; }
+    failed = failed + same(got: outcome(js: js, batch: b), want: give want, what: "too many at once");
+    failed = failed + check(ok: held(js: js, stream: "MANY") == 1040ui64, what: "and nothing is kept of what was refused");
+    return failed;
+}
+
+// ---- A cluster ----
+
+comptime int32 WRITERS = 4;
+comptime int32 EACH = 100;
+
+// What a writer was told of one of its batches: 0, that it was kept, and from where on; 1, that it was not; 2, nothing.
+type value Told implements Sendable {
+    public int32 writer = 0;
+    public int32 number = 0;
+    public int32 word = 0;
+    public uint64 first = 0ui64;
+    public ctor make(int32 writer, int32 number, int32 word, uint64 first) { this.writer = writer; this.number = number; this.word = word; this.first = first; }
+}
+// One batch after another. The writer 0 gives ids, and sends a batch until it is there.
+fn void write(JetStream js, int32 writer, Receiver<bool> stop, Sender<Told> told) {
+    Headers none = Headers.empty();
+    int32 number = 0;
+    while (true) {
+        bool over = match (stop.tryRecv()) { case Ok(value: x): true; case Err(error: e): false; };
+        if (over) { return; }
+        PublishBatch b = PublishBatch.make();
+        int32 i = 0;
+        while (i < EACH) {
+            PublishOptions o = PublishOptions.make();
+            if (writer == 0) { _ = o.setId(id: "${number}.${i}"); }
+            string text = "${writer} ${number}#${i}";
+            b.addWith(subject: "b.${writer}", headers: none, options: o, data: text.bytes());
+            i = i + 1;
+        }
+        Instant from = monotonicNow();
+        while (true) {
+            Result<BatchAck, NatsError> r = js.publishBatch(batch: b);
+            uint64 first = match (r) { case Ok(value: a): a.firstSequence(); case Err(error: e): 0ui64; };
+            bool unsure = match (r) { case Ok(value: a): false; case Err(error: e): match (e) { case Timeout: true; case _: false; }; };
+            bool before = match (r) { case Ok(value: a): false; case Err(error: e): e.isDuplicate(); };
+            int32 word = 0;
+            if (first == 0ui64 && !before) { word = 1; if (unsure) { word = 2; } }
+            _ = told.send(item: Told.make(writer: writer, number: number, word: word, first: first));
+            if (writer != 0 || word == 0 || from.elapsed().asSecs() >= 40i64) { break; }
+            sleep(d: ms(n: 100i64));
+        }
+        number = number + 1;
+        sleep(d: ms(n: 5i64));
+    }
+}
+// Which server leads the stream, once one does.
+fn isize leaderOf(ref JetStream js, ref DynamicArray<Server> servers) {
+    Instant from = monotonicNow();
+    while (from.elapsed().asSecs() < 30i64) {
+        string leader = match (js.streamInfo(name: "B")) { case Ok(value: i): i.leader(); case Err(error: e): ""; };
+        isize k = 0;
+        while (k < servers.length()) { uint16 p = servers[k].port(); if (leader == "s${p}") { return k; } k = k + 1; }
+        sleep(d: ms(n: 100i64));
+    }
+    return -1;
+}
+
+fn int32 batchClusterTests() {
+    if (!versionAtLeast(minor: 12)) { return 0; }
+    DynamicArray<uint16> routes = DynamicArray.empty();
+    while (routes.length() < 3) { routes.add(item: freePort()); }
+    DynamicArray<Server> servers = DynamicArray.empty();
+    isize i = 0;
+    while (i < 3) { Server s = Server.start(config: memberConfig(self: routes[i], a: routes[0], b: routes[1], c: routes[2])); servers.add(item: give s); i = i + 1; }
+    string urls = servers[0].address().concat(other: ",").concat(other: servers[1].address()).concat(other: ",").concat(other: servers[2].address());
+    Config config = configFor(url: urls);
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 200i64));
+    Connection conn = connectWith(config: config, what: "batch cluster");
+    JetStream js = JetStream.of(client: conn.client());
+    _ = js.setTimeout(limit: secs(n: 2i64));
+    StreamConfig sc = StreamConfig.make(name: "B");
+    sc.addSubject(subject: "b.*");
+    sc.setReplicas(count: 3);
+    sc.setAllowAtomicPublish(on: true);
+    Instant from = monotonicNow();
+    Result<StreamInfo, NatsError> made = js.createStream(config: sc);
+    while (again(r: made, from: from)) { made = js.createStream(config: sc); }
+    StreamInfo info = must(r: give made, what: "a stream of three replicas");
+
+    Channel<Told> ch = Channel.bounded(capacity: 100000);
+    Receiver<Told> told = ch.receiver();
+    DynamicArray<Sender<bool>> stops = DynamicArray.empty();
+    DynamicArray<Isolate> writers = DynamicArray.empty();
+    int32 w = 0;
+    while (w < WRITERS) {
+        Channel<bool> stop = Channel.bounded(capacity: 1);
+        stops.add(item: stop.sender());
+        Isolate one = spawn write(js: copy js, writer: w, stop: stop.receiver(), told: ch.sender());
+        writers.add(item: give one);
+        w = w + 1;
+    }
+    int32 failed = 0;
+    int32 round = 0;
+    while (round < 4) {
+        sleep(d: ms(n: 700i64));
+        isize k = leaderOf(js: js, servers: servers);
+        failed = failed + check(ok: k >= 0, what: "the stream has a leader");
+        if (k >= 0) {
+            // The leader dies and comes back; or it stops dead, and goes on after another was chosen.
+            if (round % 2 == 0) { servers[k].kill(); sleep(d: ms(n: 500i64)); servers[k].launch(); }
+            else { servers[k].freeze(); sleep(d: secs(n: 6i64)); servers[k].thaw(); }
+        }
+        round = round + 1;
+    }
+    sleep(d: ms(n: 700i64));
+    foreach (ref Sender<bool> s in stops) { _ = s.send(item: true); }
+    // Each ends once its last batch has an answer.
+    writers.clear();
+
+    // What the stream has: of each batch how many messages, and where the first is.
+    Map<string, int32> counts = Map.empty();
+    Map<string, uint64> firsts = Map.empty();
+    from = monotonicNow();
+    Result<StreamInfo, NatsError> last = js.streamInfo(name: "B");
+    while (again(r: last, from: from)) { last = js.streamInfo(name: "B"); }
+    uint64 end = must(r: give last, what: "streamInfo").state().lastSequence;
+    Result<OrderedMessages, NatsError> begun = js.ordered(stream: "B", subject: "");
+    while (again(r: begun, from: from)) { begun = js.ordered(stream: "B", subject: ""); }
+    OrderedMessages all = must(r: give begun, what: "ordered");
+    uint64 at = 0ui64;
+    int32 torn = 0;
+    while (at < end) {
+        Optional<Delivery> got = must(r: all.next(timeout: Optional::Some(value: secs(n: 20i64))), what: "ordered");
+        Delivery d = match (give got) { case Some(value: x): give x; case None: { return failed + check(ok: false, what: "the stream is read to its end: ${at} of ${end}"); } };
+        at = d.sequence();
+        string text = must(r: d.text(), what: "text");
+        Optional<isize> cut = text.find(substring: "#");
+        isize mark = match (cut) { case Some(value: x): x; case None: 0; };
+        string batch = text.substring(start: 0, end: mark);
+        string place = text.substring(start: mark + 1, end: text.length());
+        int32 n = match (counts.get(key: batch)) { case Some(value: x): x; case None: 0; };
+        if (n == 0) { firsts.put(key: copy batch, value: at); }
+        uint64 first = firsts.getRef(key: batch);
+        // Each follows the one before it: nothing of another batch is between them.
+        if (place != "${n}" || first + cast<uint64>(n) != at) { torn = torn + 1; }
+        counts.put(key: give batch, value: n + 1);
+    }
+    failed = failed + check(ok: torn == 0, what: "the messages of a batch are together and in order, but for ${torn}");
+    int32 partial = 0;
+    foreach (string b in counts) { if (counts.getRef(key: b) != EACH) { partial = partial + 1; } }
+    failed = failed + check(ok: partial == 0, what: "every batch is whole or not there, but for ${partial}");
+    int32 kept = 0; int32 refused = 0; int32 unsure = 0; int32 lost = 0; int32 risen = 0;
+    while (true) {
+        Told t = match (told.tryRecv()) { case Ok(value: x): x; case Err(error: e): { break; } };
+        int32 a = t.writer; int32 b = t.number;
+        string batch = "${a} ${b}";
+        bool there = counts.contains(key: batch);
+        if (t.word == 0) { kept = kept + 1; if (!there || (t.first > 0ui64 && firsts.getRef(key: batch) != t.first)) { lost = lost + 1; } }
+        // One with ids is sent again, and may be there because of that.
+        if (t.word == 1) { refused = refused + 1; if (there && t.writer != 0) { risen = risen + 1; } }
+        if (t.word == 2) { unsure = unsure + 1; }
+    }
+    failed = failed + check(ok: lost == 0, what: "every batch acknowledged is there: ${lost} of ${kept} are not");
+    failed = failed + check(ok: risen == 0, what: "none that was refused is there: ${risen} of ${refused} are");
+    failed = failed + check(ok: kept > 50 && refused + unsure > 0, what: "there was something to see: ${kept} kept, ${refused} refused, ${unsure} without an answer");
+    conn.close();
+    return failed;
+}

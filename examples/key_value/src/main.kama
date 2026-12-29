@@ -1,7 +1,7 @@
-// Settings in a key-value bucket: put, get, change without losing another's change, watch, and read many at once. The server
-// needs JetStream.
+// Settings in a key-value bucket: put, get, change without losing another's change, watch, and read and change several at
+// once. It needs nats-server 2.12 or later, with JetStream.
 import { core::println, core::env::envOr, std::collections::DynamicArray, std::time::Duration, nats::Connection, nats::NatsError, nats::jetstream::JetStream,
-         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, nats::kv::Operation };
+         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, nats::kv::Operation, nats::kv::KeyChanges };
 
 // Add one to a counter that others change too.
 fn Result<uint64, NatsError> increment(ref Bucket bucket, const ref string key) {
@@ -45,12 +45,22 @@ fn Result<string, NatsError> summary(ref Bucket bucket) {
     return Result::Ok(value: give text);
 }
 
+// The width and the height of a window, where one is no good without the other: both are kept, or neither. Only when there are none.
+fn Result<Unit, NatsError> resize(ref Bucket bucket, const ref string width, const ref string height) {
+    KeyChanges both = KeyChanges.make();
+    both.create(key: "window.width", value: width.bytes());
+    both.create(key: "window.height", value: height.bytes());
+    Result<DynamicArray<uint64>, NatsError> done = bucket.commit(changes: both);
+    return match (give done) { case Ok(value: revisions): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
+}
+
 fn Result<Unit, NatsError> run(const ref string url) {
     Result<Connection, NatsError> made = Connection.open(url: url);
     Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
     JetStream js = JetStream.of(client: conn.client());
     BucketConfig config = BucketConfig.make(bucket: "example_settings");
     config.setHistory(values: 5);
+    config.setAllowAtomicPublish(on: true);
     Result<Bucket, NatsError> opened = Bucket.makeOrUpdate(js: copy js, config: give config);
     Bucket settings = match (give opened) { case Ok(value: b): give b; case Err(error: e): { return Result::Err(error: give e); } };
 
@@ -85,6 +95,12 @@ fn Result<Unit, NatsError> run(const ref string url) {
     string all = match (give read) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
     println(s: copy all);
     if (all != "app.theme: (not set); app.starts: 1; ") { return Result::Err(error: NatsError::Value(detail: "the settings are not what they should be")); }
+
+    Result<Unit, NatsError> sized = resize(bucket: settings, width: "800", height: "600");
+    match (give sized) { case Ok(value: u): { println(s: "800 x 600"); } case Err(error: e): { return Result::Err(error: give e); } };
+    // It is there now, so making it again changes nothing, the one key as little as the other.
+    bool taken = match (resize(bucket: settings, width: "1024", height: "768")) { case Ok(value: u): false; case Err(error: e): e.isConflict(); };
+    if (!taken) { return Result::Err(error: NatsError::Value(detail: "a window was made twice")); }
     return Bucket::destroy(js: js, bucket: "example_settings");
 }
 

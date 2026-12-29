@@ -1,0 +1,108 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Map, std::collections::Set, std::time::Duration, nats::NatsError, nats::Headers,
+         nats::jetstream::PublishOptions, nats::jetstream::PublishBatch, Bucket, Operation, checkKey };
+export { KeyChanges, markHeaders, changeOptions };
+
+// Changes to several keys that are made together, or none of them (`Bucket.commit`). Each does what the method of a bucket with
+// its name does, to its key; and nothing is sent before `commit`, which also says what is wrong with one. A key may be
+// changed once.
+//
+// The bucket must allow it (`BucketConfig.setAllowAtomicPublish`). A server takes 1,000 changes at once unless it is configured
+// otherwise. From nats-server 2.12.
+type resource KeyChanges implements Sendable, Copyable<This>(bare: give) {
+    DynamicArray<KeyChange> all;
+
+    public ctor make() { this.all = DynamicArray.empty(); }
+    public ctor copy(ref KeyChanges source) { this.all = copy source.all; }
+
+    // Give the key a value, whatever it had.
+    public fn void put(const ref string key, ConstView<uint8> value) { this.all.add(item: KeyChange.make(key: copy key, what: Operation::Put, value: value, at: Optional::None, ttl: Optional::None)); }
+    public fn void putText(const ref string key, const ref string text) { this.put(key: key, value: text.bytes()); }
+    // Only if it has none.
+    public fn void create(const ref string key, ConstView<uint8> value) { this.all.add(item: KeyChange.fresh(key: copy key, value: value, ttl: Optional::None)); }
+    public fn void createFor(const ref string key, ConstView<uint8> value, Duration ttl) { this.all.add(item: KeyChange.fresh(key: copy key, value: value, ttl: Optional::Some(value: ttl))); }
+    // Only if it is still at this revision.
+    public fn void update(const ref string key, ConstView<uint8> value, uint64 revision) { this.all.add(item: KeyChange.make(key: copy key, what: Operation::Put, value: value, at: Optional::Some(value: revision), ttl: Optional::None)); }
+    // Delete the key, whatever it had; or only if it is still at this revision.
+    public fn void remove(const ref string key) { this.mark(key: key, what: Operation::Delete, at: Optional::None, ttl: Optional::None); }
+    public fn void removeAt(const ref string key, uint64 revision) { this.mark(key: key, what: Operation::Delete, at: Optional::Some(value: revision), ttl: Optional::None); }
+    // And all it was before; `purgeFor` has the marker go too, after `ttl`.
+    public fn void purge(const ref string key) { this.mark(key: key, what: Operation::Purge, at: Optional::None, ttl: Optional::None); }
+    public fn void purgeAt(const ref string key, uint64 revision) { this.mark(key: key, what: Operation::Purge, at: Optional::Some(value: revision), ttl: Optional::None); }
+    public fn void purgeFor(const ref string key, Duration ttl) { this.mark(key: key, what: Operation::Purge, at: Optional::None, ttl: Optional::Some(value: ttl)); }
+    fn void mark(const ref string key, Operation what, Optional<uint64> at, Optional<Duration> ttl) {
+        DynamicArray<uint8> nothing = DynamicArray.empty();
+        this.all.add(item: KeyChange.make(key: copy key, what: what, value: nothing.view(), at: at, ttl: ttl));
+    }
+    public const fn isize count() { return this.all.length(); }
+
+    // As messages to subjects under `root`. A key that is only to be made expects no message, or its deletion when that is in `markers`.
+    const fn Result<PublishBatch, NatsError> batch(const ref string root, const ref Map<string, uint64> markers) {
+        PublishBatch b = PublishBatch.make();
+        Set<string> seen = Set.empty();
+        foreach (const ref KeyChange c in this.all) {
+            Optional<NatsError> wrong = checkKey(key: c.key());
+            match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+            if (seen.contains(key: c.key())) { return Result::Err(error: NatsError::Usage(detail: "the key \"".concat(other: c.key()).concat(other: "\" is changed twice: a commit changes each once"))); }
+            seen.add(key: copy c.key());
+            Optional<uint64> at = c.at();
+            if (c.isNew() && markers.contains(key: c.key())) { at = Optional::Some(value: markers.getRef(key: c.key())); }
+            Result<PublishOptions, NatsError> made = changeOptions(at: at, ttl: c.ttl());
+            PublishOptions options = match (give made) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
+            Headers h = markHeaders(what: c.what());
+            b.addWith(subject: root.concat(other: c.key()), headers: h, options: options, data: c.value());
+        }
+        return Result::Ok(value: give b);
+    }
+    // The keys that are only to be made.
+    const fn DynamicArray<string> fresh() {
+        DynamicArray<string> keys = DynamicArray.empty();
+        foreach (const ref KeyChange c in this.all) { if (c.isNew()) { keys.add(item: copy c.key()); } }
+        return give keys;
+    }
+    friend Bucket::commit[fresh];
+    friend Bucket::commitOver[batch];
+}
+
+type resource KeyChange implements Sendable, Copyable<This>(bare: give) {
+    string name;
+    Operation operation;
+    DynamicArray<uint8> body;
+    Optional<uint64> revision;
+    Optional<Duration> life;
+    // Only to be made.
+    bool first = false;
+    public ctor make(string key, Operation what, ConstView<uint8> value, Optional<uint64> at, Optional<Duration> ttl) {
+        this.name = give key; this.operation = what; this.body = DynamicArray.empty(); this.body.addAll(items: value); this.revision = at; this.life = ttl;
+    }
+    public ctor fresh(string key, ConstView<uint8> value, Optional<Duration> ttl) {
+        this.name = give key; this.operation = Operation::Put; this.body = DynamicArray.empty(); this.body.addAll(items: value); this.revision = Optional::Some(value: 0ui64); this.life = ttl; this.first = true;
+    }
+    public ctor copy(ref KeyChange source) { this.name = copy source.name; this.operation = source.operation; this.body = copy source.body; this.revision = source.revision; this.life = source.life; this.first = source.first; }
+    public const fn const ref string key() { return this.name; }
+    public const fn Operation what() { return this.operation; }
+    public const fn ConstView<uint8> value() { return this.body.view(); }
+    public const fn Optional<uint64> at() { return this.revision; }
+    public const fn Optional<Duration> ttl() { return this.life; }
+    public const fn bool isNew() { return this.first; }
+}
+
+// The headers that say what a message does to its key. None for a value.
+fn Headers markHeaders(Operation what) {
+    Headers h = Headers.empty();
+    if (what == Operation::Delete) { _ = h.set(name: "KV-Operation", value: "DEL"); }
+    if (what == Operation::Purge) { _ = h.set(name: "KV-Operation", value: "PURGE"); _ = h.set(name: "Nats-Rollup", value: "sub"); }
+    return give h;
+}
+// Only when the key is at this revision; and for how long.
+fn Result<PublishOptions, NatsError> changeOptions(Optional<uint64> at, Optional<Duration> ttl) {
+    PublishOptions options = PublishOptions.make();
+    match (at) { case Some(value: r): { options.setExpectedLastSubjectSequence(sequence: r); } case None: { } };
+    match (ttl) {
+        case Some(value: t): {
+            Result<Unit, NatsError> set = options.setTtl(ttl: t);
+            match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        case None: { }
+    };
+    return Result::Ok(value: give options);
+}

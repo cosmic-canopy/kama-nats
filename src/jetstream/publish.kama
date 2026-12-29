@@ -1,6 +1,6 @@
 import { std::time::Duration, nats::NatsError, nats::Headers, nats::Message,
          nats::PendingReply, nats::wire::Fields, nats::wire::apiFailure };
-export { PubAck, PublishOptions, PendingAck };
+export { PubAck, PublishOptions, PendingAck, joined };
 
 // A stream's word that it has kept a message.
 type resource PubAck implements Sendable, Copyable<This>(bare: give) {
@@ -59,6 +59,18 @@ type resource PublishOptions implements Sendable, Copyable<This>(bare: give) {
     public const fn const ref Headers headers() { return this.head; }
     public const fn int32 tryCount() { return this.tries; }
     public const fn Duration tryWait() { return this.between; }
+}
+
+// A message's headers with those of its options, which count when both have one.
+fn Headers joined(const ref Headers headers, const ref PublishOptions options) {
+    Headers all = copy headers;
+    isize i = 0;
+    while (i < options.headers().length()) {
+        // They were checked when they were set.
+        _ = all.set(name: copy options.headers().nameAt(index: i), value: copy options.headers().valueAt(index: i));
+        i = i + 1;
+    }
+    return give all;
 }
 
 fn Result<PubAck, NatsError> readAck(Result<Message, NatsError> answer) {

@@ -12,6 +12,9 @@ All notable changes to this package are recorded here. The format follows
 - **Many stored messages at once**: `JetStream.getMessages`, those of a range, and `getLastMessages`, the last of each of many
   subjects, now or at a point in the past. From any replica, without a consumer.
 - **Many keys at once**: `Bucket.getMany`, and `Bucket.entries` for all that match a pattern.
+- **Messages kept together or not at all**: `JetStream.publishBatch`, for a stream with `StreamConfig.setAllowAtomicPublish`. From nats-server
+  2.12. `NatsError.isDuplicate` says that a batch was kept before.
+- **Keys changed together or not at all**: `Bucket.commit` with `KeyChanges`, for a bucket with `BucketConfig.setAllowAtomicPublish`.
 
 ### Changed
 - `Credentials.fork` and `Dialer.fork` are `const fn`s, and so is `KeyPair.duplicate`, so the package builds on kama's next

@@ -1,0 +1,286 @@
+import { std::collections::ConstView, std::collections::Deque, std::collections::DynamicArray, std::collections::Set, std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Message, nats::Headers,
+         nats::PendingReply, nats::Nuid, nats::checkSubject, nats::encodeHeaders, nats::wire::Deadline, nats::wire::Fields, nats::wire::apiFailure, nats::wire::MOST_BYTES,
+         nats::wire::OTHER_STREAM, nats::wire::BATCH_UNNUMBERED, nats::wire::BATCH_INCOMPLETE, PublishOptions, joined };
+export { PublishBatch, BatchAck, sendBatch };
+
+// How many messages of a batch, and MOST_BYTES of them, may be without an answer when the next one goes out, but for the last.
+comptime isize MOST_AHEAD = 500;
+// How often a batch is begun when no stream answers, and how long after: as for a publish.
+comptime int32 TRIES = 3;
+comptime int64 PAUSE_MS = 250i64;
+// How long to look for the cause of a refusal. Another stream's answer may come after the one it is the cause of.
+comptime int64 GRACE_MS = 1000i64;
+
+// Messages that a stream keeps together, or not at all (`JetStream.publishBatch`). They are gathered here, and nothing is sent
+// before all of them are; so a batch that is dropped was never begun, and one that failed can be published again.
+//
+// They go to one stream, which must allow it (`StreamConfig.setAllowAtomicPublish`), and get places there that follow one
+// another. A server takes 1,000 of them unless it is configured otherwise. From nats-server 2.12.
+type resource PublishBatch implements Sendable, Copyable<This>(bare: give) {
+    DynamicArray<BatchMessage> all;
+
+    public ctor make() { this.all = DynamicArray.empty(); }
+    public ctor copy(ref PublishBatch source) { this.all = copy source.all; }
+
+    // One more message, after the rest. What is wrong with one is said when the batch is published, before any is sent.
+    public fn void add(const ref string subject, ConstView<uint8> data) { this.all.add(item: BatchMessage.make(subject: copy subject, headers: Headers.empty(), data: data)); }
+    public fn void addText(const ref string subject, const ref string text) { this.add(subject: subject, data: text.bytes()); }
+    // With headers, and with options, but for how often it is tried. What a message expects of the stream is held against what was
+    // there before the batch, and when it is not so, none is kept:
+    //   - the last sequence may be expected by the first message alone;
+    //   - the last sequence of its subject by any, unless one before it in the batch is to that subject;
+    //   - the last message's id by none.
+    public fn void addWith(const ref string subject, const ref Headers headers, const ref PublishOptions options, ConstView<uint8> data) {
+        this.all.add(item: BatchMessage.make(subject: copy subject, headers: joined(headers: headers, options: options), data: data));
+    }
+    public const fn isize count() { return this.all.length(); }
+
+    const fn const ref BatchMessage at(isize index) { return this.all[index]; }
+    const fn string naming(isize index) { return numbered(index: index, subject: this.all[index].subject()); }
+    // What no server would take, or would only refuse once it has all.
+    const fn Optional<NatsError> wrong() {
+        if (this.all.length() == 0) { return Optional::Some(value: NatsError::Usage(detail: "a batch without messages cannot be published")); }
+        Set<string> subjects = Set.empty();
+        Set<string> ids = Set.empty();
+        isize i = 0;
+        while (i < this.all.length()) {
+            Optional<NatsError> bad = checkSubject(s: this.all[i].subject());
+            match (give bad) { case Some(value: e): { return Optional::Some(value: give e); } case None: { } };
+            string why = this.all[i].wrong(first: i == 0, subjects: subjects, ids: ids);
+            if (why.length() > 0) { return Optional::Some(value: NatsError::Usage(detail: this.naming(index: i).concat(other: why))); }
+            i = i + 1;
+        }
+        return Optional::None;
+    }
+    friend nats::jetstream::sendBatch[wrong, at];
+    friend Ahead::settle[naming];
+    friend Ahead::told[naming];
+}
+
+type resource BatchMessage implements Sendable, Copyable<This>(bare: give) {
+    string to;
+    Headers head;
+    DynamicArray<uint8> body;
+    public ctor make(string subject, Headers headers, ConstView<uint8> data) { this.to = give subject; this.head = give headers; this.body = DynamicArray.empty(); this.body.addAll(items: data); }
+    public ctor copy(ref BatchMessage source) { this.to = copy source.to; this.head = copy source.head; this.body = copy source.body; }
+    public const fn const ref string subject() { return this.to; }
+    public const fn ConstView<uint8> data() { return this.body.view(); }
+    // Its headers as one of a batch.
+    public const fn Headers headers(const ref string id, isize sequence, bool last) {
+        Headers h = copy this.head;
+        _ = h.set(name: "Nats-Batch-Id", value: copy id);
+        _ = h.set(name: "Nats-Batch-Sequence", value: "${sequence}");
+        if (last) { _ = h.set(name: "Nats-Batch-Commit", value: "1"); }
+        return give h;
+    }
+    // Why it cannot be in a batch after these; "" when it can.
+    public const fn string wrong(bool first, ref Set<string> subjects, ref Set<string> ids) {
+        isize i = 0;
+        while (i < this.head.length()) {
+            if (this.head.nameAt(index: i).startsWith(prefix: "Nats-Batch-")) { return "has a batch's header already"; }
+            i = i + 1;
+        }
+        if (!first && this.head.has(name: "Nats-Expected-Last-Sequence")) { return "expects the stream's last sequence, which only the first of a batch may"; }
+        if (this.head.has(name: "Nats-Expected-Last-Msg-Id")) { return "expects the last message's id, which none of a batch may"; }
+        // With another subject beside it, it is about that one.
+        bool own = this.head.has(name: "Nats-Expected-Last-Subject-Sequence") && !this.head.has(name: "Nats-Expected-Last-Subject-Sequence-Subject");
+        if (own && subjects.contains(key: this.to)) { return "expects its subject's last sequence, and one before it in the batch is to that subject"; }
+        subjects.add(key: copy this.to);
+        string id = match (this.head.get(name: "Nats-Msg-Id")) { case Some(value: s): give s; case None: ""; };
+        if (id.length() > 0 && ids.contains(key: id)) { return "has the id of one before it in the batch"; }
+        ids.add(key: give id);
+        return "";
+    }
+}
+
+fn string numbered(isize index, const ref string subject) {
+    isize n = index + 1;
+    return "message ${n} of the batch, to ${subject}, ";
+}
+
+// A stream's word that it has kept a batch, all of it.
+type resource BatchAck implements Sendable, Copyable<This>(bare: give) {
+    string inStream;
+    string inDomain;
+    string name;
+    uint64 seq;
+    uint64 size;
+    ctor read(const ref Fields f) {
+        this.inStream = f.text(name: "stream"); this.inDomain = f.text(name: "domain"); this.name = f.text(name: "batch");
+        this.seq = f.count(name: "seq"); this.size = f.count(name: "count");
+    }
+    friend nats::jetstream::sendBatch[read];
+    public ctor copy(ref BatchAck source) { this.inStream = copy source.inStream; this.inDomain = copy source.inDomain; this.name = copy source.name; this.seq = source.seq; this.size = source.size; }
+    public const fn const ref string stream() { return this.inStream; }
+    public const fn const ref string domain() { return this.inDomain; }
+    // What the batch was called on its way. Its messages keep it, in the header Nats-Batch-Id, beside others that start with
+    // Nats-Batch-: whoever publishes one of them again with its headers must leave these out.
+    public const fn const ref string id() { return this.name; }
+    public const fn uint64 count() { return this.size; }
+    // The places in the stream of the first message and the last. The others are between them, in the order they were added.
+    public const fn uint64 firstSequence() { return this.seq + 1ui64 - this.size; }
+    public const fn uint64 lastSequence() { return this.seq; }
+}
+
+// ---- On the way ----
+
+// A stream's answer to a message, as far as it matters here: that it was taken, or why not, or the acknowledgement.
+type enum Said implements Sendable {
+    Taken,
+    Refused(NatsError error, string stream),
+    Kept(Fields ack)
+}
+
+fn Said heard(Message m) {
+    if (m.data().length() == 0) { return Said::Taken; }
+    Result<Fields, NatsError> parsed = Fields.parse(bytes: m.data());
+    Fields f = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { return Said::Refused(error: give e, stream: ""); } };
+    Optional<NatsError> wrong = apiFailure(answer: f);
+    return match (give wrong) { case Some(value: e): Said::Refused(error: give e, stream: f.text(name: "stream")); case None: Said::Kept(ack: copy f); };
+}
+
+// The messages that were sent and have no answer yet, the oldest first.
+type resource Ahead {
+    // The stream that said it takes the batch.
+    string home;
+    Deque<PendingReply> replies;
+    Deque<int64> sizes;
+    int64 bytes = 0i64;
+    isize answered = 0;
+
+    public ctor make(string home) { this.home = give home; this.replies = Deque.empty(); this.sizes = Deque.empty(); }
+    public const fn bool isEmpty() { return this.replies.length() == 0; }
+    public const fn bool hasRoom(int64 size) { return this.replies.length() == 0 || (this.replies.length() < MOST_AHEAD && this.bytes + size <= MOST_BYTES); }
+    public fn void add(PendingReply reply, int64 size) { this.replies.pushBack(item: give reply); this.sizes.pushBack(item: size); this.bytes = this.bytes + size; }
+
+    // Why the oldest was refused, waiting up to `wait` to hear it; None when it was taken. `Timeout` when nothing came. Whichever it
+    // is, it is no longer waited for.
+    public fn Optional<NatsError> settle(const ref PublishBatch batch, Duration wait) {
+        PendingReply first = match (this.replies.popFront()) { case Some(value: r): give r; case None: { return Optional::None; } };
+        int64 size = match (this.sizes.popFront()) { case Some(value: n): n; case None: 0i64; };
+        this.bytes = this.bytes - size;
+        isize at = this.answered;
+        this.answered = this.answered + 1;
+        Result<Message, NatsError> got = first.wait(timeout: wait);
+        Message m = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Optional::Some(value: give e); } };
+        return match (heard(m: give m)) {
+            case Taken: Optional::None;
+            case Refused(error: e, stream: s): Optional::Some(value: this.told(error: give e, stream: s, batch: batch, index: at));
+            // A stream on a server that knows no batches, beside one that does.
+            case Kept(ack: f): Optional::Some(value: NatsError::Value(detail: batch.naming(index: at).concat(other: "was kept alone, by the stream ").concat(other: f.text(name: "stream"))));
+        };
+    }
+    // Why the first that was refused was, of those that have an answer or get one until then.
+    public fn Optional<NatsError> cause(const ref PublishBatch batch, const ref Deadline until) {
+        while (!this.isEmpty()) {
+            Optional<NatsError> wrong = this.settle(batch: batch, wait: until.remaining());
+            match (give wrong) {
+                case Some(value: e): { bool silent = match (e) { case Timeout: true; case _: false; }; if (!silent) { return Optional::Some(value: give e); } }
+                case None: { }
+            };
+        }
+        return Optional::None;
+    }
+    // A refusal in the words that help: another stream says only that it knows nothing of this batch.
+    public const fn NatsError told(NatsError error, const ref string stream, const ref PublishBatch batch, isize index) {
+        if (stream.length() == 0 || stream == this.home) { return give error; }
+        return NatsError::Usage(detail: batch.naming(index: index).concat(other: "is for the stream ").concat(other: stream).concat(other: ", and the first for ").concat(other: this.home).concat(other: ": a batch is for one stream"));
+    }
+}
+
+fn NatsError rather(Optional<NatsError> cause, NatsError error) { return match (give cause) { case Some(value: c): { NatsError unused = give error; := give c; } case None: give error; }; }
+
+// Ask the stream that `subject` is of whether it takes a batch of so many messages, without beginning one: its name when it does.
+//
+// A server before 2.12 knows nothing of batches, and would keep each message by itself. So this is a message that none keeps: it
+// expects a stream that cannot be, which is what such a server refuses it for; and it is in the middle of a batch that was never
+// begun, which is what every other does, unless the stream takes no batches (10174) or none so long (10199).
+fn Result<string, NatsError> askFor(ref Client nc, Duration span, const ref string subject, isize count, const ref string id) {
+    Headers h = Headers.empty();
+    isize sequence = count;
+    if (sequence < 2) { sequence = 2; }
+    _ = h.set(name: "Nats-Batch-Id", value: copy id);
+    _ = h.set(name: "Nats-Batch-Sequence", value: "${sequence}");
+    _ = h.set(name: "Nats-Expected-Stream", value: "-");
+    DynamicArray<uint8> nothing = DynamicArray.empty();
+    Deadline until = Deadline.after(span: span);
+    int32 left = TRIES;
+    while (true) {
+        Result<Message, NatsError> got = nc.requestWith(subject: subject, headers: h, data: nothing.view(), timeout: until.remaining());
+        left = left - 1;
+        bool nobody = match (got) { case Ok(value: x): false; case Err(error: e): match (e) { case NoResponders: true; case _: false; }; };
+        if (nobody && left > 0 && until.remaining().asNanos() > PAUSE_MS * 1000000i64) { sleep(d: Duration.fromMillis(ms: PAUSE_MS)); continue; }
+        Message m = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        return match (heard(m: give m)) {
+            case Refused(error: e, stream: s): {
+                int32 code = e.apiCode();
+                if (code == OTHER_STREAM) { return Result::Err(error: NatsError::Usage(detail: "messages are kept in batches from nats-server 2.12 on, and this one is older")); }
+                if (code != BATCH_INCOMPLETE && code != BATCH_UNNUMBERED) { return Result::Err(error: give e); }
+                := Result::Ok(value: give s);
+            }
+            case _: Result::Err(error: NatsError::Value(detail: "the answer to a batch is not a stream's"));
+        };
+    }
+}
+
+fn Result<BatchAck, NatsError> sendBatch(ref Client nc, Duration span, const ref PublishBatch batch) {
+    Optional<NatsError> wrong = batch.wrong();
+    match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+    Nuid ids = Nuid.make();
+    string id = ids.next();
+    isize n = batch.count();
+    // One that is too large would be found out in the middle.
+    int64 most = nc.serverInfo().maxPayload();
+    DynamicArray<Headers> heads = DynamicArray.empty();
+    DynamicArray<int64> sizes = DynamicArray.empty();
+    isize i = 0;
+    while (i < n) {
+        Headers h = batch.at(index: i).headers(id: id, sequence: i + 1, last: i + 1 == n);
+        int64 size = cast<int64>(encodeHeaders(headers: h).length() + batch.at(index: i).data().length());
+        if (size > most) { return Result::Err(error: NatsError::MaxPayload(size: size, limit: most)); }
+        heads.add(item: give h);
+        sizes.add(item: size);
+        i = i + 1;
+    }
+    Result<string, NatsError> asked = askFor(nc: nc, span: span, subject: batch.at(index: 0).subject(), count: n, id: id);
+    string home = match (give asked) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+
+    // Each asks for an answer, for only the message that ends a batch is told why. As long as the last is not sent, nothing is kept.
+    Ahead ahead = Ahead.make(home: give home);
+    i = 0;
+    while (i < n - 1) {
+        while (!ahead.hasRoom(size: sizes[i])) {
+            Optional<NatsError> refused = ahead.settle(batch: batch, wait: span);
+            match (give refused) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        }
+        Result<PendingReply, NatsError> sent = nc.startRequest(subject: batch.at(index: i).subject(), headers: heads[i], data: batch.at(index: i).data());
+        match (give sent) { case Ok(value: r): { ahead.add(reply: give r, size: sizes[i]); } case Err(error: e): { return Result::Err(error: give e); } };
+        i = i + 1;
+    }
+    Result<PendingReply, NatsError> sent = nc.startRequest(subject: batch.at(index: i).subject(), headers: heads[i], data: batch.at(index: i).data());
+    PendingReply commit = match (give sent) { case Ok(value: r): give r; case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Message, NatsError> got = commit.wait(timeout: span);
+    Deadline now = Deadline.after(span: Duration.zero());
+    Message m = match (give got) {
+        case Ok(value: x): give x;
+        case Err(error: e): {
+            // Without an answer the batch may have been kept, unless one of its messages was refused.
+            Optional<NatsError> cause = ahead.cause(batch: batch, until: now);
+            return Result::Err(error: rather(cause: give cause, error: give e));
+        }
+    };
+    return match (heard(m: give m)) {
+        case Kept(ack: f): {
+            // Any application may be subscribed to the subject and answer in the stream's place.
+            if (f.text(name: "batch") != id || f.count(name: "count") != cast<uint64>(n) || f.count(name: "seq") < cast<uint64>(n)) { return Result::Err(error: NatsError::Value(detail: "the answer to a batch is not a stream's")); }
+            := Result::Ok(value: BatchAck.read(f: f));
+        }
+        case Refused(error: e, stream: s): {
+            Deadline until = now;
+            if (e.apiCode() == BATCH_INCOMPLETE) { until = Deadline.after(span: Duration.fromMillis(ms: GRACE_MS)); }
+            Optional<NatsError> cause = ahead.cause(batch: batch, until: until);
+            := Result::Err(error: rather(cause: give cause, error: ahead.told(error: give e, stream: s, batch: batch, index: n - 1)));
+        }
+        case Taken: Result::Err(error: NatsError::Value(detail: "the answer to a batch is not a stream's"));
+    };
+}

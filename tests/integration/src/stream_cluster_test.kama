@@ -5,7 +5,7 @@ import { core::println, std::collections::DynamicArray, std::concurrent::Isolate
          nats::jetstream::Messages, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PublishOptions, nats::jetstream::ConsumeOptions,
          nats::jetstream::Deliver, nats::jetstream::ReplicaInfo, nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry,
          check, same, ms, secs, Server, configFor, connectWith, freePort, must };
-export { streamClusterTests };
+export { streamClusterTests, again, memberConfig };
 
 fn string memberConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
     return "jetstream: { max_mem: 64M, max_file: 256M }\ncluster { name: \"c\", listen: \"127.0.0.1:${self}\", routes: [\"nats://127.0.0.1:${a}\", \"nats://127.0.0.1:${b}\", \"nats://127.0.0.1:${c}\"] }";

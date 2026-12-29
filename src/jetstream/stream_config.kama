@@ -81,6 +81,8 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
     public fn void setMirrorDirect(bool on) { this.f.setFlag(name: "mirror_direct", value: on); }
     // Let a message have a life of its own (PublishOptions.setTtl). From nats-server 2.11.
     public fn void setAllowMessageTtl(bool on) { this.f.setFlag(name: "allow_msg_ttl", value: on); }
+    // Take messages in batches that are kept together or not at all (`JetStream.publishBatch`). From nats-server 2.12.
+    public fn void setAllowAtomicPublish(bool on) { this.f.setFlag(name: "allow_atomic", value: on); }
     // Leave a marker, kept this long, where the last message of a subject went by age. From nats-server 2.11.
     public fn void setMarkerTtl(Duration ttl) { this.f.setDuration(name: "subject_delete_marker_ttl", value: ttl); }
     // Compress it on disk (S2).
@@ -147,6 +149,7 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
     public const fn Duration markerTtl() { return this.f.duration(name: "subject_delete_marker_ttl"); }
     public const fn bool allowDirect() { return this.f.flag(name: "allow_direct"); }
     public const fn bool allowMessageTtl() { return this.f.flag(name: "allow_msg_ttl"); }
+    public const fn bool allowAtomicPublish() { return this.f.flag(name: "allow_atomic"); }
     public const fn bool isCompressed() { return this.f.text(name: "compression") == "s2"; }
     public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
     // A field as JSON; "null" when it has none.
