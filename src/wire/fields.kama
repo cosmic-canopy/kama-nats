@@ -2,7 +2,7 @@ import { std::collections::ConstView, std::collections::DynamicArray, std::colle
          std::memory::Owned, std::serialization::text::json::JsonValue, 
          std::serialization::text::json::deserializeJsonBuffer, std::serialization::text::json::serializeJsonBuffer,
          std::time::Duration, std::time::Timestamp, std::time::TimeError, nats::NatsError, nats::wire::JsonObject, nats::wire::quoted };
-export { Fields };
+export { Fields, cleanJson };
 
 // nats::wire — a JSON object kept as it came, read and changed by field. JetStream's configurations and reports are these:
 // each field is kept as its own JSON text, one this client does not know included, so that reading a stream's
@@ -144,4 +144,10 @@ type resource Fields implements Sendable, Copyable<This>(bare: give) {
 fn string textOf(const ref JsonValue v) {
     Result<string, Owned<Error>> r = serializeJsonBuffer(v: v);
     return match (give r) { case Ok(value: s): give s; case Err(error: e): "null"; };
+}
+
+// Any JSON value, as this client writes it. `Value` when it is none.
+fn Result<string, NatsError> cleanJson(const ref string json) {
+    Result<JsonValue, Owned<Error>> r = deserializeJsonBuffer::<JsonValue>(src: copy json, strict: false);
+    return match (give r) { case Ok(value: v): Result::Ok(value: textOf(v: v)); case Err(error: e): Result::Err(error: NatsError::Value(detail: "this is not JSON: ".concat(other: e.message()))); };
 }

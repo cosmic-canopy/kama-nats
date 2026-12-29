@@ -1,12 +1,12 @@
 # @kama/nats
 
 The [NATS](https://nats.io) client for [kama](https://kama-lang.org): publish, subscribe, request and reply, queue
-groups, JetStream streams and consumers, key-value buckets, and object stores. It speaks the NATS protocol directly, in
+groups, JetStream streams and consumers, key-value buckets, object stores, and services. It speaks the NATS protocol directly, in
 kama, over `std::net`, so there is no C client to install. TLS comes from [`@kama/tls`](https://github.com/cosmic-canopy/kama-tls)
 and nkey signatures from [`@kama/sodium`](https://github.com/cosmic-canopy/kama-sodium).
 
 > **Status: 0.1.0.** Tested live on nats-server 2.11, 2.12, 2.14 and 2.15, alone and as a cluster of three, on macOS and
-> Linux. The services framework and WebSocket connections are not written yet: see the
+> Linux. WebSocket connections are not written yet: see the
 > [roadmap](https://github.com/cosmic-canopy/kama-nats/blob/main/docs/ROADMAP.md). In 0.x, a minor version may break the
 > API. Needs **kama ≥ 0.9.1331**.
 
@@ -333,6 +333,82 @@ fn uint8 main() {
 - **More than bytes.** `updateMeta` changes a name, a description, headers and metadata; `addLink` makes a name for an
   object of this bucket or another; `remove`, `list` and `watch` do what they do for keys; `seal` ends all change.
 
+## Services
+
+A service answers requests under a name and a version, and anyone can find it, ask what it is and see how it does: with the
+`nats` command (`nats micro ls`, `nats micro stats greeter`), from kama, or from any other NATS client. Run it as often as there
+is work for. The instances share its requests, and need no other registry than NATS.
+
+```kama
+import { core::println, std::collections::DynamicArray, std::concurrent::Isolate, std::time::Duration, nats::Connection, nats::Client, nats::Message, nats::NatsError,
+         nats::service::Service, nats::service::ServiceConfig, nats::service::EndpointConfig, nats::service::Endpoint, nats::service::Request,
+         nats::service::Discovery, nats::service::ServicePing };
+
+fn void greet(Endpoint requests) {
+    while (true) {
+        Result<Optional<Request>, NatsError> got = requests.next(timeout: Optional::None);
+        // An error is the end: the service has stopped.
+        Optional<Request> came = match (give got) { case Ok(value: r): give r; case Err(error: e): { return; } };
+        Request request = match (give came) { case Some(value: r): give r; case None: { continue; } };
+        match (request.text()) {
+            case Ok(value: name): { _ = request.respondText(text: "hello, ${name}"); }
+            case Err(error: e): { _ = request.respondError(code: 400, description: e.message()); }
+        };
+        // Dropped here, and counted.
+    }
+}
+
+fn Result<Unit, NatsError> use(Client client) {
+    Result<Message, NatsError> asked = client.requestText(subject: "greet", text: "joe", timeout: Duration.fromSecs(s: 2i64));
+    Message answer = match (give asked) { case Ok(value: m): give m; case Err(error: e): { return Result::Err(error: give e); } };
+    println(s: match (answer.text()) { case Ok(value: t): give t; case Err(error: e): "(not text)"; });
+
+    Discovery greeters = Discovery.of(client: give client);
+    greeters.setName(name: "greeter");
+    Result<DynamicArray<ServicePing>, NatsError> found = greeters.ping();
+    DynamicArray<ServicePing> all = match (give found) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    foreach (const ref ServicePing p in all) { string id = p.id(); println(s: "greeter ${id} is there"); }
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn Result<Unit, NatsError> run() {
+    Result<Connection, NatsError> made = Connection.open(url: "nats://127.0.0.1:4222");
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Service, NatsError> started = Service.start(client: conn.client(), config: ServiceConfig.make(name: "greeter", version: "1.0.0"));
+    Service service = match (give started) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Endpoint, NatsError> added = service.addEndpoint(config: EndpointConfig.make(name: "greet"));
+    Endpoint requests = match (give added) { case Ok(value: e): give e; case Err(error: e): { return Result::Err(error: give e); } };
+    Isolate reader = spawn greet(requests: give requests);
+
+    Result<Unit, NatsError> used = use(client: conn.client());
+    // Before `reader` is dropped, on every path.
+    service.stop();
+    return give used;
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+- **An endpoint is a queue you read**, as a subscription is, one request at a time. When one reader is too slow, `share()` gives
+  another isolate a reader of the same endpoint: each request goes to one of them, and they are counted together. A `Request` may
+  also be handed to another isolate and answered there.
+- **A request is counted when it is dropped**, with the time since `next` gave it. `respondError` counts it as failed. One that is
+  dropped without an answer leaves its caller waiting, so answer on every path.
+- **Subjects and queue groups.** An endpoint listens on its name, unless `setSubject` says another. `service.group(name: "orders")`
+  puts `orders.` before those of its endpoints. All are in the queue group `q`; `setQueue` names another, and with `setNoQueue`
+  every instance gets every request, which finds the fastest.
+- **Stopping loses nothing.** `service.stop()` takes no more requests, hands out those that have come, and then `next` says
+  `Ended`. Call it, or `drain` or `close` on the connection, before a function that spawned readers returns, as for
+  [subscriptions](#ending-without-losing-anything).
+- **Asking a service.** An error is an answer like any other: `ServiceError::of(message:)` tells whether a message is one.
+  `Discovery` finds services with `ping`, `info` and `stats`. It gathers answers for up to 2 s, or until none has come for 300 ms
+  (`setWait`), so one that is slow may be missing.
+- **Permissions.** A service listens on `$SRV.>`. A user who may not has a service that works and that nobody finds, and
+  the connection's `Refused` events say so.
+
 ## Errors
 
 Everything that can fail answers `Result<…, NatsError>`, and `message()` puts any of them in words.
@@ -369,6 +445,7 @@ Each is a project of its own that reads `NATS_URL` and checks its own result. `t
 | [jetstream_worker](examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
 | [key_value](examples/key_value/src/main.kama) | settings that are watched, and a counter many can change |
 | [object_store](examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |
+| [service](examples/service/src/main.kama) | a service with two endpoints, five readers and an error; found, and its statistics read |
 | [resilient](examples/resilient/src/main.kama) | what a long-running service sets and logs |
 
 ## Tests

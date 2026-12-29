@@ -1,0 +1,50 @@
+import { nats::wire::plain };
+export { isVersion };
+
+// nats::wire — whether a text is a version by Semantic Versioning 2.0.0, which a service's must be (ADR-32): three numbers,
+// then perhaps `-` and what comes before a release, then perhaps `+` and what is said of the build.
+
+fn bool isVersion(const ref string s) {
+    isize at = 0;
+    int32 part = 0;
+    while (part < 3) {
+        if (part > 0) { if (at >= s.length() || s[at] != 46ui8) { return false; } at = at + 1; }
+        at = numberEnd(s: s, from: at);
+        if (at < 0) { return false; }
+        part = part + 1;
+    }
+    if (at < s.length() && s[at] == 45ui8) {
+        at = wordsEnd(s: s, from: at + 1, counted: true);
+        if (at < 0) { return false; }
+    }
+    if (at < s.length() && s[at] == 43ui8) {
+        at = wordsEnd(s: s, from: at + 1, counted: false);
+        if (at < 0) { return false; }
+    }
+    return at == s.length();
+}
+
+fn bool digit(uint8 b) { return b >= 48ui8 && b <= 57ui8; }
+
+// Where the number that starts at `from` ends; -1 when there is none, or it has a zero before it.
+fn isize numberEnd(const ref string s, isize from) {
+    isize i = from;
+    while (i < s.length() && digit(b: s[i])) { i = i + 1; }
+    if (i == from || (i > from + 1 && s[from] == 48ui8)) { return -1; }
+    return i;
+}
+
+// Where the words between dots that start at `from` end; -1 when one is empty. Where they are `counted`, one of digits alone
+// is a number, and has no zero before it.
+fn isize wordsEnd(const ref string s, isize from, bool counted) {
+    isize i = from;
+    while (true) {
+        isize start = i;
+        bool number = true;
+        // Letters, digits and -; `plain` has _ too.
+        while (i < s.length() && plain(b: s[i]) && s[i] != 95ui8) { if (!digit(b: s[i])) { number = false; } i = i + 1; }
+        if (i == start || (counted && number && i > start + 1 && s[start] == 48ui8)) { return -1; }
+        if (i >= s.length() || s[i] != 46ui8) { return i; }
+        i = i + 1;
+    }
+}

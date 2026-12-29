@@ -1,0 +1,110 @@
+import { std::collections::DynamicArray, std::time::Duration, std::time::Instant, std::time::monotonicNow,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::Status, nats::Subscription, nats::wire::Deadline, nats::wire::Fields, nats::wire::checkId, nats::wire::checkLabel,
+         nats::wire::PING, nats::wire::INFO, nats::wire::STATS, ServicePing, ServiceInfo, ServiceStats };
+export { Discovery };
+
+// Finds the services there are, of any client in any language: all of them, those of one name, or a single instance.
+//
+//     Discovery greeters = Discovery.of(client: conn.client());
+//     greeters.setName(name: "greeter");
+//     Result<DynamicArray<ServiceStats>, NatsError> got = greeters.stats();
+//
+// Each call asks once and gathers the answers, for up to 2 s, or until none has come for 300 ms. Nobody knows how many there
+// should be, so one that is slow or far may be missing. The list is empty when none answered.
+type resource Discovery implements Sendable, Copyable<This>(bare: give) {
+    Client client;
+    string prefix = "$SRV";
+    string name = "";
+    string id = "";
+    Duration most;
+    Duration quiet;
+
+    public ctor of(Client client) { this.client = give client; this.most = Duration.fromSecs(s: 2i64); this.quiet = Duration.fromMillis(ms: 300i64); }
+    public ctor copy(ref Discovery source) {
+        this.client = copy source.client; this.prefix = copy source.prefix; this.name = copy source.name; this.id = copy source.id; this.most = source.most; this.quiet = source.quiet;
+    }
+
+    // Only those of this name.
+    public fn void setName(string name) { this.name = give name; this.id = ""; }
+    // Only this one. Its answer ends the wait.
+    public fn void setInstance(string name, string id) { this.name = give name; this.id = give id; }
+    // Where another account's services are imported under a prefix of its own, in place of `$SRV`.
+    public fn void setPrefix(string prefix) { this.prefix = give prefix; }
+    // How long to gather at most, and how long after the last answer.
+    public fn void setWait(Duration most, Duration quiet) { this.most = most; this.quiet = quiet; }
+
+    public fn Result<DynamicArray<ServicePing>, NatsError> ping() {
+        DynamicArray<Duration> took = DynamicArray.empty();
+        Result<DynamicArray<Fields>, NatsError> got = this.gather(verb: PING, took: took);
+        DynamicArray<Fields> each = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<ServicePing> all = DynamicArray.empty();
+        isize i = 0;
+        while (i < each.length()) { all.add(item: ServicePing.of(fields: copy each[i], took: took[i])); i = i + 1; }
+        return Result::Ok(value: give all);
+    }
+    public fn Result<DynamicArray<ServiceInfo>, NatsError> info() {
+        DynamicArray<Duration> took = DynamicArray.empty();
+        Result<DynamicArray<Fields>, NatsError> got = this.gather(verb: INFO, took: took);
+        DynamicArray<Fields> each = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<ServiceInfo> all = DynamicArray.empty();
+        foreach (const ref Fields f in each) { all.add(item: ServiceInfo.of(fields: copy f)); }
+        return Result::Ok(value: give all);
+    }
+    public fn Result<DynamicArray<ServiceStats>, NatsError> stats() {
+        DynamicArray<Duration> took = DynamicArray.empty();
+        Result<DynamicArray<Fields>, NatsError> got = this.gather(verb: STATS, took: took);
+        DynamicArray<Fields> each = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<ServiceStats> all = DynamicArray.empty();
+        foreach (const ref Fields f in each) { all.add(item: ServiceStats.of(fields: copy f)); }
+        return Result::Ok(value: give all);
+    }
+
+    // The answers that read, and beside each how long it took to come.
+    unsafe fn Result<DynamicArray<Fields>, NatsError> gather(const ref string verb, ref DynamicArray<Duration> took) {
+        string subject = this.prefix.concat(other: ".").concat(other: verb);
+        bool one = this.id.length() > 0;
+        if (this.name.length() > 0 || one) {
+            Optional<NatsError> wrong = checkLabel(what: "a service", name: this.name);
+            match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+            subject = subject.concat(other: ".").concat(other: this.name);
+        }
+        if (one) {
+            if (!checkId(id: this.id)) { return Result::Err(error: NatsError::Usage(detail: "this is no service's id: \"".concat(other: this.id).concat(other: "\""))); }
+            subject = subject.concat(other: ".").concat(other: this.id);
+        }
+        DynamicArray<Fields> all = DynamicArray.empty();
+        int64 epoch = this.client.stats().reconnects;
+        string inbox = this.client.newInbox();
+        Result<Subscription, NatsError> made = this.client.subscribe(subject: inbox);
+        Subscription answers = match (give made) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+        Instant from = monotonicNow();
+        Deadline until = Deadline.after(span: this.most);
+        Result<Unit, NatsError> asked = this.client.publishWith(subject: subject, headers: Headers.empty(), reply: Optional::Some(value: give inbox), data: "".bytes());
+        match (give asked) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        bool some = false;
+        while (true) {
+            Duration left = until.remaining();
+            if (some && this.quiet < left) { left = this.quiet; }
+            Result<Optional<Message>, NatsError> got = answers.next(timeout: Optional::Some(value: left));
+            Optional<Message> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
+            Message m = match (give came) { case Some(value: x): give x; case None: { break; } };
+            // Nobody is there.
+            if (m.status() == 503 && m.data().length() == 0) { return Result::Ok(value: give all); }
+            some = true;
+            match (Fields.parse(bytes: m.data())) {
+                case Ok(value: f): {
+                    bool service = f.text(name: "name").length() > 0 && f.text(name: "id").length() > 0;
+                    if (!service) { continue; }
+                    took.add(item: from.elapsed());
+                    all.add(item: give f);
+                    if (one) { return Result::Ok(value: give all); }
+                }
+                // Not a service's.
+                case Err(error: e): { }
+            };
+        }
+        // Whoever answered to the connection that is gone was not heard.
+        if (this.client.status() != Status::Connected || this.client.stats().reconnects != epoch) { return Result::Err(error: NatsError::Disconnected); }
+        return Result::Ok(value: give all);
+    }
+}

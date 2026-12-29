@@ -1,17 +1,17 @@
 # Roadmap
 
-Where this is, 2026-12-28: 0.1.0 is written and not yet published. Core NATS, JetStream, key-value buckets and object
-stores are done, on kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
+Where this is, 2026-12-29: 0.1.0 is written and not yet published. Core NATS, JetStream, key-value buckets, object stores and
+services are done, on kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
 what comes next, and why things are as they are.
 
-On macOS arm64 everything passed on that day: the unit tests, all 96 live runs (twelve groups, nats-server 2.11, 2.12, 2.14
+On macOS arm64 everything passed on that day: the unit tests, all 104 live runs (thirteen groups, nats-server 2.11, 2.12, 2.14
 and 2.15, debug and release), the README's programs and the examples.
 
 ## Before 0.1.0 is published
 
 1. **The last commit's CI run is green**: <https://github.com/cosmic-canopy/kama-nats/actions>. That of 3463ba5 was, throughout:
-   unit on Linux x64 and macOS arm64, live against all four servers. (The Linux unit job of 3459be7 had failed. The test
-   program had a race that a slow machine loses, found with `taskpolicy -b`, and was most likely that.)
+   unit on Linux x64 and macOS arm64, live against all four servers. That of 4f2d444 was too, but for macOS, which never ran:
+   GitHub had no such machine free for 15 minutes, and cancelled the job. Such a job is to be run again, not looked into.
 2. The version's date in CHANGELOG.md, in place of "Unreleased".
 3. `kama publish kama.json --dry-run`, read through. It needs everything committed, and lists what would ship.
 4. Publishing itself, which only the owner decides.
@@ -20,13 +20,12 @@ and 2.15, debug and release), the README's programs and the examples.
 
 | | what | notes |
 |---|---|---|
-| 1 | Services (micro) | ADR-32. Queue subscriptions with `$SRV` discovery and statistics |
-| 2 | Direct get in batches, and a request with many answers | ADR-31, ADR-47. The first makes reading many keys one round trip |
-| 3 | Atomic batch publish | ADR-50, server 2.12 |
-| 4 | Priority groups and pinned consumers | ADR-42, server 2.11 |
-| 5 | KV buckets that mirror or source others | |
-| 6 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
-| 7 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+| 1 | Direct get in batches, and a request with many answers | ADR-31, ADR-47. The first makes reading many keys one round trip. `Discovery.gather` (`src/service/discovery.kama`) is the second already, for services alone: it goes when there is one for all |
+| 2 | Atomic batch publish | ADR-50, server 2.12 |
+| 3 | Priority groups and pinned consumers | ADR-42, server 2.11 |
+| 4 | KV buckets that mirror or source others | |
+| 5 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
+| 6 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read.
@@ -126,15 +125,41 @@ ADR-20, with nats.go's names on the wire: the stream `OBJ_<bucket>`, chunks at `
 - **Metadata that does not read is passed over by `list` and `watch`**: one publisher must not end every watch.
 - **`mtime` is not written**, as the ADR says; the time is the message's.
 
+### Services
+
+ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services, which nats.go cannot do.
+
+- **An endpoint is read, not given a handler**, like everything else here. nats.go calls an endpoint's handler for one request at
+  a time, so nothing is lost by it; `Endpoint.share` is what there is for more, one subscription in the queue group for each
+  reader and one line in the statistics for all. Without a queue group it is refused, as each reader would get every request.
+- **A request is over when it is dropped**: that is what the ADR's "when its handler returns" is here. It holds for one that
+  was handed to another isolate, too.
+- **One isolate for each service answers `$SRV`**, with nine subscriptions as in nats.go, so that a service whose readers are all busy
+  is still seen. It costs a thread, which a service, being few and long-lived, can afford.
+- **`stop` drains; dropping the service does not wait for the server.** A drain ends with the server's PONG, and a server that is
+  frozen sends none. So the drop ends the isolate that answers `$SRV` at once, and only the endpoints are drained.
+- **An endpoint whose last reader is dropped is gone from INFO and STATS**, for nobody reads its requests. One that has ended stays,
+  for a last look at its numbers. (nats.go removes all at `Stop`.)
+- **An error is always told.** A line break in its words becomes a blank, and no words become `error <code>`: refused, as in any
+  other header, the caller would wait for an answer until its timeout. (nats.go refuses an empty description.)
+- **An error code is a number**, as the ADR has it; nats.go takes any text. One that is not a number reads as 0.
+- **What a full endpoint drops is not counted as its error** (nats.go counts the first): `Endpoint.dropped` and the `SlowConsumer` event
+  tell. A subject that the server refuses is counted.
+- **No callback says that a service has stopped**: its readers are told `Ended`.
+- **`Discovery` says `Disconnected` when the connection was lost while it gathered**, not that there are few services. An empty list
+  is what nobody's answer means; a service that is there and says nothing cannot be told from none.
+
 ## How it is tested
 
 - `tools/test.sh`: the pure layers and the connection's state. The parser meets every cut in the middle of a frame, and the
   nkey vectors are OpenSSL's. The driver runs against a server that is played on loopback, slow or odd as no real one is
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
-  worst moment. The object digests are nats.go's own test data.
-- `tools/test-integration.sh`: twelve groups against four server versions, debug and release. They kill and restart
+  worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
+- `tools/test-integration.sh`: thirteen groups against four server versions, debug and release. They kill and restart
   servers under load, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, and
   let credentials expire and be renewed.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
   metadata, and the streams' configurations compared. They are the same.
+- Once, by hand, on 2026-12-29, with the same CLI: `nats micro list`, `ping`, `info`, `request` and `stats` against a service of this
+  package, and `Discovery` against the CLI's own demo service.
 - `tools/check-readme.sh` and `tools/check-examples.sh`: every program a reader may copy.

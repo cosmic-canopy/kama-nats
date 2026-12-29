@@ -110,6 +110,14 @@ type resource Client implements Sendable, Copyable<This>(bare: give) {
         return Result::Ok(value: Subscription.make(core: copy this.core, waker: copy this.waker, bell: give bell, sid: sid));
     }
 
+    // End another's subscription: once what the server has sent it has come, or `now`. For a service, whose endpoints are read
+    // elsewhere.
+    unsafe fn void endOne(int64 sid, bool now) {
+        borrow this.core.lock().value() as c { if (now) { c.unsubscribe(sid: sid, most: 0i64); } else { c.drainOne(sid: sid); } }
+        this.waker.wake();
+    }
+    friend nats::service::Service::end[endOne];
+
     // A subject nobody else uses, to receive answers at: subscribe to it, then publish with it as the reply.
     public unsafe fn string newInbox() {
         string s = "";

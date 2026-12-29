@@ -1,0 +1,263 @@
+import { std::collections::DynamicArray, std::concurrent::Locked, std::net::Interest, std::time::Duration, std::time::Timestamp, std::time::unixNow,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::Subscription, nats::Watch, nats::checkQueue, nats::wire::Fields, nats::wire::plain };
+export { Board, Row, QueueRule, Monitor, monitor, checkLabel, errorHeaders, PING, INFO, STATS };
+
+// nats::wire — what a service (ADR-32) knows of itself, behind one lock that its endpoints, their requests and its monitor
+// share, and the monitor: the isolate that answers whoever asks for it. This lock and `Core`'s are never held together.
+
+comptime string PING = "PING";
+comptime string INFO = "INFO";
+comptime string STATS = "STATS";
+// What each answer says it is.
+comptime string TYPE = "io.nats.micro.v1.";
+
+// A service's and an endpoint's name is letters, digits, _ and - alone.
+fn Optional<NatsError> checkLabel(const ref string what, const ref string name) {
+    bool bad = name.length() == 0;
+    foreach (uint8 b in name) { if (!plain(b: b)) { bad = true; } }
+    if (!bad) { return Optional::None; }
+    return Optional::Some(value: NatsError::Usage(detail: what.concat(other: " cannot be named \"").concat(other: name).concat(other: "\": a name has letters, digits, _ and - alone")));
+}
+
+// The headers that make an answer an error, after `with`. They are always made, for whoever asked would wait in vain
+// otherwise: a line break in the words, which no header can have, becomes a blank, and no words at all become the code.
+fn Headers errorHeaders(int32 code, const ref string description, const ref Headers with) {
+    Headers all = copy with;
+    string words = description.replace(old: "\r", with: " ").replace(old: "\n", with: " ");
+    if (words.trim().length() == 0) { words = "error ${code}"; }
+    _ = all.set(name: "Nats-Service-Error", value: give words);
+    _ = all.set(name: "Nats-Service-Error-Code", value: "${code}");
+    return give all;
+}
+
+// Which queue group an endpoint is in, as one level says it: the service, a group or the endpoint. Saying nothing leaves it
+// to the level above; saying that there is none does not.
+type resource QueueRule implements Sendable, Copyable<This>(bare: give) {
+    string name = "";
+    bool said = false;
+    bool alone = false;
+    public ctor unsaid() { }
+    public ctor of(string name) { this.name = give name; this.said = true; }
+    public ctor copy(ref QueueRule source) { this.name = copy source.name; this.said = source.said; this.alone = source.alone; }
+    public fn void set(string name) { this.name = give name; this.said = true; this.alone = false; }
+    public fn void setNone() { this.name = ""; this.said = true; this.alone = true; }
+    public const fn QueueRule under(const ref QueueRule above) { if (this.said) { return copy this; } return copy above; }
+    // "" for none.
+    public const fn const ref string queue() { return this.name; }
+    public const fn Optional<NatsError> wrong() { if (!this.said || this.alone) { return Optional::None; } return checkQueue(s: this.name); }
+}
+
+// One endpoint: what it is, how it has done, and the subscriptions its readers have.
+type resource Row implements Sendable {
+    int64 number = 0i64;
+    string name;
+    string subject;
+    string queue;
+    string metadata;
+    int64 requests = 0i64;
+    int64 errors = 0i64;
+    string lastError = "";
+    int64 nanos = 0i64;
+    string data = "";
+    DynamicArray<int64> sids;
+
+    // `metadata` is a JSON object.
+    public ctor make(string name, string subject, string queue, string metadata, int64 sid) {
+        this.name = give name; this.subject = give subject; this.queue = give queue; this.metadata = give metadata;
+        this.sids = DynamicArray.empty(); this.sids.add(item: sid);
+    }
+    public const fn int64 id() { return this.number; }
+    public fn void setId(int64 number) { this.number = number; }
+    public const fn const ref DynamicArray<int64> readers() { return this.sids; }
+    public fn void join(int64 sid) { this.sids.add(item: sid); }
+    // One reader less: how many are left.
+    public fn isize leave(int64 sid) {
+        isize at = this.sids.indexOf(item: sid);
+        if (at >= 0) { int64 gone = this.sids.remove(index: at); }
+        return this.sids.length();
+    }
+
+    public fn void count(int64 nanos, const ref string failure) {
+        this.requests = this.requests + 1i64;
+        this.nanos = this.nanos + nanos;
+        if (failure.length() > 0) { this.fail(why: failure); }
+    }
+    public fn void fail(const ref string why) { this.errors = this.errors + 1i64; this.lastError = copy why; }
+    public fn void setData(string json) { this.data = give json; }
+    public fn void reset() { this.requests = 0i64; this.errors = 0i64; this.lastError = ""; this.nanos = 0i64; }
+
+    const fn Fields named() {
+        Fields f = Fields.empty();
+        f.setText(name: "name", value: this.name);
+        f.setText(name: "subject", value: this.subject);
+        f.setText(name: "queue_group", value: this.queue);
+        return give f;
+    }
+    public const fn string info() {
+        Fields f = this.named();
+        f.setRaw(name: "metadata", json: copy this.metadata);
+        return f.json();
+    }
+    public const fn string stats() {
+        Fields f = this.named();
+        f.setNumber(name: "num_requests", value: this.requests);
+        f.setNumber(name: "num_errors", value: this.errors);
+        f.setText(name: "last_error", value: this.lastError);
+        f.setNumber(name: "processing_time", value: this.nanos);
+        int64 average = 0i64;
+        if (this.requests > 0i64) { average = this.nanos / this.requests; }
+        f.setNumber(name: "average_processing_time", value: average);
+        if (this.data.length() > 0) { f.setRaw(name: "data", json: copy this.data); }
+        return f.json();
+    }
+}
+
+type resource Board implements Sendable {
+    string name;
+    string id;
+    string version;
+    string description;
+    string metadata;
+    Timestamp started;
+    bool stopped = false;
+    DynamicArray<Row> rows;
+    int64 last = 0i64;
+
+    // `metadata` is a JSON object.
+    public unsafe ctor make(string name, string id, string version, string description, string metadata) {
+        this.name = give name; this.id = give id; this.version = give version; this.description = give description; this.metadata = give metadata;
+        this.started = unixNow(); this.rows = DynamicArray.empty();
+    }
+
+    // ---- Endpoints ----
+
+    // One more endpoint: its number, or None when the service has stopped.
+    public fn Optional<int64> add(Row row) {
+        if (this.stopped) { Row unused = give row; return Optional::None; }
+        this.last = this.last + 1i64;
+        row.setId(number: this.last);
+        this.rows.add(item: give row);
+        return Optional::Some(value: this.last);
+    }
+    // One more reader of an endpoint: false when the service has stopped.
+    public fn bool join(int64 row, int64 sid) {
+        isize at = this.find(row: row);
+        if (this.stopped || at < 0) { return false; }
+        this.rows[at].join(sid: sid);
+        return true;
+    }
+    // A reader is gone. An endpoint whose last one gave it up before its end is one no more; one that has ended is kept, for
+    // whoever looks at the statistics last.
+    public fn void leave(int64 row, int64 sid, bool ended) {
+        isize at = this.find(row: row);
+        if (at < 0) { return; }
+        isize left = this.rows[at].leave(sid: sid);
+        if (left == 0 && !ended && !this.stopped) { Row gone = this.rows.remove(index: at); }
+    }
+    public fn void count(int64 row, int64 nanos, const ref string failure) { isize at = this.find(row: row); if (at >= 0) { this.rows[at].count(nanos: nanos, failure: failure); } }
+    public fn void fail(int64 row, const ref string why) { isize at = this.find(row: row); if (at >= 0) { this.rows[at].fail(why: why); } }
+    public fn void setData(int64 row, const ref string json) { isize at = this.find(row: row); if (at >= 0) { this.rows[at].setData(json: copy json); } }
+    const fn isize find(int64 row) {
+        isize i = 0;
+        while (i < this.rows.length()) { if (this.rows[i].id() == row) { return i; } i = i + 1; }
+        return -1;
+    }
+
+    // Take no more endpoints or readers: the subscriptions of those there are.
+    public fn DynamicArray<int64> stop() {
+        this.stopped = true;
+        DynamicArray<int64> all = DynamicArray.empty();
+        foreach (const ref Row r in this.rows) { all.addAll(items: r.readers().view()); }
+        return give all;
+    }
+    public const fn bool isStopped() { return this.stopped; }
+    public unsafe fn void reset() { foreach (ref Row r in this.rows) { r.reset(); } this.started = unixNow(); }
+
+    // ---- Answers ----
+
+    const fn Fields identity(const ref string kind) {
+        Fields f = Fields.empty();
+        f.setText(name: "type", value: TYPE.concat(other: kind));
+        f.setText(name: "name", value: this.name);
+        f.setText(name: "id", value: this.id);
+        f.setText(name: "version", value: this.version);
+        f.setRaw(name: "metadata", json: copy this.metadata);
+        return give f;
+    }
+    public const fn Fields ping() { return this.identity(kind: "ping_response"); }
+    public const fn Fields info() {
+        Fields f = this.identity(kind: "info_response");
+        f.setText(name: "description", value: this.description);
+        DynamicArray<string> each = DynamicArray.empty();
+        foreach (const ref Row r in this.rows) { each.add(item: r.info()); }
+        f.setRaw(name: "endpoints", json: listOf(items: each));
+        return give f;
+    }
+    public const fn Fields stats() {
+        Fields f = this.identity(kind: "stats_response");
+        f.setTime(name: "started", value: this.started);
+        DynamicArray<string> each = DynamicArray.empty();
+        foreach (const ref Row r in this.rows) { each.add(item: r.stats()); }
+        f.setRaw(name: "endpoints", json: listOf(items: each));
+        return give f;
+    }
+}
+
+fn string listOf(const ref DynamicArray<string> items) {
+    string all = "[";
+    isize i = 0;
+    while (i < items.length()) {
+        if (i > 0) { all = all.concat(other: ","); }
+        all = all.concat(other: items[i]);
+        i = i + 1;
+    }
+    return all.concat(other: "]");
+}
+
+// Answers `$SRV.PING`, `$SRV.INFO` and `$SRV.STATS`, in an isolate of its own, so that a service whose endpoints are all busy
+// is still seen. It ends with the last of its subscriptions.
+type resource Monitor implements Sendable {
+    Client client;
+    Locked<Board> board;
+    Watch watch;
+    DynamicArray<Subscription> subs;
+
+    // Each of `subs` wakes `watch`.
+    public ctor make(Client client, Locked<Board> board, Watch watch, DynamicArray<Subscription> subs) {
+        this.client = give client; this.board = give board; this.watch = give watch; this.subs = give subs;
+    }
+
+    public unsafe fn void run() {
+        while (this.subs.length() > 0) {
+            // One from each in turn, so that nobody who asks often keeps the others from an answer.
+            bool some = false;
+            isize i = 0;
+            while (i < this.subs.length()) {
+                match (this.subs[i].tryNext()) {
+                    case Ok(value: o): { match (give o) { case Some(value: m): { some = true; this.answer(to: m); } case None: { } }; i = i + 1; }
+                    // Stopped, closed, or refused by the server: without permission for it the service works, unseen.
+                    case Err(error: e): { some = true; Subscription over = this.subs.remove(index: i); }
+                };
+            }
+            if (some) { continue; }
+            bool waited = match (this.watch.wait(interest: Interest::Read, timeoutMs: -1)) { case Ok(value: r): true; case Err(error: e): false; };
+            if (!waited) { return; }
+        }
+    }
+    unsafe fn void answer(const ref Message to) {
+        bool asked = match (to.reply()) { case Some(value: r): true; case None: false; };
+        if (!asked) { return; }
+        Fields f = Fields.empty();
+        bool ping = to.subject().startsWith(prefix: "$SRV.PING");
+        bool info = to.subject().startsWith(prefix: "$SRV.INFO");
+        borrow this.board.lock().value() as b {
+            if (ping) { f = b.ping(); } else if (info) { f = b.info(); } else { f = b.stats(); }
+        }
+        match (this.client.respondText(to: to, text: f.json())) {
+            case Ok(value: u): { }
+            // It is larger than the server takes, for one.
+            case Err(error: e): { _ = this.client.respondWith(to: to, headers: errorHeaders(code: 500, description: e.message(), with: Headers.empty()), data: "".bytes()); }
+        };
+    }
+}
+fn void monitor(Monitor m) { m.run(); }

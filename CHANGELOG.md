@@ -19,4 +19,6 @@ The first version. Needs **kama ≥ 0.9.1331**.
   consumers read in batches, one at a time or for ever; ordered reading.
 - **Key-value buckets**: put, get, create, update by revision, delete, purge, history, keys, watch, and expiry per key.
 - **Object stores**: files and streams of bytes put, got and checked against their digest; metadata, links, list, watch, seal.
+- **Services**: endpoints that answer requests, in groups and queue groups, shared by any number of isolates; found and watched by
+  the `nats` command and every client; and `Discovery`, to find others.
 - `nats::nkeys`: nkeys made, read and used to sign.

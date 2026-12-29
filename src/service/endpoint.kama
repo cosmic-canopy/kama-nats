@@ -1,0 +1,156 @@
+import { std::collections::ConstView, std::concurrent::Locked, std::concurrent::Waker, std::fmt::ParseError, std::fmt::Parseable, std::time::Duration, std::time::Instant, std::time::monotonicNow,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::Subscription, nats::wire::Board, nats::wire::errorHeaders, nats::wire::cleanJson };
+export { Endpoint, Request, ServiceError };
+
+// The requests to one endpoint of a service, in the order they came. It may be moved to another isolate, and is read by one at
+// a time; `share` makes a reader for one more.
+//
+//     Result<Optional<Request>, NatsError> got = greet.next(timeout: Optional::None);
+//
+// It holds requests until they are read, up to its limits, as a `Subscription` does. Dropping the last reader takes the endpoint
+// from the service.
+type resource Endpoint implements Sendable {
+    Client client;
+    Locked<Board> board;
+    Subscription sub;
+    int64 row;
+    string pattern;
+    string queue;
+    bool ended = false;
+
+    ctor make(Client client, Locked<Board> board, Subscription sub, int64 row, string subject, string queue) {
+        this.client = give client; this.board = give board; this.sub = give sub; this.row = row; this.pattern = give subject; this.queue = give queue;
+    }
+    friend Group::addEndpoint[make];
+
+    // The next request, waiting for it: up to `timeout`, or for as long as it takes with None. No request in time is `Ok(None)`.
+    // The end is an error: `Ended` once the service has stopped and everything that came before is handed out, `Closed` when the
+    // connection was closed, `Server` when the server refused the subject.
+    public fn Result<Optional<Request>, NatsError> next(Optional<Duration> timeout) { return this.received(got: this.sub.next(timeout: timeout)); }
+    // The next request, if there is one now.
+    public fn Result<Optional<Request>, NatsError> tryNext() { return this.received(got: this.sub.tryNext()); }
+    unsafe fn Result<Optional<Request>, NatsError> received(Result<Optional<Message>, NatsError> got) {
+        Optional<Message> came = match (give got) {
+            case Ok(value: o): give o;
+            case Err(error: e): {
+                this.ended = true;
+                bool refused = match (e) { case Server(error: s): true; case _: false; };
+                if (refused) { borrow this.board.lock().value() as b { b.fail(row: this.row, why: e.message()); } }
+                return Result::Err(error: give e);
+            }
+        };
+        return match (give came) {
+            case Some(value: m): Result::Ok(value: Optional::Some(value: Request.make(message: give m, client: copy this.client, board: copy this.board, row: this.row)));
+            case None: Result::Ok(value: Optional::None);
+        };
+    }
+    // Have `waker` used whenever a request comes and none was waiting (`Subscription.wakeOnMessage`).
+    public fn void wakeOnRequest(Waker waker) { this.sub.wakeOnMessage(waker: give waker); }
+
+    // One more reader of this endpoint, for another isolate: each request goes to one of them, and the service counts them
+    // together. `Usage` when the endpoint has no queue group, for then each reader would get every request.
+    public unsafe fn Result<Endpoint, NatsError> share() {
+        if (this.queue.length() == 0) { return Result::Err(error: NatsError::Usage(detail: "an endpoint without a queue group cannot be shared: every reader would get every request")); }
+        Result<Subscription, NatsError> made = this.client.queueSubscribe(subject: this.pattern, queue: this.queue);
+        Subscription more = match (give made) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+        bool joined = false;
+        borrow this.board.lock().value() as b { joined = b.join(row: this.row, sid: more.id()); }
+        if (!joined) { return Result::Err(error: NatsError::Usage(detail: "the service has stopped: it takes no new reader")); }
+        return Result::Ok(value: Endpoint.make(client: copy this.client, board: copy this.board, sub: give more, row: this.row, subject: copy this.pattern, queue: copy this.queue));
+    }
+
+    // The subject it listens on, its group's name included.
+    public const fn const ref string subject() { return this.pattern; }
+
+    // Any JSON of the application's own, to be told among the endpoint's statistics from now on. `Value` when it is not JSON.
+    public unsafe fn Result<Unit, NatsError> setData(const ref string json) {
+        Result<string, NatsError> read = cleanJson(json: json);
+        string clean = match (give read) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+        borrow this.board.lock().value() as b { b.setData(row: this.row, json: clean); }
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    // As a `Subscription`'s: how much this reader holds before it drops, how many requests it has dropped, and how many wait.
+    public fn Result<Unit, NatsError> setLimits(int64 messages, int64 bytes) { return this.sub.setLimits(messages: messages, bytes: bytes); }
+    public fn int64 dropped() { return this.sub.dropped(); }
+    public fn int64 pending() { return this.sub.pending(); }
+
+    unsafe ~Endpoint() { borrow this.board.lock().value() as b { b.leave(row: this.row, sid: this.sub.id(), ended: this.ended); } }
+}
+
+// A request to an endpoint. Answer it, and drop it: then it is counted, with the time since it was handed out. It may be moved to
+// another isolate and answered there. One that is dropped without an answer leaves whoever asked waiting, until they give up.
+type resource Request implements Sendable {
+    Message message;
+    Client client;
+    Locked<Board> board;
+    int64 row;
+    Instant from;
+    string failure = "";
+
+    unsafe ctor make(Message message, Client client, Locked<Board> board, int64 row) {
+        this.message = give message; this.client = give client; this.board = give board; this.row = row; this.from = monotonicNow();
+    }
+    friend Endpoint::received[make];
+
+    // The subject it was sent to, where the endpoint's has wildcards.
+    public const fn const ref string subject() { return this.message.subject(); }
+    public const fn ConstView<uint8> data() { return this.message.data(); }
+    // The payload as text; `Value` when it is not UTF-8.
+    public const fn Result<string, NatsError> text() { return this.message.text(); }
+    public const fn const ref Headers headers() { return this.message.headers(); }
+    public const fn Optional<string> header(const ref string name) { return this.message.header(name: name); }
+    // Where the answer goes; None when none was asked for, and then answering is `Usage`.
+    public const fn Optional<string> reply() { return this.message.reply(); }
+
+    public fn Result<Unit, NatsError> respond(ConstView<uint8> data) { return this.respondWith(headers: Headers.empty(), data: data); }
+    public fn Result<Unit, NatsError> respondText(const ref string text) { return this.respond(data: text.bytes()); }
+    public fn Result<Unit, NatsError> respondWith(const ref Headers headers, ConstView<uint8> data) { return this.told(sent: this.client.respondWith(to: this.message, headers: headers, data: data)); }
+
+    // Answer that it failed, and count it as an error. The caller finds the code and the words with `ServiceError`; the codes are
+    // the application's to choose, and HTTP's are what most choose.
+    public fn Result<Unit, NatsError> respondError(int32 code, const ref string description) { return this.respondErrorWith(code: code, description: description, headers: Headers.empty(), data: "".bytes()); }
+    // The same, with headers and a payload.
+    public fn Result<Unit, NatsError> respondErrorWith(int32 code, const ref string description, const ref Headers headers, ConstView<uint8> data) {
+        this.failure = "${code}:".concat(other: description);
+        return this.told(sent: this.client.respondWith(to: this.message, headers: errorHeaders(code: code, description: description, with: headers), data: data));
+    }
+
+    // An answer that could not be sent is an error of the endpoint's too.
+    fn Result<Unit, NatsError> told(Result<Unit, NatsError> sent) {
+        match (sent) { case Ok(value: u): { } case Err(error: e): { this.failure = e.message(); } };
+        return give sent;
+    }
+
+    unsafe ~Request() {
+        int64 took = this.from.elapsed().asNanos();
+        borrow this.board.lock().value() as b { b.count(row: this.row, nanos: took, failure: this.failure); }
+    }
+}
+
+// An answer that says the request failed. NATS hands it to whoever asked as it does any other: look before using one.
+//
+//     Optional<ServiceError> failed = ServiceError::of(message: answer);
+type resource ServiceError implements Error, Sendable, Copyable<This>(bare: give) {
+    int32 number;
+    string words;
+
+    public ctor make(int32 code, string description) { this.number = code; this.words = give description; }
+    // What a message says went wrong; None when it is an answer like any other.
+    public static fn Optional<ServiceError> of(const ref Message message) {
+        Optional<string> words = message.header(name: "Nats-Service-Error");
+        Optional<string> code = message.header(name: "Nats-Service-Error-Code");
+        bool failed = message.headers().has(name: "Nats-Service-Error") || message.headers().has(name: "Nats-Service-Error-Code");
+        if (!failed) { return Optional::None; }
+        int32 number = match (code) { case Some(value: c): match (Parseable::<int32>.parse(text: c)) { case Ok(value: n): n; case Err(error: e): 0; }; case None: 0; };
+        return Optional::Some(value: ServiceError.make(code: number, description: match (give words) { case Some(value: w): give w; case None: ""; }));
+    }
+    public ctor copy(ref ServiceError source) { this.number = source.number; this.words = copy source.words; }
+
+    // 0 when it came without one, or with one that is no number.
+    public const fn int32 code() { return this.number; }
+    public const fn const ref string description() { return this.words; }
+    public const fn string message() { int32 n = this.number; string w = copy this.words; return "the service answers with error ${n}: ${w}"; }
+    // The headers that say it, for an answer that is not sent by a `Request`.
+    public const fn Headers headers() { return errorHeaders(code: this.number, description: this.words, with: Headers.empty()); }
+}

@@ -1,0 +1,102 @@
+import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::wire::Fields };
+export { ServicePing, ServiceInfo, EndpointInfo, ServiceStats, EndpointStats };
+
+// nats::service — what a service says of itself: one's own (`Service.info`, `Service.stats`), or anyone's (`Discovery`). Each is the
+// JSON that every client writes and reads, and `json()` has all of it.
+
+// That it is there.
+type resource ServicePing implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    Duration took;
+    ctor of(Fields fields, Duration took) { this.f = give fields; this.took = took; }
+    friend Discovery::ping[of];
+    public ctor copy(ref ServicePing source) { this.f = copy source.f; this.took = source.took; }
+
+    // The kind of service it is, and which one of them.
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string id() { return this.f.text(name: "id"); }
+    public const fn string version() { return this.f.text(name: "version"); }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    // How long its answer took to come.
+    public const fn Duration roundTrip() { return this.took; }
+    public const fn string json() { return this.f.json(); }
+}
+
+// What it is.
+type resource ServiceInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    ctor of(Fields fields) { this.f = give fields; }
+    friend Service::info[of];
+    friend Discovery::info[of];
+    public ctor copy(ref ServiceInfo source) { this.f = copy source.f; }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string id() { return this.f.text(name: "id"); }
+    public const fn string version() { return this.f.text(name: "version"); }
+    public const fn string description() { return this.f.text(name: "description"); }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    public const fn DynamicArray<EndpointInfo> endpoints() {
+        DynamicArray<EndpointInfo> all = DynamicArray.empty();
+        DynamicArray<Fields> each = this.f.inners(name: "endpoints");
+        foreach (const ref Fields e in each) { all.add(item: EndpointInfo.of(fields: copy e)); }
+        return give all;
+    }
+    public const fn string json() { return this.f.json(); }
+}
+
+type resource EndpointInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    ctor of(Fields fields) { this.f = give fields; }
+    friend ServiceInfo::endpoints[of];
+    public ctor copy(ref EndpointInfo source) { this.f = copy source.f; }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string subject() { return this.f.text(name: "subject"); }
+    // Its queue group; "" when it has none.
+    public const fn string queue() { return this.f.text(name: "queue_group"); }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+}
+
+// How it does.
+type resource ServiceStats implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    ctor of(Fields fields) { this.f = give fields; }
+    friend Service::stats[of];
+    friend Discovery::stats[of];
+    public ctor copy(ref ServiceStats source) { this.f = copy source.f; }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string id() { return this.f.text(name: "id"); }
+    public const fn string version() { return this.f.text(name: "version"); }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    // Since when it counts: its start, or its last `reset`.
+    public const fn Optional<Timestamp> started() { return this.f.time(name: "started"); }
+    public const fn DynamicArray<EndpointStats> endpoints() {
+        DynamicArray<EndpointStats> all = DynamicArray.empty();
+        DynamicArray<Fields> each = this.f.inners(name: "endpoints");
+        foreach (const ref Fields e in each) { all.add(item: EndpointStats.of(fields: copy e)); }
+        return give all;
+    }
+    public const fn string json() { return this.f.json(); }
+}
+
+type resource EndpointStats implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    ctor of(Fields fields) { this.f = give fields; }
+    friend ServiceStats::endpoints[of];
+    public ctor copy(ref EndpointStats source) { this.f = copy source.f; }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string subject() { return this.f.text(name: "subject"); }
+    public const fn string queue() { return this.f.text(name: "queue_group"); }
+    // How many requests it is done with, and how many of them failed.
+    public const fn int64 requests() { return this.f.number(name: "num_requests"); }
+    public const fn int64 errors() { return this.f.number(name: "num_errors"); }
+    // The last failure, "404:no such user"; "" when there was none.
+    public const fn string lastError() { return this.f.text(name: "last_error"); }
+    // How long all of them took together, and one of them on average.
+    public const fn Duration processingTime() { return this.f.duration(name: "processing_time"); }
+    public const fn Duration averageProcessingTime() { return this.f.duration(name: "average_processing_time"); }
+    // The JSON that the application tells of it (`Endpoint.setData`); "" when it tells none.
+    public const fn string data() { if (!this.f.has(name: "data")) { return ""; } return this.f.raw(name: "data"); }
+}

@@ -18,20 +18,21 @@ kind of package; read how they did it, and do not depend on them.
 | `src/*.kama` | the public core: `Connection`, `Client`, `Subscription`, `Message`, `Config`, `NatsError` |
 | `src/wire/` (internal) | `core.kama` is the state everyone shares, behind one lock; `driver.kama`, the isolate that owns the socket; `opener.kama`, one connect; `reader.kama`, the protocol parser; `api.kama` and `pull.kama`, JetStream's requests |
 | `src/secure/` (internal) | TLS over any `Transport` |
-| `src/jetstream/`, `src/kv/`, `src/object/`, `src/nkeys/` | public modules of their own; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama` |
+| `src/jetstream/`, `src/kv/`, `src/object/`, `src/service/`, `src/nkeys/` | public modules of their own; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama`. `board.kama` there is a service's state, and the isolate that answers `$SRV` |
 
 ## Rules of this code
 
 - **The lock of `Core` is never held over a wait**, and nothing that runs under it may take it again. Whoever must wait
   leaves a channel's sender in `Core`, lets go of the lock, and waits on the receiver.
+- **The lock of a service's `Board` and that of `Core` are never held together.**
 - **Nothing that was handed to the socket is sent again.** `Core.lose` is where that is decided.
 - **After a write that went out whole the driver asks `Core.wrote()`** before it sleeps: whoever published meanwhile saw bytes
   waiting and did not wake it.
 - **Whatever comes from the server is checked before it is used**: sizes before allocating, numbers with `try cast`.
 - **A subject, a header or a name is checked before it reaches the wire**: a line break in one would be a command.
 - **A login never appears in an error or an event.**
-- An isolate that reads a subscription must end before its `Connection` is dropped. In a test or an example, call `close` or
-  `drain` on every path, or it hangs.
+- An isolate that reads a subscription must end before its `Connection` is dropped, and one that reads an endpoint before its
+  `Service` is. In a test or an example, call `close`, `drain` or `Service.stop` on every path, or it hangs.
 
 ## Checks
 
@@ -42,13 +43,14 @@ tools/test-integration.sh [group…]       # live; --server V and --mode debug|r
 tools/check-readme.sh; tools/check-examples.sh
 ```
 
-- The whole live matrix is 96 runs, and takes about 80 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
+- The whole live matrix is 104 runs, and takes about 80 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
 - **A fix comes with a test that fails without it**: undo the fix in a copy, and see the test fail.
 - The live tests download pinned nats-servers (`tools/nats.sh`) into `out/`, and each group starts its own on free ports.
   `tools/with-server.sh CMD` runs anything against a fresh one.
 - A server's odd behaviour is played: `tests/unit/wire_test.kama` over loopback, `pull_test.kama` in memory, and
-  `object_test.kama` an object store in memory, which goes wrong when it is told to (`arm`).
+  `object_test.kama` an object store in memory, which goes wrong when it is told to (`arm`). In `service_test.kama` the test itself
+  is the server, step by step (`Stand`).
 - `tests/unit` reaches internal modules, so `tools/test.sh` compiles it inside a copy of `src/` (KNA-3).
 - After a server of a cluster is killed or comes back, a call may go unanswered, on nats-server 2.12 for 45 s and more. A test
   asks again, as an application must (`again` in `stream_cluster_test.kama`).

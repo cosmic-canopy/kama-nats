@@ -1,0 +1,302 @@
+import { std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Message, nats::NatsError, nats::Headers, nats::Events, nats::EventKind, nats::PendingReply,
+         nats::service::Service, nats::service::ServiceConfig, nats::service::EndpointConfig, nats::service::Group, nats::service::Endpoint, nats::service::Request, nats::service::ServiceError,
+         nats::service::Discovery, nats::service::ServicePing, nats::service::ServiceInfo, nats::service::ServiceStats, nats::service::EndpointStats,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, eventually, must };
+export { serviceTests };
+
+// Services on a real server: found and asked by anyone, sharing their requests, and ending without losing one.
+
+fn int32 serviceTests() {
+    int32 failed = 0;
+    {
+        Server server = Server.start(config: "");
+        failed = failed + discovered(url: server.url());
+        failed = failed + inQueues(url: server.url());
+        failed = failed + workers(url: server.url());
+        failed = failed + stoppedUnderLoad(url: server.url());
+        failed = failed + drained(url: server.url());
+    }
+    failed = failed + restarted();
+    failed = failed + unseen();
+    failed = failed + frozen();
+    return failed;
+}
+
+fn Service started(Client client, string name, string version) { return must(r: Service.start(client: give client, config: ServiceConfig.make(name: give name, version: give version)), what: "a service"); }
+
+// Answers with the text it is sent, after `tag`; "fail" is an error. It ends with the endpoint, and says how many it answered.
+fn void answering(Endpoint requests, string tag, Sender<int64> done) {
+    int64 n = 0i64;
+    while (true) {
+        Result<Optional<Request>, NatsError> got = requests.next(timeout: Optional::None);
+        Optional<Request> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { break; } };
+        Request r = match (give came) { case Some(value: x): give x; case None: { continue; } };
+        string text = must(r: r.text(), what: "a request's text");
+        if (text == "fail") { _ = r.respondError(code: 422, description: "told to"); } else { _ = r.respondText(text: tag.concat(other: text)); }
+        n = n + 1i64;
+    }
+    _ = done.send(item: n);
+}
+fn int64 total(ref Receiver<int64> done, int32 of) {
+    int64 all = 0i64;
+    int32 i = 0;
+    while (i < of) { match (done.recvTimeout(timeout: secs(n: 10i64))) { case Ok(value: n): { all = all + n; } case Err(error: e): { return -1i64; } }; i = i + 1; }
+    return all;
+}
+fn string ask(ref Client c, const ref string subject, const ref string text) { return said(r: c.requestText(subject: subject, text: text, timeout: secs(n: 5i64))); }
+fn int64 requestsOf(ref Service s) { int64 n = 0i64; DynamicArray<EndpointStats> all = s.stats().endpoints(); foreach (const ref EndpointStats e in all) { n = n + e.requests(); } return n; }
+
+fn int32 discovered(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Connection far = connectTo(url: url);
+    Discovery look = Discovery.of(client: far.client());
+    int32 failed = check(ok: must(r: look.ping(), what: "ping").length() == 0, what: "no service yet");
+
+    ServiceConfig config = ServiceConfig.make(name: "shop", version: "2.1.0-rc.1");
+    config.setDescription(text: "sells");
+    config.setMetadata(name: "zone", value: "eu");
+    Service one = must(r: Service.start(client: copy c, config: give config), what: "shop");
+    Service two = started(client: copy c, name: "shop", version: "2.0.0");
+    Service bank = started(client: far.client(), name: "bank", version: "1.0.0");
+    Group orders = one.group(name: "orders");
+    EndpointConfig make = EndpointConfig.make(name: "make");
+    make.setMetadata(name: "format", value: "text");
+    Endpoint e = must(r: orders.addEndpoint(config: give make), what: "an endpoint");
+    _ = c.flush(timeout: secs(n: 5i64));
+
+    DynamicArray<ServicePing> all = must(r: look.ping(), what: "ping");
+    bool near = true;
+    foreach (const ref ServicePing p in all) { if (p.roundTrip().asNanos() <= 0i64 || p.roundTrip().asMillis() > 1000i64) { near = false; } }
+    failed = failed + check(ok: all.length() == 3 && near, what: "PING finds every service");
+    look.setName(name: "shop");
+    failed = failed + check(ok: must(r: look.ping(), what: "ping").length() == 2, what: "PING by name");
+    look.setName(name: "shop2");
+    Instant from = monotonicNow();
+    failed = failed + check(ok: must(r: look.ping(), what: "ping").length() == 0 && from.elapsed().asMillis() < 1000i64, what: "nobody of that name, said at once");
+    look.setInstance(name: "shop", id: copy one.id());
+    DynamicArray<ServiceInfo> info = must(r: look.info(), what: "info");
+    failed = failed + check(ok: info.length() == 1, what: "INFO of one");
+    if (info.length() != 1) { return failed; }
+    failed = failed + same(got: info[0].json(), want: one.info().json(), what: "INFO is what the service says itself");
+    failed = failed + check(ok: info[0].name() == "shop" && info[0].id() == one.id() && info[0].version() == "2.1.0-rc.1" && info[0].description() == "sells" && info[0].metadata().getRef(key: "zone") == "eu", what: "INFO read");
+    failed = failed + check(ok: info[0].endpoints()[0].subject() == "orders.make" && info[0].endpoints()[0].queue() == "q" && info[0].endpoints()[0].metadata().getRef(key: "format") == "text", what: "its endpoint");
+
+    Client o = far.client();
+    Channel<int64> ch = Channel.bounded(capacity: 1);
+    Receiver<int64> done = ch.receiver();
+    Isolate reader = spawn answering(requests: give e, tag: "made ", done: ch.sender());
+    failed = failed + same(got: ask(c: o, subject: "orders.make", text: "tea"), want: "made tea", what: "a request");
+    Message no = must(r: o.requestText(subject: "orders.make", text: "fail", timeout: secs(n: 5i64)), what: "a request that fails");
+    failed = failed + check(ok: match (ServiceError::of(message: no)) { case Some(value: x): x.code() == 422 && x.description() == "told to"; case None: false; }, what: "its error");
+    // The second is counted a moment after its answer is sent.
+    from = monotonicNow();
+    while (requestsOf(s: one) < 2i64 && from.elapsed().asMillis() < 5000i64) { sleep(d: ms(n: 1i64)); }
+    DynamicArray<ServiceStats> stats = must(r: look.stats(), what: "stats");
+    failed = failed + check(ok: stats.length() == 1 && stats[0].json() == one.stats().json(), what: "STATS is what the service says itself");
+    EndpointStats s = copy stats[0].endpoints()[0];
+    failed = failed + check(ok: s.requests() == 2i64 && s.errors() == 1i64 && s.lastError() == "422:told to" && s.processingTime().asNanos() > 0i64, what: "STATS counts");
+    failed = failed + check(ok: match (stats[0].started()) { case Some(value: t): t.asUnixSecs() > 1700000000i64; case None: false; }, what: "STATS has its start");
+    one.stop();
+    failed = failed + check(ok: total(done: done, of: 1) == 2i64, what: "the reader ends with the service");
+    _ = c.flush(timeout: secs(n: 5i64));
+    look.setName(name: "shop");
+    failed = failed + check(ok: must(r: look.ping(), what: "ping").length() == 1, what: "a service that stopped is not found");
+    failed = failed + same(got: ask(c: o, subject: "orders.make", text: "tea"), want: "! no responders are available for the request", what: "nor asked");
+    return failed;
+}
+
+fn int32 inQueues(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Client c = conn.client();
+    Service a = started(client: copy c, name: "pair", version: "1.0.0");
+    Service b = started(client: copy c, name: "pair", version: "1.0.0");
+    Endpoint ea = must(r: a.addEndpoint(config: EndpointConfig.make(name: "pair")), what: "a");
+    Endpoint eb = must(r: b.addEndpoint(config: EndpointConfig.make(name: "pair")), what: "b");
+    EndpointConfig every = EndpointConfig.make(name: "every");
+    every.setNoQueue();
+    Endpoint ca = must(r: a.addEndpoint(config: copy every), what: "a, every");
+    Endpoint cb = must(r: b.addEndpoint(config: give every), what: "b, every");
+    int32 i = 0;
+    while (i < 200) { _ = c.publishText(subject: "pair", text: "x"); _ = c.publishText(subject: "every", text: "x"); i = i + 1; }
+    _ = c.flush(timeout: secs(n: 5i64));
+    int64 na = ea.pending();
+    int64 nb = eb.pending();
+    int32 failed = check(ok: na + nb == 200i64 && na > 20i64 && nb > 20i64, what: "two instances share the requests: ${na} and ${nb}");
+    int64 ma = ca.pending();
+    int64 mb = cb.pending();
+    failed = failed + check(ok: ma == 200i64 && mb == 200i64, what: "without a queue group each has all: ${ma} and ${mb}");
+    return failed;
+}
+
+// Four isolates read one endpoint, while another connection asks.
+fn int32 workers(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Service service = started(client: conn.client(), name: "work", version: "1.0.0");
+    Endpoint first = must(r: service.addEndpoint(config: EndpointConfig.make(name: "work")), what: "work");
+    Channel<int64> ch = Channel.bounded(capacity: 4);
+    Receiver<int64> done = ch.receiver();
+    DynamicArray<Isolate> readers = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 3) { Isolate r = spawn answering(requests: must(r: first.share(), what: "share"), tag: "", done: ch.sender()); readers.add(item: give r); i = i + 1; }
+    Isolate last = spawn answering(requests: give first, tag: "", done: ch.sender());
+    readers.add(item: give last);
+    Client own = conn.client();
+    _ = own.flush(timeout: secs(n: 5i64));
+
+    Connection far = connectTo(url: url);
+    Client c = far.client();
+    int32 good = answersTo(c: c, subject: "work", count: 2000);
+    int32 failed = check(ok: good == 2000, what: "every request is answered: ${good} of 2000");
+    service.stop();
+    int64 handled = total(done: done, of: 4);
+    failed = failed + check(ok: handled == 2000i64, what: "by one of them: ${handled}");
+    int64 counted = requestsOf(s: service);
+    failed = failed + check(ok: counted == 2000i64 && service.info().endpoints().length() == 1, what: "and counted in one place: ${counted}");
+    return failed;
+}
+// How many of `count` requests at once are answered with what they said.
+fn int32 answersTo(ref Client c, const ref string subject, int32 count) {
+    DynamicArray<PendingReply> waiting = DynamicArray.empty();
+    int32 i = 0;
+    while (i < count) { waiting.add(item: must(r: c.startRequest(subject: subject, headers: Headers.empty(), data: "${i}".bytes()), what: "a request")); i = i + 1; }
+    int32 good = 0;
+    i = 0;
+    foreach (ref PendingReply p in waiting) { if (said(r: p.wait(timeout: secs(n: 10i64))) == "${i}") { good = good + 1; } i = i + 1; }
+    return good;
+}
+
+// Asks until told that nobody is there; how many were answered, or -1 when one was lost.
+fn void asking(Client c, Sender<int64> done) {
+    int64 n = 0i64;
+    while (true) {
+        string answer = ask(c: c, subject: "load", text: "x");
+        if (answer == "x") { n = n + 1i64; continue; }
+        if (answer != "! no responders are available for the request") { n = -1i64; }
+        break;
+    }
+    _ = done.send(item: n);
+}
+fn int32 stoppedUnderLoad(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Service service = started(client: conn.client(), name: "load", version: "1.0.0");
+    Endpoint e = must(r: service.addEndpoint(config: EndpointConfig.make(name: "load")), what: "load");
+    Channel<int64> ch = Channel.bounded(capacity: 1);
+    Receiver<int64> handled = ch.receiver();
+    Isolate reader = spawn answering(requests: give e, tag: "", done: ch.sender());
+    Client own = conn.client();
+    _ = own.flush(timeout: secs(n: 5i64));
+    Connection far = connectTo(url: url);
+    Channel<int64> told = Channel.bounded(capacity: 8);
+    Receiver<int64> asked = told.receiver();
+    DynamicArray<Isolate> askers = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 8) { Isolate a = spawn asking(c: far.client(), done: told.sender()); askers.add(item: give a); i = i + 1; }
+    sleep(d: ms(n: 300i64));
+    service.stop();
+    int64 answered = 0i64;
+    bool lost = false;
+    i = 0;
+    while (i < 8) { int64 n = total(done: asked, of: 1); if (n < 0i64) { lost = true; } answered = answered + n; i = i + 1; }
+    int64 did = total(done: handled, of: 1);
+    int32 failed = check(ok: !lost && answered > 100i64, what: "a service that stops leaves nobody without an answer: ${answered}");
+    failed = failed + check(ok: did == answered, what: "it answered ${did}, and ${answered} came");
+    return failed;
+}
+
+fn int32 drained(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Service service = started(client: conn.client(), name: "drain", version: "1.0.0");
+    Endpoint e = must(r: service.addEndpoint(config: EndpointConfig.make(name: "drain")), what: "drain");
+    Channel<int64> ch = Channel.bounded(capacity: 1);
+    Receiver<int64> handled = ch.receiver();
+    Isolate reader = spawn answering(requests: give e, tag: "", done: ch.sender());
+    Client own = conn.client();
+    _ = own.flush(timeout: secs(n: 5i64));
+    Connection far = connectTo(url: url);
+    Client c = far.client();
+    int32 good = answersTo(c: c, subject: "drain", count: 100);
+    Instant from = monotonicNow();
+    string end = match (conn.drain(timeout: secs(n: 10i64))) { case Ok(value: u): "ok"; case Err(error: x): x.message(); };
+    int64 took = from.elapsed().asMillis();
+    int32 failed = check(ok: good == 100 && end == "ok" && took < 5000i64, what: "a connection drains with its service: ${end} after ${took} ms");
+    failed = failed + check(ok: total(done: handled, of: 1) == 100i64 && service.isStopped(), what: "which has ended");
+    return failed;
+}
+
+// The server is killed and comes back: the service is there again, by its old id.
+fn int32 restarted() {
+    Server server = Server.start(config: "");
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    Connection conn = connectWith(config: config, what: "restart");
+    Client c = conn.client();
+    Events events = c.events();
+    Service service = started(client: copy c, name: "again", version: "1.0.0");
+    Endpoint e = must(r: service.addEndpoint(config: EndpointConfig.make(name: "again")), what: "again");
+    Channel<int64> ch = Channel.bounded(capacity: 1);
+    Receiver<int64> done = ch.receiver();
+    Isolate reader = spawn answering(requests: give e, tag: "", done: ch.sender());
+    int32 failed = same(got: ask(c: c, subject: "again", text: "1"), want: "1", what: "before");
+    server.kill();
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Disconnected) != "-", what: "the server is gone");
+    server.launch();
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Reconnected) != "-", what: "and back");
+    failed = failed + check(ok: eventually(client: c, subject: "again"), what: "its endpoint answers");
+    Discovery look = Discovery.of(client: copy c);
+    look.setInstance(name: "again", id: copy service.id());
+    failed = failed + check(ok: must(r: look.ping(), what: "ping").length() == 1, what: "and it is found");
+    service.stop();
+    failed = failed + check(ok: total(done: done, of: 1) >= 2i64, what: "and ends");
+    return failed;
+}
+
+// A user who may not listen to $SRV has a service that works, and that nobody finds.
+fn int32 unseen() {
+    Server server = Server.start(config: "authorization { users: [ { user: \"u\", password: \"p\", permissions: { publish: \">\", subscribe: [\"_INBOX.>\", \"ok\"] } }, { user: \"root\", password: \"r\" } ] }\n");
+    Config config = configFor(url: "nats://u:p@".concat(other: server.address()));
+    Connection conn = connectWith(config: config, what: "unseen");
+    Client c = conn.client();
+    Events events = c.events();
+    Service service = started(client: copy c, name: "quiet", version: "1.0.0");
+    Endpoint e = must(r: service.addEndpoint(config: EndpointConfig.make(name: "ok")), what: "ok");
+    Endpoint no = must(r: service.addEndpoint(config: EndpointConfig.make(name: "no")), what: "no");
+    int32 failed = check(ok: awaitEvent(events: events, kind: EventKind::Refused).contains(substring: "$SRV."), what: "an event tells that it is not to be seen");
+    string end = match (no.next(timeout: Optional::Some(value: secs(n: 5i64)))) { case Ok(value: o): "-"; case Err(error: x): x.message(); };
+    failed = failed + check(ok: end.contains(substring: "Permissions Violation for Subscription to \"no\""), what: "an endpoint that is refused says so: ${end}");
+    DynamicArray<EndpointStats> stats = service.stats().endpoints();
+    failed = failed + check(ok: stats[1].errors() == 1i64 && stats[1].lastError() == end, what: "and counts it");
+    Channel<int64> ch = Channel.bounded(capacity: 1);
+    Receiver<int64> done = ch.receiver();
+    Isolate reader = spawn answering(requests: give e, tag: "", done: ch.sender());
+    Connection root = connectTo(url: "nats://root:r@".concat(other: server.address()));
+    Client r = root.client();
+    failed = failed + same(got: ask(c: r, subject: "ok", text: "1"), want: "1", what: "the other works");
+    Discovery look = Discovery.of(client: copy r);
+    failed = failed + check(ok: must(r: look.ping(), what: "ping").length() == 0, what: "nobody finds it");
+    failed = failed + check(ok: !service.isStopped(), what: "it has not stopped");
+    service.stop();
+    failed = failed + check(ok: total(done: done, of: 1) == 1i64, what: "it ends");
+    return failed;
+}
+
+// The server stands still. A service that is dropped does not wait for it.
+fn int32 frozen() {
+    Server server = Server.start(config: "");
+    Connection conn = connectTo(url: server.url());
+    int64 took = -1i64;
+    {
+        Service service = started(client: conn.client(), name: "still", version: "1.0.0");
+        Endpoint e = must(r: service.addEndpoint(config: EndpointConfig.make(name: "still")), what: "still");
+        Client c = conn.client();
+        _ = c.flush(timeout: secs(n: 5i64));
+        server.freeze();
+        service.stop();
+        Instant from = monotonicNow();
+        { Service gone = give service; }
+        took = from.elapsed().asMillis();
+    }
+    server.thaw();
+    return check(ok: took >= 0i64 && took < 1000i64, what: "a service dropped while its server is frozen: ${took} ms");
+}

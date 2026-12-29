@@ -1,0 +1,516 @@
+import { std::collections::DynamicArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Locked, std::concurrent::Isolate,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::wire::Core, nats::wire::Board, nats::wire::Row, nats::wire::isVersion,
+         nats::service::Service, nats::service::ServiceConfig, nats::service::EndpointConfig, nats::service::Group, nats::service::Endpoint, nats::service::Request, nats::service::ServiceError,
+         nats::service::ServiceStats, nats::service::EndpointStats, nats::service::ServicePing, nats::service::ServiceInfo, nats::service::Discovery,
+         check, same, textOf, failing, fakeClient, infoOf, goodVersions, badVersions };
+export { serviceTests };
+
+// Services and those who look for them, on a connection whose server is this test: what they send is read here, and what they
+// get is handed to them.
+
+fn T must<T>(Result<T, NatsError> r) { return match (give r) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } }; }
+fn string wrong<T>(const ref Result<T, NatsError> r) { return match (r) { case Ok(value: x): "ok"; case Err(error: e): e.message(); }; }
+fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
+
+type resource Stand {
+    Locked<Core> core;
+    // All that was sent.
+    string log = "";
+    // It answers no PING.
+    bool silent = false;
+    public ctor make(int64 payload) {
+        this.core = Locked.make(value: Core.make(limit: 1000000i64, inbox: "_INBOX"));
+        ServerInfo info = infoOf(json: "{\"max_payload\":${payload},\"headers\":true}");
+        borrow this.core.lock().value() as c { c.openFirst(info: give info, place: "one:1"); }
+    }
+    public fn Client client() { return fakeClient(core: copy this.core); }
+    public fn void silence() { this.silent = true; }
+    public fn void close() { borrow this.core.lock().value() as c { c.close(why: "done"); } }
+    public unsafe fn void reconnect() {
+        DynamicArray<uint8> none = DynamicArray.empty();
+        borrow this.core.lock().value() as c { c.lose(taken: none.view(), written: 0, why: "cut", error: Optional::None); }
+        ServerInfo info = infoOf(json: "{\"max_payload\":1000,\"headers\":true}");
+        borrow this.core.lock().value() as c { c.open(info: give info, place: "one:1"); }
+    }
+    public fn const ref string sent() { this.read(); return this.log; }
+    public fn void clear() { this.read(); this.log = ""; }
+
+    fn void read() {
+        DynamicArray<uint8> out = DynamicArray.empty();
+        borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+        string text = textOf(bytes: out.view());
+        this.log = this.log.concat(other: text);
+        if (this.silent) { return; }
+        foreach (string line in text.split(separator: "\r\n")) { if (line == "PING") { borrow this.core.lock().value() as c { c.pong(); } } }
+    }
+    // Wait until this was sent.
+    public fn bool sees(const ref string text) {
+        Instant from = monotonicNow();
+        while (true) {
+            this.read();
+            if (this.log.contains(substring: text)) { return true; }
+            if (from.elapsed().asMillis() > 5000i64) { return false; }
+            sleep(d: ms(n: 1i64));
+        }
+    }
+    // Of the subscriptions made to `subject`, the one at `index`; -1 when there are not so many.
+    public fn int64 sid(const ref string subject, int32 index) {
+        this.read();
+        int32 found = 0;
+        foreach (string line in this.log.split(separator: "\r\n")) {
+            if (!line.startsWith(prefix: "SUB ".concat(other: subject).concat(other: " "))) { continue; }
+            if (found < index) { found = found + 1; continue; }
+            int64 n = 0i64;
+            foreach (uint8 b in line) { if (b == 32ui8) { n = 0i64; } else if (b >= 48ui8 && b <= 57ui8) { n = n * 10i64 + cast<int64>(b - 48ui8); } }
+            return n;
+        }
+        return -1i64;
+    }
+    public fn void hand(int64 sid, string subject, string reply, int32 status, const ref string text) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        data.addAll(items: text.bytes());
+        isize n = data.length();
+        borrow this.core.lock().value() as c { c.deliver(sid: sid, message: Message.make(subject: give subject, reply: give reply, headers: Headers.empty(), status: StatusLine.make(code: status, text: ""), data: give data, wireSize: n)); }
+    }
+    // Send a request to the first subscription to `subject`.
+    public fn void ask(string subject, string reply) { int64 sid = this.sid(subject: subject, index: 0); this.hand(sid: sid, subject: give subject, reply: give reply, status: 0, text: "hi"); }
+    // What was answered at `reply`; "-" when nothing was.
+    public fn string answer(const ref string reply) {
+        string head = "PUB ".concat(other: reply).concat(other: " ");
+        if (!this.sees(text: head)) { return "-"; }
+        bool next = false;
+        foreach (string line in this.log.split(separator: "\r\n")) { if (next) { return give line; } if (line.startsWith(prefix: head)) { next = true; } }
+        return "-";
+    }
+}
+
+fn int32 serviceTests() {
+    int32 failed = versions();
+    failed = failed + reports();
+    failed = failed + refusals();
+    failed = failed + monitoring();
+    failed = failed + counting();
+    failed = failed + errors();
+    failed = failed + queues();
+    failed = failed + sharing();
+    failed = failed + stopping();
+    failed = failed + ending();
+    failed = failed + finding();
+    return failed;
+}
+
+fn int32 versions() {
+    int32 failed = 0;
+    DynamicArray<string> good = goodVersions();
+    foreach (const ref string v in good) { failed = failed + check(ok: isVersion(s: v), what: "a version: \"${v}\""); }
+    DynamicArray<string> bad = badVersions();
+    foreach (const ref string v in bad) { failed = failed + check(ok: !isVersion(s: v), what: "no version: \"${v}\""); }
+    return failed;
+}
+
+// The text without what is between `from` and the next `to`.
+fn string without(const ref string text, const ref string from, const ref string to) {
+    isize start = 0;
+    while (start < text.length() && !text.substring(start: 0, end: start).endsWith(suffix: from)) { start = start + 1; }
+    isize end = start;
+    while (end < text.length() && !text.substring(start: end, end: text.length()).startsWith(prefix: to)) { end = end + 1; }
+    return text.substring(start: 0, end: start).concat(other: text.substring(start: end, end: text.length()));
+}
+
+// The three answers, to the letter: other clients read them.
+fn int32 reports() {
+    Board b = Board.make(name: "orders", id: "ID", version: "1.0.0", description: "takes \"orders\"", metadata: "{\"zone\":\"eu\"}");
+    int32 failed = same(got: b.ping().json(), want: "{\"type\":\"io.nats.micro.v1.ping_response\",\"name\":\"orders\",\"id\":\"ID\",\"version\":\"1.0.0\",\"metadata\":{\"zone\":\"eu\"}}", what: "PING");
+    failed = failed + same(got: b.info().json(), want: "{\"type\":\"io.nats.micro.v1.info_response\",\"name\":\"orders\",\"id\":\"ID\",\"version\":\"1.0.0\",\"metadata\":{\"zone\":\"eu\"},\"description\":\"takes \\\"orders\\\"\",\"endpoints\":[]}", what: "INFO without endpoints");
+    int64 one = match (b.add(row: Row.make(name: "new", subject: "orders.new", queue: "q", metadata: "{}", sid: 1i64))) { case Some(value: n): n; case None: -1i64; };
+    int64 two = match (b.add(row: Row.make(name: "all", subject: "orders.>", queue: "", metadata: "{\"a\":\"b\"}", sid: 2i64))) { case Some(value: n): n; case None: -1i64; };
+    failed = failed + check(ok: b.info().json().endsWith(suffix: ",\"endpoints\":[{\"name\":\"new\",\"subject\":\"orders.new\",\"queue_group\":\"q\",\"metadata\":{}},{\"name\":\"all\",\"subject\":\"orders.>\",\"queue_group\":\"\",\"metadata\":{\"a\":\"b\"}}]}"), what: "INFO's endpoints");
+    b.count(row: one, nanos: 7i64, failure: "");
+    b.count(row: one, nanos: 4i64, failure: "404:none");
+    b.count(row: 99i64, nanos: 4i64, failure: "of an endpoint that is gone");
+    b.setData(row: one, json: "[1,2]");
+    failed = failed + same(got: without(text: b.stats().json(), from: "\"started\":\"", to: "\""),
+        want: "{\"type\":\"io.nats.micro.v1.stats_response\",\"name\":\"orders\",\"id\":\"ID\",\"version\":\"1.0.0\",\"metadata\":{\"zone\":\"eu\"},\"started\":\"\",\"endpoints\":[{\"name\":\"new\",\"subject\":\"orders.new\",\"queue_group\":\"q\",\"num_requests\":2,\"num_errors\":1,\"last_error\":\"404:none\",\"processing_time\":11,\"average_processing_time\":5,\"data\":[1,2]},{\"name\":\"all\",\"subject\":\"orders.>\",\"queue_group\":\"\",\"num_requests\":0,\"num_errors\":0,\"last_error\":\"\",\"processing_time\":0,\"average_processing_time\":0}]}", what: "STATS");
+    b.reset();
+    failed = failed + check(ok: b.stats().json().contains(substring: "\"num_requests\":0,\"num_errors\":0,\"last_error\":\"\",\"processing_time\":0,\"average_processing_time\":0,\"data\":[1,2]"), what: "STATS after a reset");
+    return failed;
+}
+
+fn ServiceConfig greeter() { return ServiceConfig.make(name: "greeter", version: "1.2.3"); }
+
+fn int32 refusals() {
+    Stand s = Stand.make(payload: 1000i64);
+    int32 failed = same(got: wrong(r: Service.start(client: s.client(), config: ServiceConfig.make(name: "a.b", version: "1.0.0"))), want: "a service cannot be named \"a.b\": a name has letters, digits, _ and - alone", what: "a service's name");
+    failed = failed + same(got: wrong(r: Service.start(client: s.client(), config: ServiceConfig.make(name: "", version: "1.0.0"))), want: "a service cannot be named \"\": a name has letters, digits, _ and - alone", what: "no name");
+    failed = failed + same(got: wrong(r: Service.start(client: s.client(), config: ServiceConfig.make(name: "a", version: "1.0"))), want: "a service's version is a semantic one, as 1.0.0 is, and not \"1.0\"", what: "a version");
+    ServiceConfig odd = greeter();
+    odd.setQueue(queue: "a b");
+    failed = failed + same(got: wrong(r: Service.start(client: s.client(), config: give odd)), want: "a queue group's name cannot contain whitespace or control characters", what: "a service's queue group");
+    failed = failed + same(got: copy s.sent(), want: "", what: "nothing is sent for any of them");
+
+    Service service = must(r: Service.start(client: s.client(), config: greeter()));
+    s.clear();
+    failed = failed + same(got: wrong(r: service.addEndpoint(config: EndpointConfig.make(name: "a b"))), want: "an endpoint cannot be named \"a b\": a name has letters, digits, _ and - alone", what: "an endpoint's name");
+    EndpointConfig e = EndpointConfig.make(name: "e");
+    e.setSubject(subject: "a..b");
+    failed = failed + same(got: wrong(r: service.addEndpoint(config: copy e)), want: "a subject cannot have an empty token: \"a..b\"", what: "an endpoint's subject");
+    e.setSubject(subject: "a.>");
+    e.setQueue(queue: "");
+    failed = failed + same(got: wrong(r: service.addEndpoint(config: copy e)), want: "a queue group's name cannot be empty", what: "an endpoint's queue group");
+    Group all = service.group(name: "all.>");
+    failed = failed + same(got: wrong(r: all.addEndpoint(config: EndpointConfig.make(name: "e"))), want: "> must be a subject's last token: \"all.>.e\"", what: "a group named for a wildcard");
+    failed = failed + same(got: copy s.sent(), want: "", what: "nothing is sent for those either");
+    failed = failed + check(ok: service.info().endpoints().length() == 0, what: "and none of them is an endpoint");
+    return failed;
+}
+
+fn int32 monitoring() {
+    Stand s = Stand.make(payload: 1000i64);
+    ServiceConfig config = greeter();
+    config.setDescription(text: "greets");
+    config.setMetadata(name: "zone", value: "eu");
+    Service service = must(r: Service.start(client: s.client(), config: give config));
+    string id = copy service.id();
+    EndpointConfig hello = EndpointConfig.make(name: "hello");
+    hello.setMetadata(name: "format", value: "text");
+    Endpoint e = must(r: service.addEndpoint(config: give hello));
+    int32 failed = check(ok: id.length() == 22, what: "an id");
+    // Its endpoint is read by nobody, and it answers all the same.
+    s.ask(subject: "hello", reply: "r.0");
+    string ping = "{\"type\":\"io.nats.micro.v1.ping_response\",\"name\":\"greeter\",\"id\":\"${id}\",\"version\":\"1.2.3\",\"metadata\":{\"zone\":\"eu\"}}";
+    s.ask(subject: "$SRV.PING", reply: "r.1");
+    failed = failed + same(got: s.answer(reply: "r.1"), want: copy ping, what: "PING of all");
+    s.ask(subject: "$SRV.PING.greeter", reply: "r.2");
+    failed = failed + same(got: s.answer(reply: "r.2"), want: copy ping, what: "PING by name");
+    s.ask(subject: "$SRV.PING.greeter.${id}", reply: "r.3");
+    failed = failed + same(got: s.answer(reply: "r.3"), want: copy ping, what: "PING of this one");
+    string info = service.info().json();
+    s.ask(subject: "$SRV.INFO", reply: "r.4");
+    failed = failed + same(got: s.answer(reply: "r.4"), want: copy info, what: "INFO of all");
+    s.ask(subject: "$SRV.INFO.greeter", reply: "r.5");
+    failed = failed + same(got: s.answer(reply: "r.5"), want: copy info, what: "INFO by name");
+    s.ask(subject: "$SRV.INFO.greeter.${id}", reply: "r.6");
+    failed = failed + same(got: s.answer(reply: "r.6"), want: copy info, what: "INFO of this one");
+    failed = failed + check(ok: info.endsWith(suffix: "\"description\":\"greets\",\"endpoints\":[{\"name\":\"hello\",\"subject\":\"hello\",\"queue_group\":\"q\",\"metadata\":{\"format\":\"text\"}}]}"), what: "INFO: ${info}");
+    string stats = service.stats().json();
+    s.ask(subject: "$SRV.STATS", reply: "r.7");
+    failed = failed + same(got: s.answer(reply: "r.7"), want: copy stats, what: "STATS of all");
+    s.ask(subject: "$SRV.STATS.greeter", reply: "r.8");
+    failed = failed + same(got: s.answer(reply: "r.8"), want: copy stats, what: "STATS by name");
+    s.ask(subject: "$SRV.STATS.greeter.${id}", reply: "r.9");
+    failed = failed + same(got: s.answer(reply: "r.9"), want: copy stats, what: "STATS of this one");
+    // Many at once, and one that wants no answer among them.
+    s.ask(subject: "$SRV.PING", reply: "");
+    int32 i = 0;
+    while (i < 300) { s.ask(subject: "$SRV.PING", reply: "many.${i}"); i = i + 1; }
+    failed = failed + same(got: s.answer(reply: "many.299"), want: copy ping, what: "300 PINGs");
+    // What the server does not take is said to be so.
+    EndpointConfig large = EndpointConfig.make(name: "large");
+    string filler = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    i = 0;
+    while (i < 10) { large.setMetadata(name: "m${i}", value: copy filler); i = i + 1; }
+    Endpoint l = must(r: service.addEndpoint(config: give large));
+    s.ask(subject: "$SRV.INFO", reply: "r.10");
+    failed = failed + check(ok: s.sees(text: "HPUB r.10 ") && s.sees(text: "Nats-Service-Error-Code: 500\r\n"), what: "an INFO larger than the server takes is an error");
+    s.ask(subject: "$SRV.PING", reply: "r.11");
+    failed = failed + same(got: s.answer(reply: "r.11"), want: give ping, what: "and the next is answered");
+    return failed;
+}
+
+// The next request there is now.
+fn Request nextOf(ref Endpoint e) { return match (must(r: e.tryNext())) { case Some(value: r): give r; case None: { panic(msg: "no request came"); } }; }
+fn EndpointStats only(ref Service s) { DynamicArray<EndpointStats> all = s.stats().endpoints(); if (all.length() != 1) { panic(msg: "not one endpoint"); } return copy all[0]; }
+
+fn int32 counting() {
+    Stand s = Stand.make(payload: 1000i64);
+    Service service = must(r: Service.start(client: s.client(), config: greeter()));
+    Endpoint e = must(r: service.addEndpoint(config: EndpointConfig.make(name: "hello")));
+    int32 failed = check(ok: match (must(r: e.tryNext())) { case Some(value: r): false; case None: true; }, what: "no request yet");
+    s.ask(subject: "hello", reply: "a.1");
+    {
+        Request r = nextOf(e: e);
+        failed = failed + check(ok: r.subject() == "hello" && must(r: r.text()) == "hi", what: "a request");
+        failed = failed + same(got: wrong(r: r.respondText(text: "hello")), want: "ok", what: "is answered");
+        failed = failed + check(ok: only(s: service).requests() == 0i64, what: "one that is not over is not counted");
+        sleep(d: ms(n: 20i64));
+    }
+    failed = failed + same(got: s.answer(reply: "a.1"), want: "hello", what: "the answer");
+    EndpointStats one = only(s: service);
+    int64 took = one.processingTime().asMillis();
+    failed = failed + check(ok: one.requests() == 1i64 && one.errors() == 0i64 && took >= 20i64 && took < 5000i64, what: "one that is over is counted, with its time: ${took} ms");
+    failed = failed + check(ok: one.averageProcessingTime().asNanos() == one.processingTime().asNanos(), what: "the average of one");
+
+    s.ask(subject: "hello", reply: "a.2");
+    { Request r = nextOf(e: e); _ = r.respondError(code: 404, description: "no such name"); }
+    EndpointStats two = only(s: service);
+    failed = failed + check(ok: two.requests() == 2i64 && two.errors() == 1i64, what: "an error is counted");
+    failed = failed + same(got: two.lastError(), want: "404:no such name", what: "and told");
+    s.ask(subject: "hello", reply: "");
+    { Request r = nextOf(e: e); failed = failed + same(got: wrong(r: r.respondText(text: "x")), want: "the message asks for no answer: it has no reply subject", what: "nobody to answer"); }
+    EndpointStats three = only(s: service);
+    failed = failed + check(ok: three.requests() == 3i64 && three.errors() == 2i64 && three.lastError().startsWith(prefix: "the message asks for no answer"), what: "an answer that cannot be sent is an error");
+
+    // Handed on, it is counted where it ends.
+    s.ask(subject: "hello", reply: "a.3");
+    DynamicArray<Request> later = DynamicArray.empty();
+    later.add(item: nextOf(e: e));
+    failed = failed + check(ok: only(s: service).requests() == 3i64, what: "a request kept is not counted");
+    later.clear();
+    failed = failed + check(ok: only(s: service).requests() == 4i64, what: "until it is dropped");
+
+    failed = failed + same(got: wrong(r: e.setData(json: "{\"warm\": true}")), want: "ok", what: "data of its own");
+    failed = failed + same(got: only(s: service).data(), want: "{\"warm\":true}", what: "is among the statistics");
+    failed = failed + check(ok: failing(r: e.setData(json: "{warm")), what: "data that is not JSON");
+    failed = failed + same(got: only(s: service).data(), want: "{\"warm\":true}", what: "changes nothing");
+    service.reset();
+    EndpointStats fresh = only(s: service);
+    failed = failed + check(ok: fresh.requests() == 0i64 && fresh.errors() == 0i64 && fresh.lastError() == "" && fresh.processingTime().asNanos() == 0i64, what: "reset");
+    return failed;
+}
+
+fn Message answered(const ref Headers headers) {
+    return Message.make(subject: "r", reply: "", headers: copy headers, status: StatusLine.none(), data: DynamicArray.empty(), wireSize: 0);
+}
+// "404 no such name", or "-" when the message is no error.
+fn string failureIn(const ref Headers headers) {
+    Message m = answered(headers: headers);
+    return match (ServiceError::of(message: m)) { case Some(value: e): { int32 c = e.code(); string d = copy e.description(); := "${c} ${d}"; } case None: "-"; };
+}
+
+fn int32 errors() {
+    Stand s = Stand.make(payload: 1000i64);
+    Service service = must(r: Service.start(client: s.client(), config: greeter()));
+    Endpoint e = must(r: service.addEndpoint(config: EndpointConfig.make(name: "hello")));
+    s.ask(subject: "hello", reply: "a.1");
+    { Request r = nextOf(e: e); mustSend(r: r.respondError(code: 500, description: "it broke\r\nPUB x 0")); }
+    int32 failed = check(ok: s.sees(text: "HPUB a.1 ") && s.sees(text: "\r\nNATS/1.0\r\nNats-Service-Error: it broke  PUB x 0\r\nNats-Service-Error-Code: 500\r\n\r\n\r\n") && !s.sent().contains(substring: "\r\nPUB x 0"), what: "a line break in an error is a blank");
+    s.ask(subject: "hello", reply: "a.2");
+    Headers own = Headers.empty();
+    _ = own.add(name: "Trace", value: "7");
+    _ = own.add(name: "Nats-Service-Error-Code", value: "200");
+    { Request r = nextOf(e: e); mustSend(r: r.respondErrorWith(code: 409, description: "taken", headers: own, data: "{}".bytes())); }
+    failed = failed + check(ok: s.sees(text: "\r\nTrace: 7\r\nNats-Service-Error: taken\r\nNats-Service-Error-Code: 409\r\n\r\n{}\r\n"), what: "an error with headers and data of its own");
+
+    failed = failed + same(got: failureIn(headers: ServiceError.make(code: 404, description: "no such name").headers()), want: "404 no such name", what: "an error is read as it was written");
+    failed = failed + same(got: failureIn(headers: ServiceError.make(code: 7, description: "\n").headers()), want: "7 error 7", what: "one without words");
+    failed = failed + same(got: failureIn(headers: Headers.empty()), want: "-", what: "an answer that is no error");
+    Headers odd = Headers.empty();
+    _ = odd.add(name: "Nats-Service-Error-Code", value: "E12");
+    failed = failed + same(got: failureIn(headers: odd), want: "0 ", what: "a code that is no number");
+    Headers words = Headers.empty();
+    _ = words.add(name: "Nats-Service-Error", value: "broken");
+    failed = failed + same(got: failureIn(headers: words), want: "0 broken", what: "words without a code");
+    failed = failed + same(got: ServiceError.make(code: 404, description: "none").message(), want: "the service answers with error 404: none", what: "an error's message");
+    return failed;
+}
+fn void mustSend(Result<Unit, NatsError> r) { match (r) { case Ok(value: u): { } case Err(error: e): { panic(msg: e.message()); } }; }
+
+fn EndpointConfig named(string name) { return EndpointConfig.make(name: give name); }
+
+fn int32 queues() {
+    Stand s = Stand.make(payload: 1000i64);
+    Service plain = must(r: Service.start(client: s.client(), config: greeter()));
+    DynamicArray<Endpoint> kept = DynamicArray.empty();
+    kept.add(item: must(r: plain.addEndpoint(config: named(name: "a1"))));
+    Group g = plain.group(name: "g");
+    kept.add(item: must(r: g.addEndpoint(config: named(name: "a2"))));
+    g.setQueue(queue: "ours");
+    kept.add(item: must(r: g.addEndpoint(config: named(name: "a3"))));
+    Group deep = g.group(name: "deep.er");
+    kept.add(item: must(r: deep.addEndpoint(config: named(name: "a4"))));
+    EndpointConfig own = named(name: "a5");
+    own.setQueue(queue: "mine");
+    own.setSubject(subject: "x.*");
+    kept.add(item: must(r: deep.addEndpoint(config: give own)));
+    EndpointConfig free = named(name: "a6");
+    free.setNoQueue();
+    kept.add(item: must(r: deep.addEndpoint(config: give free)));
+    Group level = g.group(name: "");
+    level.setNoQueue();
+    kept.add(item: must(r: level.addEndpoint(config: named(name: "a7"))));
+    Group root = plain.group(name: "");
+    kept.add(item: must(r: root.addEndpoint(config: named(name: "a8"))));
+
+    ServiceConfig c = greeter();
+    c.setNoQueue();
+    Service open = must(r: Service.start(client: s.client(), config: give c));
+    kept.add(item: must(r: open.addEndpoint(config: named(name: "b1"))));
+    Group back = open.group(name: "g");
+    back.setQueue(queue: "again");
+    kept.add(item: must(r: back.addEndpoint(config: named(name: "b2"))));
+    ServiceConfig d = greeter();
+    d.setQueue(queue: "all");
+    Service other = must(r: Service.start(client: s.client(), config: give d));
+    kept.add(item: must(r: other.addEndpoint(config: named(name: "c1"))));
+
+    // As the server is told, without the numbers.
+    string told = "";
+    foreach (string line in s.sent().split(separator: "\r\n")) {
+        if (!line.startsWith(prefix: "SUB ") || line.contains(substring: "$SRV")) { continue; }
+        isize end = line.length();
+        while (line[end - 1] != 32ui8) { end = end - 1; }
+        told = told.concat(other: line.substring(start: 4, end: end - 1)).concat(other: ",");
+    }
+    int32 failed = same(got: give told, want: "a1 q,g.a2 q,g.a3 ours,g.deep.er.a4 ours,g.deep.er.x.* mine,g.deep.er.a6,g.a7,a8 q,b1,g.b2 again,c1 all,", what: "subjects and queue groups");
+    failed = failed + same(got: other.info().endpoints()[0].queue(), want: "all", what: "INFO has the queue group");
+    failed = failed + same(got: open.info().endpoints()[0].queue(), want: "", what: "INFO has none where there is none");
+    return failed;
+}
+
+fn int32 sharing() {
+    Stand s = Stand.make(payload: 1000i64);
+    Service service = must(r: Service.start(client: s.client(), config: greeter()));
+    Endpoint a = must(r: service.addEndpoint(config: named(name: "work")));
+    int32 failed = 0;
+    {
+        Endpoint b = must(r: a.share());
+        int64 one = s.sid(subject: "work", index: 0);
+        int64 two = s.sid(subject: "work", index: 1);
+        failed = failed + check(ok: one > 0i64 && two > one && s.sees(text: "SUB work q ${two}\r\n"), what: "another reader is another subscription in the queue group");
+        s.hand(sid: one, subject: "work", reply: "a.1", status: 0, text: "1");
+        s.hand(sid: two, subject: "work", reply: "a.2", status: 0, text: "2");
+        { Request r = nextOf(e: a); mustSend(r: r.respondText(text: "one")); }
+        { Request r = nextOf(e: b); mustSend(r: r.respondText(text: "two")); }
+        failed = failed + check(ok: s.answer(reply: "a.1") == "one" && s.answer(reply: "a.2") == "two", what: "each has its own requests");
+        failed = failed + check(ok: only(s: service).requests() == 2i64, what: "counted together");
+    }
+    failed = failed + check(ok: only(s: service).requests() == 2i64, what: "a reader less changes nothing");
+    EndpointConfig free = named(name: "free");
+    free.setNoQueue();
+    {
+        Endpoint f = must(r: service.addEndpoint(config: give free));
+        failed = failed + same(got: wrong(r: f.share()), want: "an endpoint without a queue group cannot be shared: every reader would get every request", what: "nothing to share");
+        failed = failed + check(ok: service.info().endpoints().length() == 2, what: "two endpoints");
+    }
+    failed = failed + check(ok: service.info().endpoints().length() == 1, what: "an endpoint that is dropped is none");
+    failed = failed + check(ok: s.sees(text: "UNSUB "), what: "and the server is told");
+    return failed;
+}
+
+fn string endOf(ref Endpoint e) { return match (e.tryNext()) { case Ok(value: o): match (o) { case Some(value: r): "a request"; case None: "-"; }; case Err(error: x): x.message(); }; }
+
+fn int32 stopping() {
+    Stand s = Stand.make(payload: 1000i64);
+    Service service = must(r: Service.start(client: s.client(), config: greeter()));
+    DynamicArray<Endpoint> kept = DynamicArray.empty();
+    kept.add(item: must(r: service.addEndpoint(config: named(name: "work"))));
+    kept.add(item: must(r: kept[0].share()));
+    s.ask(subject: "work", reply: "a.1");
+    s.hand(sid: s.sid(subject: "work", index: 1), subject: "work", reply: "a.2", status: 0, text: "2");
+    int32 failed = check(ok: !service.isStopped(), what: "not stopped yet");
+    service.stop();
+    failed = failed + check(ok: service.isStopped(), what: "stopped");
+    failed = failed + check(ok: s.sees(text: "PING\r\n"), what: "the server is asked to have sent everything");
+    // One more was on its way.
+    foreach (ref Endpoint e in kept) { Request r = nextOf(e: e); mustSend(r: r.respondText(text: "late")); }
+    failed = failed + check(ok: s.answer(reply: "a.1") == "late" && s.answer(reply: "a.2") == "late", what: "what had come is still answered");
+    foreach (ref Endpoint e in kept) { failed = failed + same(got: endOf(e: e), want: "the subscription has ended", what: "then the end"); }
+    failed = failed + same(got: wrong(r: service.addEndpoint(config: named(name: "more"))), want: "the service has stopped: it takes no new endpoint", what: "no endpoint after");
+    failed = failed + same(got: wrong(r: kept[0].share()), want: "the service has stopped: it takes no new reader", what: "no reader after");
+    kept.clear();
+    failed = failed + check(ok: only(s: service).requests() == 2i64, what: "the statistics are kept");
+    service.stop();
+    return failed;
+}
+
+fn void dropIt(Service service, Sender<string> done) { { Service gone = give service; } _ = done.send(item: "dropped"); }
+fn string within(ref Receiver<string> done, int64 most) { return match (done.recvTimeout(timeout: ms(n: most))) { case Ok(value: s): give s; case Err(error: e): "-"; }; }
+
+fn int32 ending() {
+    // The server says nothing any more: a service can be dropped all the same.
+    Stand s = Stand.make(payload: 1000i64);
+    Service service = must(r: Service.start(client: s.client(), config: greeter()));
+    Endpoint e = must(r: service.addEndpoint(config: named(name: "work")));
+    s.clear();
+    s.silence();
+    service.stop();
+    Channel<string> ch = Channel.bounded(capacity: 1);
+    Receiver<string> done = ch.receiver();
+    Isolate dropping = spawn dropIt(service: give service, done: ch.sender());
+    string first = within(done: done, most: 5000i64);
+    int32 failed = same(got: copy first, want: "dropped", what: "a service dropped while its server is silent");
+    failed = failed + same(got: endOf(e: e), want: "-", what: "its endpoint still waits for what may come");
+    // The connection closes, and with it everything that hangs on it.
+    s.close();
+    failed = failed + same(got: endOf(e: e), want: "the connection is closed", what: "an endpoint of a closed connection");
+
+    Stand t = Stand.make(payload: 1000i64);
+    Service closed = must(r: Service.start(client: t.client(), config: greeter()));
+    Endpoint c = must(r: closed.addEndpoint(config: named(name: "work")));
+    t.ask(subject: "work", reply: "a.1");
+    t.close();
+    failed = failed + check(ok: closed.isStopped(), what: "a service stops with its connection");
+    { Request r = nextOf(e: c); failed = failed + same(got: wrong(r: r.respondText(text: "x")), want: "the connection is closed", what: "an answer after the close"); }
+    failed = failed + same(got: endOf(e: c), want: "the connection is closed", what: "the end");
+    failed = failed + same(got: wrong(r: closed.addEndpoint(config: named(name: "more"))), want: "the connection is closed", what: "no endpoint after");
+    Isolate second = spawn dropIt(service: give closed, done: ch.sender());
+    failed = failed + same(got: within(done: done, most: 5000i64), want: "dropped", what: "and it can be dropped");
+    return failed;
+}
+
+// What a search finds, "name/id name/id" and how long it took, or the error.
+fn void search(Discovery d, Sender<string> found) {
+    Instant from = monotonicNow();
+    string all = match (d.ping()) {
+        case Ok(value: pings): { string s = ""; foreach (const ref ServicePing p in pings) { s = s.concat(other: p.name()).concat(other: "/").concat(other: p.id()).concat(other: " "); } := give s; }
+        case Err(error: e): "! ".concat(other: e.message()).concat(other: " ");
+    };
+    int64 took = from.elapsed().asMillis();
+    string speed = "at once";
+    if (took >= 200i64) { speed = "after a pause"; }
+    if (took >= 1500i64) { speed = "at the end"; }
+    _ = found.send(item: all.concat(other: speed));
+}
+// Where the answers to the search that was just made to `subject` go; its subscription.
+fn int64 asked(ref Stand s, const ref string subject) {
+    if (!s.sees(text: "PUB ".concat(other: subject).concat(other: " _INBOX."))) { panic(msg: "nobody asked"); }
+    string inbox = "";
+    foreach (string line in s.sent().split(separator: "\r\n")) {
+        if (line.startsWith(prefix: "SUB _INBOX.")) { isize end = 4; while (line[end] != 32ui8) { end = end + 1; } inbox = line.substring(start: 4, end: end); }
+    }
+    int64 sid = s.sid(subject: inbox, index: 0);
+    s.clear();
+    return sid;
+}
+
+fn int32 finding() {
+    Stand s = Stand.make(payload: 1000i64);
+    Channel<string> ch = Channel.bounded(capacity: 1);
+    Receiver<string> found = ch.receiver();
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    Discovery d = Discovery.of(client: s.client());
+    d.setWait(most: ms(n: 1500i64), quiet: ms(n: 200i64));
+
+    { Isolate i = spawn search(d: copy d, found: ch.sender()); running.add(item: give i); }
+    int64 sid = asked(s: s, subject: "$SRV.PING");
+    s.hand(sid: sid, subject: "r", reply: "", status: 0, text: "{\"name\":\"a\",\"id\":\"1\"}");
+    s.hand(sid: sid, subject: "r", reply: "", status: 0, text: "no JSON");
+    s.hand(sid: sid, subject: "r", reply: "", status: 0, text: "{\"name\":\"nobody\"}");
+    s.hand(sid: sid, subject: "r", reply: "", status: 0, text: "{\"name\":\"b\",\"id\":\"2\",\"version\":null,\"more\":[1]}");
+    int32 failed = same(got: within(done: found, most: 5000i64), want: "a/1 b/2 after a pause", what: "two services, and answers that are none");
+    failed = failed + check(ok: s.sees(text: "UNSUB ${sid}\r\n"), what: "it stops listening");
+
+    { Isolate i = spawn search(d: copy d, found: ch.sender()); running.add(item: give i); }
+    s.hand(sid: asked(s: s, subject: "$SRV.PING"), subject: "r", reply: "", status: 503, text: "");
+    failed = failed + same(got: within(done: found, most: 5000i64), want: "at once", what: "nobody there");
+    { Isolate i = spawn search(d: copy d, found: ch.sender()); running.add(item: give i); }
+    sid = asked(s: s, subject: "$SRV.PING");
+    failed = failed + same(got: within(done: found, most: 5000i64), want: "at the end", what: "somebody there who says nothing");
+
+    d.setInstance(name: "a", id: "1");
+    d.setPrefix(prefix: "far.SRV");
+    { Isolate i = spawn search(d: copy d, found: ch.sender()); running.add(item: give i); }
+    s.hand(sid: asked(s: s, subject: "far.SRV.PING.a.1"), subject: "r", reply: "", status: 0, text: "{\"name\":\"a\",\"id\":\"1\"}");
+    failed = failed + same(got: within(done: found, most: 5000i64), want: "a/1 at once", what: "one instance, under another prefix");
+    d.setName(name: "a");
+    { Isolate i = spawn search(d: copy d, found: ch.sender()); running.add(item: give i); }
+    s.hand(sid: asked(s: s, subject: "far.SRV.PING.a"), subject: "r", reply: "", status: 0, text: "{\"name\":\"a\",\"id\":\"1\"}");
+    s.reconnect();
+    failed = failed + same(got: within(done: found, most: 5000i64), want: "! the connection was lost after a pause", what: "a connection lost meanwhile");
+    d.setName(name: "a.b");
+    failed = failed + same(got: wrong(r: d.info()), want: "a service cannot be named \"a.b\": a name has letters, digits, _ and - alone", what: "no name");
+    d.setInstance(name: "a", id: "*");
+    failed = failed + same(got: wrong(r: d.stats()), want: "this is no service's id: \"*\"", what: "no id");
+    return failed;
+}

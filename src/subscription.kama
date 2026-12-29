@@ -79,6 +79,12 @@ type resource Subscription implements Sendable {
         return match (give why) { case Some(value: e): Result::Err(error: give e); case None: Result::Err(error: NatsError::Ended); };
     }
 
+    // What it is known by in `Core`, for a service to end it by (`Client.endOne`).
+    const fn int64 id() { return this.sid; }
+    friend nats::service::Service::start[id];
+    friend nats::service::Group::addEndpoint[id];
+    friend nats::service::Endpoint[id];
+
     // Have `waker` used whenever a message comes and none was waiting, for an isolate that waits for several things with a
     // `Poller` of its own. After each wake, read with `tryNext` until it has none.
     public unsafe fn void wakeOnMessage(Waker waker) { this.bell.wakeOnSend(waker: give waker); }

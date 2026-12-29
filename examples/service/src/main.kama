@@ -1,0 +1,119 @@
+// A service that anyone can find: two endpoints, one of them read by four isolates, and a client that looks for it, asks it and
+// reads its statistics, as `nats micro ls` and `nats micro stats calc` would.
+import { core::println, core::env::envOr, std::collections::DynamicArray, std::concurrent::Isolate, std::fmt::ParseError, std::fmt::Parseable, std::time::Duration,
+         nats::Connection, nats::Client, nats::Message, nats::NatsError, nats::PendingReply, nats::Headers,
+         nats::service::Service, nats::service::ServiceConfig, nats::service::EndpointConfig, nats::service::Group, nats::service::Endpoint, nats::service::Request, nats::service::ServiceError,
+         nats::service::Discovery, nats::service::ServiceStats, nats::service::EndpointStats };
+
+// The next request; None once the service has stopped.
+fn Optional<Request> nextOf(ref Endpoint requests) {
+    while (true) {
+        Result<Optional<Request>, NatsError> got = requests.next(timeout: Optional::None);
+        Optional<Request> came = match (give got) { case Ok(value: r): give r; case Err(error: e): { return Optional::None; } };
+        match (give came) { case Some(value: r): { return Optional::Some(value: give r); } case None: { } };
+    }
+}
+
+// Answers with a number's square. A request is counted when it is dropped, at the end of each round.
+fn void squares(Endpoint requests) {
+    while (true) {
+        Request r = match (nextOf(requests: requests)) { case Some(value: x): give x; case None: { return; } };
+        string text = match (r.text()) { case Ok(value: t): give t; case Err(error: e): ""; };
+        Optional<int32> number = match (Parseable::<int32>.parse(text: text)) { case Ok(value: n): Optional::Some(value: n); case Err(error: e): Optional::None; };
+        match (number) {
+            case Some(value: n): { int64 square = cast<int64>(n) * cast<int64>(n); _ = r.respondText(text: "${square}"); }
+            // The caller sees the code and the words, and the statistics have them.
+            case None: { _ = r.respondError(code: 400, description: "not a number"); }
+        };
+    }
+}
+fn void lengths(Endpoint requests) {
+    while (true) {
+        Request r = match (nextOf(requests: requests)) { case Some(value: x): give x; case None: { return; } };
+        isize n = r.data().length();
+        _ = r.respondText(text: "${n}");
+    }
+}
+
+fn Result<Unit, NatsError> use(Client client, ref Service service, ref DynamicArray<Isolate> readers) {
+    // At "calc.square" and "calc.length".
+    Group calc = service.group(name: "calc");
+    Result<Endpoint, NatsError> one = calc.addEndpoint(config: EndpointConfig.make(name: "square"));
+    Endpoint square = match (give one) { case Ok(value: e): give e; case Err(error: e): { return Result::Err(error: give e); } };
+    int32 i = 0;
+    while (i < 3) {
+        Result<Endpoint, NatsError> more = square.share();
+        Endpoint reader = match (give more) { case Ok(value: e): give e; case Err(error: e): { return Result::Err(error: give e); } };
+        Isolate r = spawn squares(requests: give reader);
+        readers.add(item: give r);
+        i = i + 1;
+    }
+    Isolate last = spawn squares(requests: give square);
+    readers.add(item: give last);
+    Result<Endpoint, NatsError> two = calc.addEndpoint(config: EndpointConfig.make(name: "length"));
+    Endpoint length = match (give two) { case Ok(value: e): give e; case Err(error: e): { return Result::Err(error: give e); } };
+    Isolate other = spawn lengths(requests: give length);
+    readers.add(item: give other);
+
+    DynamicArray<PendingReply> waiting = DynamicArray.empty();
+    Headers none = Headers.empty();
+    i = 0;
+    while (i < 100) {
+        Result<PendingReply, NatsError> sent = client.startRequest(subject: "calc.square", headers: none, data: "${i}".bytes());
+        match (give sent) { case Ok(value: p): { waiting.add(item: give p); } case Err(error: e): { return Result::Err(error: give e); } };
+        i = i + 1;
+    }
+    int64 sum = 0i64;
+    foreach (ref PendingReply p in waiting) {
+        Result<Message, NatsError> got = p.wait(timeout: Duration.fromSecs(s: 5i64));
+        Message m = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        string text = match (m.text()) { case Ok(value: t): give t; case Err(error: e): ""; };
+        int64 answer = match (Parseable::<int64>.parse(text: text)) { case Ok(value: n): n; case Err(error: e): 0i64; };
+        sum = sum + answer;
+    }
+    println(s: "the sum of 100 squares is ${sum}");
+
+    // An error is an answer like any other, until it is looked at.
+    Result<Message, NatsError> refused = client.requestText(subject: "calc.square", text: "seven", timeout: Duration.fromSecs(s: 5i64));
+    Message reply = match (give refused) { case Ok(value: m): give m; case Err(error: e): { return Result::Err(error: give e); } };
+    string why = match (ServiceError::of(message: reply)) { case Some(value: e): e.message(); case None: "no error"; };
+    println(s: give why);
+
+    // Anyone can ask how it does: here, the instance just started. A request is counted just after it is answered, so the last
+    // one may be missing.
+    Discovery look = Discovery.of(client: copy client);
+    look.setInstance(name: "calc", id: copy service.id());
+    Result<DynamicArray<ServiceStats>, NatsError> asked = look.stats();
+    DynamicArray<ServiceStats> found = match (give asked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    foreach (const ref ServiceStats s in found) {
+        DynamicArray<EndpointStats> endpoints = s.endpoints();
+        foreach (const ref EndpointStats e in endpoints) {
+            string subject = e.subject();
+            int64 requests = e.requests();
+            int64 errors = e.errors();
+            println(s: "${subject}: ${requests} requests, ${errors} failed");
+        }
+    }
+    if (sum != 328350i64 || found.length() != 1) { return Result::Err(error: NatsError::Value(detail: "not what was expected")); }
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    ServiceConfig config = ServiceConfig.make(name: "calc", version: "1.0.0");
+    config.setDescription(text: "squares and lengths");
+    Result<Service, NatsError> started = Service.start(client: conn.client(), config: give config);
+    Service service = match (give started) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+
+    DynamicArray<Isolate> readers = DynamicArray.empty();
+    Result<Unit, NatsError> used = use(client: conn.client(), service: service, readers: readers);
+    // On every path, before `readers` is dropped: that waits for them, and they wait for the end of the service.
+    service.stop();
+    return give used;
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

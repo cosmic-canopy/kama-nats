@@ -1,0 +1,206 @@
+import { std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Locked, std::concurrent::Waker, std::io::IoError,
+         nats::NatsError, nats::Client, nats::Subscription, nats::Status, nats::Nuid, nats::Watch,
+         nats::wire::Board, nats::wire::Row, nats::wire::QueueRule, nats::wire::Monitor, nats::wire::monitor, nats::wire::Fields, nats::wire::checkLabel, nats::wire::isVersion,
+         nats::wire::PING, nats::wire::INFO, nats::wire::STATS, Endpoint, ServiceInfo, ServiceStats };
+export { Service, ServiceConfig, Group, EndpointConfig };
+
+// nats::service — endpoints that answer requests, under a name and a version by which anyone can find them, ask what they are
+// and see how they do. (NATS's ADR-32, "micro", so the `nats` command and every NATS client see the same services.)
+//
+//     Service greeter = … Service.start(client: conn.client(), config: ServiceConfig.make(name: "greeter", version: "1.0.0")) …
+//     Endpoint greet = … greeter.addEndpoint(config: EndpointConfig.make(name: "greet")) …
+//     … greet.next(timeout: Optional::None) …
+//
+// Start the same service as often as there is work for: every instance is in the same queue group, and each request goes to
+// one of them.
+
+// The queue group of whoever names none.
+comptime string QUEUE = "q";
+
+type resource ServiceConfig implements Sendable, Copyable<This>(bare: give) {
+    string name;
+    string version;
+    string description = "";
+    Fields metadata;
+    QueueRule rule;
+
+    // The name is the kind of service, which every instance has: letters, digits, _ and -. The version is a semantic one:
+    // "1.4.0".
+    public ctor make(string name, string version) { this.name = give name; this.version = give version; this.metadata = Fields.empty(); this.rule = QueueRule.unsaid(); }
+    public ctor copy(ref ServiceConfig source) {
+        this.name = copy source.name; this.version = copy source.version; this.description = copy source.description; this.metadata = copy source.metadata; this.rule = copy source.rule;
+    }
+
+    public fn void setDescription(string text) { this.description = give text; }
+    // What else there is to say of this instance, for whoever asks.
+    public fn void setMetadata(string name, string value) { this.metadata.setText(name: give name, value: value); }
+    // The queue group of its endpoints, `q` unless set. Instances in different groups each get every request.
+    public fn void setQueue(string queue) { this.rule.set(name: give queue); }
+    // No queue group: every instance gets every request.
+    public fn void setNoQueue() { this.rule.setNone(); }
+
+    fn Optional<NatsError> wrong() {
+        Optional<NatsError> named = checkLabel(what: "a service", name: this.name);
+        match (give named) { case Some(value: e): { return Optional::Some(value: give e); } case None: { } };
+        if (!isVersion(s: this.version)) { return Optional::Some(value: NatsError::Usage(detail: "a service's version is a semantic one, as 1.0.0 is, and not \"".concat(other: this.version).concat(other: "\""))); }
+        return this.rule.wrong();
+    }
+    friend Service::start[wrong, name, version, description, metadata, rule];
+}
+
+type resource EndpointConfig implements Sendable, Copyable<This>(bare: give) {
+    string name;
+    string subject = "";
+    Fields metadata;
+    QueueRule rule;
+
+    // Its name, letters, digits, _ and -, is the subject it listens on too, unless `setSubject` says another.
+    public ctor make(string name) { this.name = give name; this.metadata = Fields.empty(); this.rule = QueueRule.unsaid(); }
+    public ctor copy(ref EndpointConfig source) { this.name = copy source.name; this.subject = copy source.subject; this.metadata = copy source.metadata; this.rule = copy source.rule; }
+
+    // A subject, or a pattern with `*` and `>`. A group's name goes before it.
+    public fn void setSubject(string subject) { this.subject = give subject; }
+    public fn void setMetadata(string name, string value) { this.metadata.setText(name: give name, value: value); }
+    // Another queue group than its service's or its group's.
+    public fn void setQueue(string queue) { this.rule.set(name: give queue); }
+    public fn void setNoQueue() { this.rule.setNone(); }
+
+    friend Group::addEndpoint[name, subject, metadata, rule];
+}
+
+// Endpoints whose subjects begin alike: those of a group "orders" are at "orders.…". A group may go to another isolate and
+// add endpoints there.
+type resource Group implements Sendable, Copyable<This>(bare: give) {
+    Client client;
+    Locked<Board> board;
+    string prefix;
+    QueueRule rule;
+
+    ctor make(Client client, Locked<Board> board, string prefix, QueueRule rule) { this.client = give client; this.board = give board; this.prefix = give prefix; this.rule = give rule; }
+    friend Service[make];
+    public ctor copy(ref Group source) { this.client = copy source.client; this.board = copy source.board; this.prefix = copy source.prefix; this.rule = copy source.rule; }
+
+    // Begin to take requests. They wait in the endpoint until they are read.
+    public unsafe fn Result<Endpoint, NatsError> addEndpoint(EndpointConfig config) {
+        Optional<NatsError> named = checkLabel(what: "an endpoint", name: config.name);
+        match (give named) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        QueueRule group = config.rule.under(above: this.rule);
+        Optional<NatsError> wrong = group.wrong();
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        string subject = copy config.subject;
+        if (subject.length() == 0) { subject = copy config.name; }
+        subject = joined(prefix: this.prefix, rest: subject);
+        string queue = copy group.queue();
+
+        Result<Subscription, NatsError> made = queue.length() == 0 ? this.client.subscribe(subject: subject) : this.client.queueSubscribe(subject: subject, queue: queue);
+        Subscription sub = match (give made) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+        Row row = Row.make(name: copy config.name, subject: copy subject, queue: copy queue, metadata: config.metadata.json(), sid: sub.id());
+        Optional<int64> added = Optional::None;
+        borrow this.board.lock().value() as b { added = b.add(row: give row); }
+        int64 number = match (added) { case Some(value: n): n; case None: { return Result::Err(error: NatsError::Usage(detail: "the service has stopped: it takes no new endpoint")); } };
+        return Result::Ok(value: Endpoint.make(client: copy this.client, board: copy this.board, sub: give sub, row: number, subject: give subject, queue: give queue));
+    }
+
+    // A group within this one: "orders" and then "eu" is "orders.eu". "" adds nothing.
+    public fn Group group(const ref string name) { return Group.make(client: copy this.client, board: copy this.board, prefix: joined(prefix: this.prefix, rest: name), rule: copy this.rule); }
+
+    // The queue group of the endpoints and groups that are made of it from now on, where they do not name their own.
+    public fn void setQueue(string queue) { this.rule.set(name: give queue); }
+    public fn void setNoQueue() { this.rule.setNone(); }
+}
+
+fn string joined(const ref string prefix, const ref string rest) {
+    if (prefix.length() == 0) { return copy rest; }
+    if (rest.length() == 0) { return copy prefix; }
+    return prefix.concat(other: ".").concat(other: rest);
+}
+
+// One instance of a service. An isolate of its own answers whoever looks for it, for as long as it runs; its requests are read
+// from its endpoints. Dropping it stops it.
+//
+// `stop`, `Connection.drain` or `Connection.close` must come before a function returns that spawned isolates to read endpoints:
+// they are joined first, and wait for requests until then.
+type resource Service implements Sendable {
+    Client client;
+    Locked<Board> board;
+    string instance;
+    Group root;
+    // The monitor's subscriptions, and its isolate.
+    DynamicArray<int64> watched;
+    DynamicArray<Isolate> running;
+
+    // Start it, with no endpoint yet. When this user may not subscribe to `$SRV.>` it works all the same, but nobody finds it:
+    // the connection's `Refused` events tell.
+    public unsafe ctor Result<Service, NatsError> start(Client client, ServiceConfig config) {
+        Optional<NatsError> wrong = config.wrong();
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Nuid ids = Nuid.make();
+        string id = ids.next();
+        Locked<Board> board = Locked.make(value: Board.make(name: copy config.name, id: copy id, version: copy config.version, description: copy config.description, metadata: config.metadata.json()));
+
+        Watch watch = match (Watch.open()) { case Ok(value: w): give w; case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
+        Waker waker = match (watch.waker()) { case Ok(value: w): give w; case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
+        DynamicArray<Subscription> subs = DynamicArray.empty();
+        DynamicArray<int64> watched = DynamicArray.empty();
+        DynamicArray<string> verbs = DynamicArray.empty();
+        verbs.add(item: PING); verbs.add(item: INFO); verbs.add(item: STATS);
+        foreach (const ref string verb in verbs) {
+            string every = "$SRV.".concat(other: verb);
+            string kind = every.concat(other: ".").concat(other: config.name);
+            DynamicArray<string> subjects = DynamicArray.empty();
+            subjects.add(item: kind.concat(other: ".").concat(other: id)); subjects.add(item: give kind); subjects.add(item: give every);
+            foreach (const ref string subject in subjects) {
+                Result<Subscription, NatsError> made = client.subscribe(subject: subject);
+                Subscription s = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+                s.wakeOnMessage(waker: copy waker);
+                watched.add(item: s.id());
+                subs.add(item: give s);
+            }
+        }
+        Isolate isolate = spawn monitor(m: Monitor.make(client: copy client, board: copy board, watch: give watch, subs: give subs));
+        this.running = DynamicArray.empty();
+        this.running.add(item: give isolate);
+        this.root = Group.make(client: copy client, board: copy board, prefix: "", rule: config.rule.under(above: QueueRule.of(name: QUEUE)));
+        this.client = give client; this.board = give board; this.instance = give id; this.watched = give watched;
+    }
+
+    // See `Group`: this is the one without a name.
+    public fn Result<Endpoint, NatsError> addEndpoint(EndpointConfig config) { return this.root.addEndpoint(config: give config); }
+    public fn Group group(const ref string name) { return this.root.group(name: name); }
+
+    // What tells this instance from the others of its name.
+    public const fn const ref string id() { return this.instance; }
+    // What it answers to `$SRV.INFO` and `$SRV.STATS`.
+    public unsafe fn ServiceInfo info() {
+        Fields f = Fields.empty();
+        borrow this.board.lock().value() as b { f = b.info(); }
+        return ServiceInfo.of(fields: give f);
+    }
+    public unsafe fn ServiceStats stats() {
+        Fields f = Fields.empty();
+        borrow this.board.lock().value() as b { f = b.stats(); }
+        return ServiceStats.of(fields: give f);
+    }
+    // Count from zero again, and from now.
+    public unsafe fn void reset() { borrow this.board.lock().value() as b { b.reset(); } }
+
+    // Take no more requests. Those that have come are still handed out, and then each endpoint says `Ended`. It does not wait
+    // for that: join the isolates that read.
+    public fn void stop() { this.end(now: false); }
+    // Whether it takes no more requests: it was stopped, or its connection is closed or draining.
+    public unsafe fn bool isStopped() {
+        bool stopped = false;
+        borrow this.board.lock().value() as b { stopped = b.isStopped(); }
+        Status s = this.client.status();
+        return stopped || s == Status::Closed || s == Status::Draining;
+    }
+
+    // With `now` the monitor does not wait for what is on its way to it, which a server that says nothing would never let it have.
+    unsafe fn void end(bool now) {
+        DynamicArray<int64> readers = DynamicArray.empty();
+        borrow this.board.lock().value() as b { readers = b.stop(); }
+        foreach (int64 sid in readers) { this.client.endOne(sid: sid, now: false); }
+        foreach (int64 sid in this.watched) { this.client.endOne(sid: sid, now: now); }
+    }
+    ~Service() { this.end(now: true); }
+}
