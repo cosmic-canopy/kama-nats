@@ -1,7 +1,7 @@
 import { std::collections::DynamicArray, std::concurrent::Isolate, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::EventKind, nats::Message, nats::NatsError,
          nats::Status, nats::Stats,
-         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, freePort, failureOf, eventually, echo };
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, freePort, freePorts, failureOf, eventually, echo };
 export { reconnectTests, clusterTests };
 
 fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
@@ -214,12 +214,13 @@ fn string clusterConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
 }
 
 fn int32 clusterTests() {
-    uint16 ra = freePort();
-    uint16 rb = freePort();
-    uint16 rc = freePort();
-    Server a = Server.start(config: clusterConfig(self: ra, a: ra, b: rb, c: rc));
-    Server b = Server.start(config: clusterConfig(self: rb, a: ra, b: rb, c: rc));
-    Server d = Server.start(config: clusterConfig(self: rc, a: ra, b: rb, c: rc));
+    DynamicArray<uint16> ports = freePorts(count: 6);
+    uint16 ra = ports[0];
+    uint16 rb = ports[1];
+    uint16 rc = ports[2];
+    Server a = Server.startAt(port: ports[3], config: clusterConfig(self: ra, a: ra, b: rb, c: rc));
+    Server b = Server.startAt(port: ports[4], config: clusterConfig(self: rb, a: ra, b: rb, c: rc));
+    Server d = Server.startAt(port: ports[5], config: clusterConfig(self: rc, a: ra, b: rb, c: rc));
     // Until the routes are up.
     Config config = quick(url: a.url());
     Connection conn = connectWith(config: config, what: "cluster");

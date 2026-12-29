@@ -1,6 +1,6 @@
 import { std::collections::DynamicArray, std::fs::readFile, std::io::IoError, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Message, nats::NatsError, nats::TlsSettings, nats::TlsVerify, nats::EventKind, nats::Events,
-         check, same, ms, secs, freePort, Server, configFor, connectWith, subscribeTo, heard, failureOf, certDir, awaitEvent };
+         check, same, ms, secs, freePorts, Server, configFor, connectWith, subscribeTo, heard, failureOf, certDir, awaitEvent };
 export { tlsTests, tlsClusterTests };
 
 fn string cert(string name) { return certDir().concat(other: "/").concat(other: name); }
@@ -132,11 +132,12 @@ fn int32 mismatches() {
 // (tools/test-integration.sh names this CA in SSL_CERT_FILE for this group). The other server of its cluster offers none,
 // and the connection must not go there in the clear when the first one is gone.
 fn int32 tlsClusterTests() {
-    uint16 ra = freePort();
-    uint16 rb = freePort();
+    DynamicArray<uint16> ports = freePorts(count: 4);
+    uint16 ra = ports[0];
+    uint16 rb = ports[1];
     string routes = "routes: [\"nats://127.0.0.1:${ra}\", \"nats://127.0.0.1:${rb}\"] }\n";
-    Server safe = Server.start(config: tlsBlock(name: "server", more: "").concat(other: "cluster { name: test, listen: \"127.0.0.1:${ra}\", ").concat(other: routes));
-    Server open = Server.start(config: "cluster { name: test, listen: \"127.0.0.1:${rb}\", ".concat(other: routes));
+    Server safe = Server.startAt(port: ports[2], config: tlsBlock(name: "server", more: "").concat(other: "cluster { name: test, listen: \"127.0.0.1:${ra}\", ").concat(other: routes));
+    Server open = Server.startAt(port: ports[3], config: "cluster { name: test, listen: \"127.0.0.1:${rb}\", ".concat(other: routes));
     Config config = configFor(url: safe.url());
     _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
     Connection conn = connectWith(config: config, what: "TLS by the system's trust");

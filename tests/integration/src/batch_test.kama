@@ -3,7 +3,7 @@ import { std::collections::DynamicArray, std::collections::Map, std::concurrent:
          nats::Connection, nats::Client, nats::Config, nats::Headers, nats::Message, nats::NatsError,
          nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::PubAck, nats::jetstream::PublishOptions,
          nats::jetstream::PublishBatch, nats::jetstream::BatchAck, nats::jetstream::StoredMessage, nats::jetstream::OrderedMessages, nats::jetstream::Delivery,
-         check, same, ms, secs, Server, configFor, connectWith, connectTo, freePort, versionAtLeast, must, again, memberConfig, JS_CONFIG };
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, freePorts, versionAtLeast, must, again, memberConfig, JS_CONFIG };
 export { batchTests, batchClusterTests };
 
 // Batches that are kept whole or not at all: on one server, and on three while they are killed and frozen.
@@ -227,11 +227,11 @@ fn isize leaderOf(ref JetStream js, ref DynamicArray<Server> servers) {
 
 fn int32 batchClusterTests() {
     if (!versionAtLeast(minor: 12)) { return 0; }
-    DynamicArray<uint16> routes = DynamicArray.empty();
-    while (routes.length() < 3) { routes.add(item: freePort()); }
+    // Of the routes, and then of the servers.
+    DynamicArray<uint16> ports = freePorts(count: 6);
     DynamicArray<Server> servers = DynamicArray.empty();
     isize i = 0;
-    while (i < 3) { Server s = Server.start(config: memberConfig(self: routes[i], a: routes[0], b: routes[1], c: routes[2])); servers.add(item: give s); i = i + 1; }
+    while (i < 3) { Server s = Server.startAt(port: ports[i + 3], config: memberConfig(self: ports[i], a: ports[0], b: ports[1], c: ports[2])); servers.add(item: give s); i = i + 1; }
     string urls = servers[0].address().concat(other: ",").concat(other: servers[1].address()).concat(other: ",").concat(other: servers[2].address());
     Config config = configFor(url: urls);
     _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 200i64));

@@ -1,8 +1,8 @@
-import { core::println, core::env::env, std::collections::DynamicArray, std::fs::createDirAll, std::fs::removeDirAll, std::fs::writeText, std::io::IoError,
+import { core::println, core::env::env, std::collections::DynamicArray, std::fs::createDirAll, std::fs::removeDirAll, std::fs::readText, std::fs::writeText, std::io::IoError,
          std::net::TcpListener, std::net::TcpStream, std::net::SocketAddr, std::process::Command, std::process::Process, std::process::Stdio,
          std::process::ExitStatus, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, nats::Message, nats::NatsError };
-export { check, same, setting, certDir, ms, secs, Server, freePort, configFor, connectWith, connectTo, subscribeTo, said, heard, failureOf, awaitEvent, nextEvent, eventually, versionAtLeast };
+export { check, same, setting, certDir, ms, secs, Server, freePort, freePorts, configFor, connectWith, connectTo, subscribeTo, said, heard, failureOf, awaitEvent, nextEvent, eventually, versionAtLeast };
 
 // What every live test uses: servers this program starts, stops and restarts itself, and short ways to say what a call
 // answered.
@@ -44,6 +44,21 @@ unsafe fn uint16 freePort() {
     TcpListener l = match (give made) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "no free port"); } };
     Result<SocketAddr, IoError> at = l.localAddr();
     return match (at) { case Ok(value: a): a.port; case Err(error: e): { panic(msg: "no free port"); } };
+}
+
+// Several, no two of them the same: each is held until all are chosen, as one that was let go may be given again.
+unsafe fn DynamicArray<uint16> freePorts(isize count) {
+    DynamicArray<TcpListener> held = DynamicArray.empty();
+    DynamicArray<uint16> ports = DynamicArray.empty();
+    while (ports.length() < count) {
+        Result<TcpListener, IoError> made = TcpListener.bind(host: "127.0.0.1", port: 0ui16);
+        TcpListener l = match (give made) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "no free port"); } };
+        Result<SocketAddr, IoError> at = l.localAddr();
+        uint16 port = match (at) { case Ok(value: a): a.port; case Err(error: e): { panic(msg: "no free port"); } };
+        ports.add(item: port);
+        held.add(item: give l);
+    }
+    return give ports;
 }
 
 // Signals whose numbers are not the same everywhere.
@@ -92,7 +107,52 @@ type resource Server {
     // Where JetStream keeps its streams, to name in a configuration.
     public const fn const ref string home() { return this.dir; }
 
+    // Start it, and wait until it listens, by its own word: at its port there may be somebody else, who would answer too. Then it ends
+    // at once, and is started again. For any other that does not listen, the end of its log is said, which is all that CI shows of
+    // it without a login.
     public unsafe fn void launch() {
+        Instant from = monotonicNow();
+        uint16 p = this.at;
+        while (true) {
+            isize before = this.logText().length();
+            this.spawnOne();
+            bool ended = false;
+            while (!ended && from.elapsed().asMillis() < 10000i64) {
+                Result<TcpStream, IoError> up = TcpStream.connect(host: "127.0.0.1", port: this.at);
+                bool ok = match (up) { case Ok(value: s): true; case Err(error: e): false; };
+                if (ok) {
+                    string log = this.logText();
+                    string news = log.substring(start: before, end: log.length());
+                    if (news.contains(substring: "Listening for client connections on 127.0.0.1:${p}")) { return; }
+                }
+                ended = this.hasEnded();
+                sleep(d: ms(n: 20i64));
+            }
+            string words = this.lastWords();
+            if (!ended) { panic(msg: "nats-server does not listen after 10 s: ${words}"); }
+            if (!words.contains(substring: "address already in use") || from.elapsed().asMillis() >= 10000i64) { panic(msg: "nats-server ended at its start: ${words}"); }
+            _ = this.running.pop();
+            sleep(d: ms(n: 100i64));
+        }
+    }
+    unsafe fn bool hasEnded() {
+        Result<Optional<ExitStatus>, IoError> r = this.running[0].tryWait();
+        return match (r) { case Ok(value: o): match (o) { case Some(value: s): true; case None: false; }; case Err(error: e): true; };
+    }
+    unsafe fn string logText() {
+        Result<string, IoError> read = readText(path: this.dir.concat(other: "/log"));
+        return match (give read) { case Ok(value: s): give s; case Err(error: e): ""; };
+    }
+    // The end of its log, in one line.
+    unsafe fn string lastWords() {
+        string all = this.logText();
+        if (all.length() == 0) { return "it has no log, so its configuration may be wrong"; }
+        isize start = 0;
+        if (all.length() > 1200) { start = all.length() - 1200; }
+        string end = all.substring(start: start, end: all.length());
+        return end.replace(old: "\n", with: " | ");
+    }
+    unsafe fn void spawnOne() {
         Command c = Command.make(program: setting(name: "NATSTEST_SERVER"));
         c.arg(a: "-c"); c.arg(a: this.dir.concat(other: "/nats.conf"));
         c.arg(a: "-l"); c.arg(a: this.dir.concat(other: "/log"));
@@ -102,14 +162,6 @@ type resource Server {
         Result<Process, IoError> started = c.start();
         Process p = match (give started) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "cannot start nats-server"); } };
         this.running.add(item: give p);
-        Instant from = monotonicNow();
-        while (from.elapsed().asMillis() < 10000i64) {
-            Result<TcpStream, IoError> up = TcpStream.connect(host: "127.0.0.1", port: this.at);
-            bool ok = match (up) { case Ok(value: s): true; case Err(error: e): false; };
-            if (ok) { return; }
-            sleep(d: ms(n: 20i64));
-        }
-        panic(msg: "nats-server did not start: see its log in out/natstest");
     }
     // Stop it at once, as a crash would.
     public unsafe fn void kill() {
