@@ -49,6 +49,10 @@ tools/check-readme.sh; tools/check-examples.sh
   `tools/with-server.sh CMD` runs anything against a fresh one.
 - A server's odd behaviour is played: `tests/unit/wire_test.kama` over loopback, `pull_test.kama` in memory.
 - `tests/unit` reaches internal modules, so `tools/test.sh` compiles it inside a copy of `src/` (KNA-3).
+- After a server of a cluster is killed or comes back, a call may go unanswered, on nats-server 2.12 for 45 s and more. A test
+  asks again, as an application must (`again` in `stream_cluster_test.kama`).
+- CI's logs need a login. A live group that fails there says why in an annotation, which the public API gives to anyone:
+  `api.github.com/repos/cosmic-canopy/kama-nats/check-runs/<job id>/annotations`.
 - After deleting a consumer, wait a moment before relying on it: a pull request that crosses the deletion may never be answered.
 - After a server is killed, a message may be delivered a second time however it was acknowledged. A test accepts that, and never
   a loss.

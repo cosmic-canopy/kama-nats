@@ -10,8 +10,9 @@ and 2.15, debug and release), the README's programs and the examples.
 ## Before 0.1.0 is published
 
 1. **One CI run that is green throughout**: <https://github.com/cosmic-canopy/kama-nats/actions>. On Linux x64 every job has
-   passed, unit and live against all four servers (run 52442186443, commit 8af9037). In that run GitHub had no Mac to give
-   the macOS unit job, which had passed in the run before. Live tests that fail there say why in an annotation.
+   passed, unit and live against all four servers (commits 8af9037 and 4361d2f). In both runs GitHub had no Mac to give
+   the macOS unit job and cancelled it, which marks the run as failed; the job had passed on 961a4e9, with the same `src/`.
+   "Re-run failed jobs" on the run's page tries again, and so does the next push.
 2. The version's date in CHANGELOG.md, in place of "Unreleased".
 3. `kama publish kama.json --dry-run`, read through. It needs everything committed, and lists what would ship.
 4. Publishing itself, which only the owner decides.
@@ -28,6 +29,19 @@ and 2.15, debug and release), the README's programs and the examples.
 | 6 | KV buckets that mirror or source others | |
 | 7 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
 | 8 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+
+**To begin the object store**, read ADR-20 and `jetstream/object.go` of nats.go v1.56.0. A module of its own, `src/object/`,
+public in kama.json, on what is here: `Bucket.make` in `src/kv/kv.kama` shows a stream made from a bucket's settings,
+`JetStream.startPublish` sends many messages without waiting for each, `JetStream.ordered` reads the chunks back, and a purge
+takes a subject. What must agree with every other client:
+
+- the stream is `OBJ_<bucket>`, with the subjects `$O.<bucket>.C.>` for chunks and `$O.<bucket>.M.>` for metadata;
+- an object's chunks, 128 KiB each unless it says otherwise, are all published to `$O.<bucket>.C.<nuid>`;
+- its metadata is JSON, published to `$O.<bucket>.M.<name>` with `Nats-Rollup: sub`, the name in URL-safe base64 with padding;
+- its digest is `SHA-256=` and the hash in the same base64.
+
+`std::encoding::base64::encodeUrl` leaves the padding out and `decodeUrl` refuses it, so it has to be added and taken off
+here: without it, no other client finds the object. Take the test vectors from nats.go.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read.
