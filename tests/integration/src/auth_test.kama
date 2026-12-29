@@ -178,7 +178,7 @@ type resource Rotating implements Credentials, Sendable {
         if (this.asked == 2) { return Result::Err(error: NatsError::Credentials(detail: "the vault is closed")); }
         return Result::Ok(value: Login.password(user: "u", password: "two"));
     }
-    public fn Owned<Credentials> fork() { Owned<Credentials> c = new Rotating.make(); return give c; }
+    public const fn Owned<Credentials> fork() { Owned<Credentials> c = new Rotating.make(); return give c; }
 }
 
 fn int32 changing() {

@@ -31,8 +31,9 @@ type contract Transport for resource implements Sendable {
 // TLS, when it is used, runs over the transport it returns.
 type contract Dialer for resource implements Sendable {
     fn Result<Owned<Transport>, NatsError> dial(const ref string host, uint16 port, Duration timeout);
-    // Another dialer like this one, for another connection made from a copy of the configuration.
-    fn Owned<Dialer> fork();
+    // Another dialer like this one, for another connection made from a copy of the configuration. It only reads this
+    // one: a copy's source is read-only.
+    const fn Owned<Dialer> fork();
 }
 
 // What a wait found. All false is the time passing.
@@ -168,5 +169,5 @@ type resource SystemDialer implements Dialer, Sendable {
         }
         return Result::Err(error: NatsError::Io(error: last));
     }
-    public fn Owned<Dialer> fork() { Owned<Dialer> d = new SystemDialer.make(); return give d; }
+    public const fn Owned<Dialer> fork() { Owned<Dialer> d = new SystemDialer.make(); return give d; }
 }

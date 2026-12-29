@@ -13,6 +13,11 @@ All notable changes to this package are recorded here. The format follows
   subjects, now or at a point in the past. From any replica, without a consumer.
 - **Many keys at once**: `Bucket.getMany`, and `Bucket.entries` for all that match a pattern.
 
+### Changed
+- `Credentials.fork` and `Dialer.fork` are `const fn`s, and so is `KeyPair.duplicate`, so the package builds on kama's next
+  release, which reads a copy constructor's source as read-only (kama KR-677). A provider or a dialer of a program's own
+  declares its `fork` `const fn` too. 0.1.0 does not build on a kama that has it.
+
 ## [0.1.0] - 2026-12-29
 
 The first version. Needs **kama ≥ 0.9.1331**.

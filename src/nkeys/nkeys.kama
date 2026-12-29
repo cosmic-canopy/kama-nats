@@ -81,7 +81,7 @@ type resource KeyPair implements Sendable {
     }
 
     // Another handle on the same seed.
-    public fn KeyPair duplicate() {
+    public const fn KeyPair duplicate() {
         DynamicArray<uint8, Wiping> again = DynamicArray.empty();
         again.addAll(items: this.secret.view());
         return KeyPair.make(kind: this.what, secret: give again);
