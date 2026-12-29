@@ -60,3 +60,17 @@ tools/check-readme.sh; tools/check-examples.sh
 - A test that passes here and fails on a slow runner: `taskpolicy -b` runs a program on macOS's slow cores, several copies at once.
 - After a server is killed, a message may be delivered a second time however it was acknowledged. A test accepts that, and never
   a loss.
+
+## Releasing
+
+As the siblings do it. A version is permanent, so pushing, tagging and publishing are each done on the owner's word.
+
+1. One commit on `main` sets the version, in `kama.json` and in `src/wire/opener.kama`, and gives the CHANGELOG's `[Unreleased]`
+   its number and date. In a clean clone, `tools/test.sh` passes on the floor and on kama's newest build: the registry checks a
+   package with that one. `kama publish kama.json --dry-run` lists no notes and no tools.
+2. CI is green on that commit. A push while it runs cancels it. A macOS job may wait half an hour for a machine; one that was
+   cancelled for want of a machine is run again, not looked into.
+3. An annotated tag `vX.Y.Z` on it, with the message `@kama/nats X.Y.Z`, is pushed.
+4. The owner has the registry publish it: `./ops publish ../kama-nats/kama.json` in `../kama-registry`.
+
+- The README's links to files are absolute: the registry shows a relative one as plain text.

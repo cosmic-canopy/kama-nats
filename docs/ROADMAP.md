@@ -1,20 +1,15 @@
 # Roadmap
 
-Where this is, 2026-12-29: 0.1.0 is written and not yet published. Core NATS, JetStream, key-value buckets, object stores and
-services are done, on kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
-what comes next, and why things are as they are.
+Where this is, 2026-12-29: 0.1.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, on kama
+v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has what comes next, and why
+things are as they are.
+
+The tag `v0.1.0` is the commit that is published. The owner has the registry publish it, from a machine that has
+`../kama-registry`; <https://registry.kama-lang.org/@kama/nats/index.json> tells whether that has been done.
 
 On macOS arm64 everything passed on that day: the unit tests, all 104 live runs (thirteen groups, nats-server 2.11, 2.12, 2.14
-and 2.15, debug and release), the README's programs and the examples.
-
-## Before 0.1.0 is published
-
-1. **The last commit's CI run is green**: <https://github.com/cosmic-canopy/kama-nats/actions>. That of 3463ba5 was, throughout:
-   unit on Linux x64 and macOS arm64, live against all four servers. That of 4f2d444 was too, but for macOS, which never ran:
-   GitHub had no such machine free for 15 minutes, and cancelled the job. Such a job is to be run again, not looked into.
-2. The version's date in CHANGELOG.md, in place of "Unreleased".
-3. `kama publish kama.json --dry-run`, read through. It needs everything committed, and lists what would ship.
-4. Publishing itself, which only the owner decides.
+and 2.15, debug and release), the README's programs and the examples. The unit tests, and the check the registry makes of a
+package, passed with kama's newest build too (`0.9.1331+gb668f5aa`).
 
 ## Next, in the order their use suggests
 

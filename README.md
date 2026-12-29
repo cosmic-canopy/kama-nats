@@ -73,7 +73,7 @@ client.queueSubscribe(subject: "greeter", queue: "greeters")                    
 
 A request that nobody listens for fails at once, with `NoResponders`, rather than after its timeout. All of a
 connection's requests share one subscription, so asking many at once is cheap. Each message to a queue group goes to one of
-its members, wherever they run. [examples/request_reply](examples/request_reply/src/main.kama) has a service and its client.
+its members, wherever they run. [examples/request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) has a service and its client.
 
 ## Ending without losing anything
 
@@ -137,7 +137,7 @@ made again.
 
 `client.events()` tells what happens (`Connected`, `Disconnected`, `Reconnected`, `ConnectFailed`, `LameDuck`,
 `Refused`, `SlowConsumer`, `BadHeaders`, `Closed`), and each event has a `message()` to log. `client.status()` and `client.stats()`
-answer at any time. [examples/resilient](examples/resilient/src/main.kama) sets up a service that starts before its server
+answer at any time. [examples/resilient](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/resilient/src/main.kama) sets up a service that starts before its server
 does and logs every event.
 
 ## Logging in, and TLS
@@ -439,14 +439,14 @@ Each is a project of its own that reads `NATS_URL` and checks its own result. `t
 
 | | |
 |---|---|
-| [quickstart](examples/quickstart/src/main.kama) | publish and subscribe |
-| [request_reply](examples/request_reply/src/main.kama) | a service and its client; a hundred requests at once |
-| [queue_workers](examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
-| [jetstream_worker](examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
-| [key_value](examples/key_value/src/main.kama) | settings that are watched, and a counter many can change |
-| [object_store](examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |
-| [service](examples/service/src/main.kama) | a service with two endpoints, five readers and an error; found, and its statistics read |
-| [resilient](examples/resilient/src/main.kama) | what a long-running service sets and logs |
+| [quickstart](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/quickstart/src/main.kama) | publish and subscribe |
+| [request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) | a service and its client; a hundred requests at once |
+| [queue_workers](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
+| [jetstream_worker](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
+| [key_value](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/key_value/src/main.kama) | settings that are watched, and a counter many can change |
+| [object_store](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |
+| [service](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/service/src/main.kama) | a service with two endpoints, five readers and an error; found, and its statistics read |
+| [resilient](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/resilient/src/main.kama) | what a long-running service sets and logs |
 
 ## Tests
 
@@ -462,7 +462,7 @@ doubled or out of order. `tools/test-integration.sh --server 2.11.17` picks a se
 
 ## License
 
-Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Licensed under either of [Apache License 2.0](https://github.com/cosmic-canopy/kama-nats/blob/main/LICENSE-APACHE) or [MIT](https://github.com/cosmic-canopy/kama-nats/blob/main/LICENSE-MIT), at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this package by you, as
 defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
