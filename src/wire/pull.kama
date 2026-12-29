@@ -1,6 +1,6 @@
 import { std::time::Duration, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::Status, nats::Subscription,
          nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::CONSUMER_GONE, nats::wire::STREAM_GONE };
-export { Pull, Word, wordOf, unspent };
+export { ROOM, Pull, Word, wordOf, unspent };
 
 // nats::wire — asking a pull consumer for messages. One subscription receives what every request of one reader brings:
 // messages, whose reply subject is where to acknowledge them, and status messages, about the requests themselves.

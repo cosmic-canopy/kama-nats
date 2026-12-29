@@ -1,0 +1,82 @@
+import { std::time::Duration, nats::NatsError, nats::Client, nats::Message, nats::Subscription, nats::wire::Deadline, nats::wire::Renewals };
+export { Answers, ManyOptions };
+
+// How long to wait for the answers to one request, and for how many (`Client.requestManyWith`).
+type value ManyOptions implements Sendable {
+    Duration most;
+    Duration pause;
+    int64 count = 0i64;
+
+    // Until this much time has passed since it was sent. The first answer has all of it.
+    public ctor within(Duration timeout) { this.most = timeout; this.pause = Duration.zero(); }
+    // Or until none has come for this long after another: for when nobody knows how many there will be. Without it, or with
+    // nothing, only the time counts.
+    public fn void setQuiet(Duration quiet) { this.pause = quiet; }
+    // Or until there have been so many.
+    public fn void setMost(int64 answers) { this.count = answers; }
+
+    const fn Duration timeout() { return this.most; }
+    const fn Duration quiet() { return this.pause; }
+    const fn int64 answers() { return this.count; }
+    friend nats::Client::requestManyWith[timeout, answers];
+    friend Answers::make[quiet, answers];
+}
+
+// The answers to one request, as they come (`Client.requestMany`): read them until there are no more, or until one says that
+// it was the last, and drop this. It may be moved to another isolate.
+type resource Answers implements Sendable {
+    Client nc;
+    Subscription inbox;
+    Deadline until;
+    Duration pause;
+    // How many end it, 0 when that does not; and how many there have been.
+    int64 most;
+    int64 seen = 0i64;
+    Renewals renewals;
+    bool stopped = false;
+    bool over = false;
+    bool failed = false;
+
+    ctor make(Client client, Subscription inbox, Deadline until, const ref ManyOptions options, Renewals renewals) {
+        this.nc = give client; this.inbox = give inbox; this.until = until; this.pause = options.quiet(); this.most = options.answers(); this.renewals = renewals;
+    }
+    friend nats::Client::requestManyWith[make];
+
+    // The next answer, waiting for it; None when there are no more, or when none came in time. An error is the end too:
+    // `NoResponders` when nobody is subscribed to the subject; `Disconnected`, once the time is over, when the connection was
+    // lost meanwhile, for then some may have been missed.
+    //
+    // What came in time is handed out, however late it is asked for, and the time between two calls counts for nothing but
+    // the whole.
+    public fn Result<Optional<Message>, NatsError> next() {
+        if (this.failed) { return Result::Err(error: NatsError::Ended); }
+        if (this.over) { return Result::Ok(value: Optional::None); }
+        // Whoever answers without end is not listened to for longer.
+        if (this.until.hasPassed()) { this.stop(); }
+        Duration left = this.until.remaining();
+        if (this.seen > 0i64 && this.pause.asNanos() > 0i64 && this.pause.asNanos() < left.asNanos()) { left = this.pause; }
+        Result<Optional<Message>, NatsError> got = this.inbox.next(timeout: Optional::Some(value: left));
+        Optional<Message> came = match (give got) {
+            case Ok(value: o): give o;
+            case Err(error: e): {
+                bool mine = match (e) { case Ended: this.stopped || (this.most > 0i64 && this.seen >= this.most); case _: false; };
+                if (mine) { return this.end(); }
+                this.failed = true;
+                return Result::Err(error: give e);
+            }
+        };
+        Message m = match (give came) { case Some(value: x): give x; case None: { return this.end(); } };
+        if (m.status() == 503 && m.data().length() == 0) { this.stop(); this.failed = true; return Result::Err(error: NatsError::NoResponders); }
+        this.seen = this.seen + 1i64;
+        return Result::Ok(value: Optional::Some(value: give m));
+    }
+
+    fn void stop() { if (!this.stopped) { this.stopped = true; this.inbox.unsubscribe(); } }
+    fn Result<Optional<Message>, NatsError> end() {
+        this.stop();
+        bool all = this.most > 0i64 && this.seen >= this.most;
+        if (!all && this.renewals.lost(client: this.nc)) { this.failed = true; return Result::Err(error: NatsError::Disconnected); }
+        this.over = true;
+        return Result::Ok(value: Optional::None);
+    }
+}

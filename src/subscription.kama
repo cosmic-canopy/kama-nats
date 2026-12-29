@@ -43,7 +43,7 @@ type resource Subscription implements Sendable {
     }
 
     // The next message, or None when `timeout` passes or when there may be something else to look at: the connection was
-    // made again. For JetStream's pulls.
+    // made again. For JetStream's pulls and direct reads.
     unsafe fn Result<Optional<Message>, NatsError> step(Duration timeout) {
         if (this.batch.length() > 0) { return Result::Ok(value: this.batch.popFront()); }
         Result<Unit, NatsError> filled = this.refill();
@@ -56,6 +56,7 @@ type resource Subscription implements Sendable {
         return Result::Ok(value: this.batch.popFront());
     }
     friend nats::wire::Pull::take[step];
+    friend nats::jetstream::StoredMessages::next[step];
 
     // The next message, if there is one now.
     public unsafe fn Result<Optional<Message>, NatsError> tryNext() {

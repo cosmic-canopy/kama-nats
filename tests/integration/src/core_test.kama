@@ -1,6 +1,6 @@
 import { std::collections::DynamicArray, std::concurrent::Isolate, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::EventKind, nats::Message, nats::NatsError, nats::Headers,
-         nats::Status, nats::Stats, nats::ServerInfo,
+         nats::Status, nats::Stats, nats::ServerInfo, nats::Answers, nats::ManyOptions,
          check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, setting, failureOf, freePort };
 export { coreTests, echo };
 
@@ -24,6 +24,7 @@ fn int32 coreTests() {
     failed = failed + wildcards(url: server.url());
     failed = failed + queues(url: server.url());
     failed = failed + requests(url: server.url());
+    failed = failed + manyAnswers(url: server.url());
     failed = failed + headerTests(url: server.url());
     failed = failed + limits(url: server.url());
     failed = failed + endings(url: server.url());
@@ -150,6 +151,63 @@ fn void many(Client client, int32 id) {
         if (got != text) { panic(msg: "request ${text} was answered ${got}"); }
         i = i + 1;
     }
+}
+
+// Answers one request with `count` messages and an empty one.
+fn void recite(Client client, Subscription sub, int32 count) {
+    Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::None);
+    Optional<Message> o = match (give got) { case Ok(value: x): give x; case Err(error: e): Optional::None; };
+    Message m = match (give o) { case Some(value: x): give x; case None: { return; } };
+    int32 i = 1;
+    while (i <= count) { _ = client.respondText(to: m, text: "${i}"); i = i + 1; }
+    _ = client.respondText(to: m, text: "");
+}
+// How many answers come before the end, or before an empty one; and the end when it is an error.
+fn string answersOf(Result<Answers, NatsError> asked) {
+    Answers all = match (give asked) { case Ok(value: x): give x; case Err(error: e): { return "! ".concat(other: e.message()); } };
+    int32 n = 0;
+    while (true) {
+        Result<Optional<Message>, NatsError> got = all.next();
+        Optional<Message> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return "${n} ! ".concat(other: e.message()); } };
+        Message m = match (give o) { case Some(value: x): give x; case None: { return "${n}"; } };
+        if (m.data().length() == 0) { return "${n} to the last"; }
+        n = n + 1;
+    }
+}
+fn int32 manyAnswers(const ref string url) {
+    Connection conn = connectTo(url: url);
+    Connection other = connectTo(url: url);
+    Client c = conn.client();
+    Client far = other.client();
+    int32 failed = same(got: answersOf(asked: c.requestMany(subject: "nobody.home", data: "x".bytes(), timeout: secs(n: 5i64))), want: "0 ! no responders are available for the request", what: "nobody to answer");
+    Subscription one = subscribeTo(client: c, subject: "who");
+    Subscription two = subscribeTo(client: far, subject: "who");
+    Subscription three = subscribeTo(client: far, subject: "who");
+    Subscription lines = subscribeTo(client: far, subject: "recite");
+    DynamicArray<Isolate> all = DynamicArray.empty();
+    { Isolate i = spawn echo(client: copy c, sub: give one); all.add(item: give i); }
+    { Isolate i = spawn echo(client: copy far, sub: give two); all.add(item: give i); }
+    { Isolate i = spawn echo(client: copy far, sub: give three); all.add(item: give i); }
+    { Isolate i = spawn recite(client: copy far, sub: give lines, count: 3000); all.add(item: give i); }
+    _ = far.flush(timeout: secs(n: 5i64));
+
+    Instant from = monotonicNow();
+    failed = failed + same(got: answersOf(asked: c.requestMany(subject: "who", data: "x".bytes(), timeout: ms(n: 400i64))), want: "3", what: "an answer of each");
+    failed = failed + check(ok: from.elapsed().asMillis() >= 399i64, what: "for as long as was asked");
+    Headers none = Headers.empty();
+    ManyOptions options = ManyOptions.within(timeout: secs(n: 20i64));
+    options.setQuiet(quiet: ms(n: 400i64));
+    from = monotonicNow();
+    failed = failed + same(got: answersOf(asked: c.requestManyWith(subject: "who", headers: none, data: "x".bytes(), options: options)), want: "3", what: "an answer of each, until a silence");
+    failed = failed + check(ok: from.elapsed().asSecs() < 10i64, what: "which ends it");
+    options = ManyOptions.within(timeout: secs(n: 20i64));
+    options.setMost(answers: 2i64);
+    from = monotonicNow();
+    failed = failed + same(got: answersOf(asked: c.requestManyWith(subject: "who", headers: none, data: "x".bytes(), options: options)), want: "2", what: "the first two answers");
+    failed = failed + same(got: answersOf(asked: c.requestMany(subject: "recite", data: "x".bytes(), timeout: secs(n: 20i64))), want: "3000 to the last", what: "many answers of one");
+    failed = failed + check(ok: from.elapsed().asSecs() < 10i64, what: "without waiting for the time to pass");
+    conn.close(); other.close();
+    return failed;
 }
 
 fn int32 headerTests(const ref string url) {

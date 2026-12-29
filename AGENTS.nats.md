@@ -15,10 +15,10 @@ kind of package; read how they did it, and do not depend on them.
 
 | | |
 |---|---|
-| `src/*.kama` | the public core: `Connection`, `Client`, `Subscription`, `Message`, `Config`, `NatsError` |
-| `src/wire/` (internal) | `core.kama` is the state everyone shares, behind one lock; `driver.kama`, the isolate that owns the socket; `opener.kama`, one connect; `reader.kama`, the protocol parser; `api.kama` and `pull.kama`, JetStream's requests |
+| `src/*.kama` | the public core: `Connection`, `Client`, `Subscription`, `Answers`, `Message`, `Config`, `NatsError` |
+| `src/wire/` (internal) | `core.kama` is the state everyone shares, behind one lock; `driver.kama`, the isolate that owns the socket; `opener.kama`, one connect; `reader.kama`, the protocol parser; `api.kama` and `pull.kama`, JetStream's requests; `renewals.kama`, whether the connection is still the one that was asked over |
 | `src/secure/` (internal) | TLS over any `Transport` |
-| `src/jetstream/`, `src/kv/`, `src/object/`, `src/service/`, `src/nkeys/` | public modules of their own; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama`. `board.kama` there is a service's state, and the isolate that answers `$SRV` |
+| `src/jetstream/`, `src/kv/`, `src/object/`, `src/service/`, `src/nkeys/` | public modules of their own. `src/jetstream/direct.kama` reads stored messages in pages; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama`. `board.kama` there is a service's state, and the isolate that answers `$SRV` |
 
 ## Rules of this code
 
@@ -48,7 +48,7 @@ tools/check-readme.sh; tools/check-examples.sh
 - **A fix comes with a test that fails without it**: undo the fix in a copy, and see the test fail.
 - The live tests download pinned nats-servers (`tools/nats.sh`) into `out/`, and each group starts its own on free ports.
   `tools/with-server.sh CMD` runs anything against a fresh one.
-- A server's odd behaviour is played: `tests/unit/wire_test.kama` over loopback, `pull_test.kama` in memory, and
+- A server's odd behaviour is played: `tests/unit/wire_test.kama` over loopback, `pull_test.kama` and `many_test.kama` in memory, and
   `object_test.kama` an object store in memory, which goes wrong when it is told to (`arm`). In `service_test.kama` the test itself
   is the server, step by step (`Stand`).
 - `tests/unit` reaches internal modules, so `tools/test.sh` compiles it inside a copy of `src/` (KNA-3).

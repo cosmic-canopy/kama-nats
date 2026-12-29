@@ -1,8 +1,8 @@
 import { std::collections::ConstView, std::collections::DynamicArray, std::concurrent::Locked, std::concurrent::Waker, std::concurrent::Channel,
          std::concurrent::Receiver, std::concurrent::RecvError, std::time::Duration,
          nats::NatsError, nats::Message, nats::Headers, nats::encodeHeaders, nats::checkSubject, nats::checkPattern, nats::checkQueue,
-         nats::ServerInfo, nats::Event, nats::Status, nats::Stats, nats::Subscription, nats::Events,
-         nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Deadline };
+         nats::ServerInfo, nats::Event, nats::Status, nats::Stats, nats::Subscription, nats::Events, nats::Answers, nats::ManyOptions,
+         nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Deadline, nats::wire::Renewals };
 export { Client, PendingReply };
 
 // A connection, as everyone but its owner uses it: publish, subscribe, request. `Connection.client` makes one, and
@@ -159,6 +159,39 @@ type resource Client implements Sendable, Copyable<This>(bare: give) {
         this.waker.wake();
         PendingReply pending = PendingReply.make(core: copy this.core, answer: ch.receiver(), reply: give reply);
         return match (give sent) { case Ok(value: u): Result::Ok(value: give pending); case Err(error: e): { PendingReply unsent = give pending; := Result::Err(error: give e); } };
+    }
+
+    // ---- Many answers ----
+
+    // Send one request and read every answer that comes within `timeout`: from all who are subscribed to the subject, or
+    // several from one of them.
+    //
+    //     Result<Optional<Message>, NatsError> got = answers.next();     … until None
+    public fn Result<Answers, NatsError> requestMany(const ref string subject, ConstView<uint8> data, Duration timeout) {
+        Headers none = Headers.empty();
+        ManyOptions options = ManyOptions.within(timeout: timeout);
+        return this.requestManyWith(subject: subject, headers: none, data: data, options: options);
+    }
+    // The same with headers, and with other ends than the time: a silence, or a number of answers.
+    public fn Result<Answers, NatsError> requestManyWith(const ref string subject, const ref Headers headers, ConstView<uint8> data, const ref ManyOptions options) {
+        Deadline until = Deadline.after(span: options.timeout());
+        Optional<NatsError> wrong = checkSubject(s: subject);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        if (options.answers() < 0i64) { return Result::Err(error: NatsError::Usage(detail: "a request cannot end after fewer than no answers")); }
+        DynamicArray<uint8> block = encodeHeaders(headers: headers);
+        Renewals renewals = Renewals.before(client: this);
+        string inbox = this.newInbox();
+        Result<Subscription, NatsError> made = this.subscribe(subject: inbox);
+        Subscription answers = match (give made) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+        if (options.answers() > 0i64) {
+            Result<Unit, NatsError> ending = answers.unsubscribeAfter(messages: options.answers());
+            match (give ending) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        Duration most = this.sendLimit;
+        if (options.timeout().asNanos() < most.asNanos()) { most = options.timeout(); }
+        Result<Unit, NatsError> sent = this.send(subject: subject, reply: inbox, headers: block.view(), data: data, most: most);
+        match (give sent) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Answers.make(client: copy this, inbox: give answers, until: until, options: options, renewals: renewals));
     }
 
     // ---- The connection ----

@@ -1,5 +1,5 @@
 import { std::collections::DynamicArray, std::time::Duration, std::time::Instant, std::time::monotonicNow,
-         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::Status, nats::Subscription, nats::wire::Deadline, nats::wire::Fields, nats::wire::checkId, nats::wire::checkLabel,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::Answers, nats::ManyOptions, nats::wire::Fields, nats::wire::checkId, nats::wire::checkLabel,
          nats::wire::PING, nats::wire::INFO, nats::wire::STATS, ServicePing, ServiceInfo, ServiceStats };
 export { Discovery };
 
@@ -73,24 +73,24 @@ type resource Discovery implements Sendable, Copyable<This>(bare: give) {
             subject = subject.concat(other: ".").concat(other: this.id);
         }
         DynamicArray<Fields> all = DynamicArray.empty();
-        int64 epoch = this.client.stats().reconnects;
-        string inbox = this.client.newInbox();
-        Result<Subscription, NatsError> made = this.client.subscribe(subject: inbox);
-        Subscription answers = match (give made) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
         Instant from = monotonicNow();
-        Deadline until = Deadline.after(span: this.most);
-        Result<Unit, NatsError> asked = this.client.publishWith(subject: subject, headers: Headers.empty(), reply: Optional::Some(value: give inbox), data: "".bytes());
-        match (give asked) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
-        bool some = false;
+        ManyOptions options = ManyOptions.within(timeout: this.most);
+        // No wait at all is what has come with the first; none that is set would be all the time there is.
+        options.setQuiet(quiet: this.quiet.asNanos() > 0i64 ? this.quiet : Duration.fromNanos(n: 1i64));
+        Headers none = Headers.empty();
+        Result<Answers, NatsError> asked = this.client.requestManyWith(subject: subject, headers: none, data: "".bytes(), options: options);
+        Answers answers = match (give asked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         while (true) {
-            Duration left = until.remaining();
-            if (some && this.quiet < left) { left = this.quiet; }
-            Result<Optional<Message>, NatsError> got = answers.next(timeout: Optional::Some(value: left));
-            Optional<Message> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
-            Message m = match (give came) { case Some(value: x): give x; case None: { break; } };
-            // Nobody is there.
-            if (m.status() == 503 && m.data().length() == 0) { return Result::Ok(value: give all); }
-            some = true;
+            Result<Optional<Message>, NatsError> got = answers.next();
+            Optional<Message> came = match (give got) {
+                case Ok(value: o): give o;
+                case Err(error: e): {
+                    bool nobody = match (e) { case NoResponders: true; case _: false; };
+                    if (nobody) { return Result::Ok(value: give all); }
+                    return Result::Err(error: give e);
+                }
+            };
+            Message m = match (give came) { case Some(value: x): give x; case None: { return Result::Ok(value: give all); } };
             match (Fields.parse(bytes: m.data())) {
                 case Ok(value: f): {
                     bool service = f.text(name: "name").length() > 0 && f.text(name: "id").length() > 0;
@@ -103,8 +103,5 @@ type resource Discovery implements Sendable, Copyable<This>(bare: give) {
                 case Err(error: e): { }
             };
         }
-        // Whoever answered to the connection that is gone was not heard.
-        if (this.client.status() != Status::Connected || this.client.stats().reconnects != epoch) { return Result::Err(error: NatsError::Disconnected); }
-        return Result::Ok(value: give all);
     }
 }

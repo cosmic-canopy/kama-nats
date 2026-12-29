@@ -4,6 +4,15 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/). In 0.x, a minor bump may break.
 
+## [Unreleased]
+
+### Added
+- **Requests with many answers**: `Client.requestMany`, until a time is over, and `requestManyWith`, also until a silence or a number
+  of answers.
+- **Many stored messages at once**: `JetStream.getMessages`, those of a range, and `getLastMessages`, the last of each of many
+  subjects, now or at a point in the past. From any replica, without a consumer.
+- **Many keys at once**: `Bucket.getMany`, and `Bucket.entries` for all that match a pattern.
+
 ## [0.1.0] - 2026-12-29
 
 The first version. Needs **kama ≥ 0.9.1331**.

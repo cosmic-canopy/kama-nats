@@ -4,7 +4,7 @@ import { std::collections::DynamicArray, std::concurrent::Channel, std::concurre
          nats::service::Service, nats::service::ServiceConfig, nats::service::EndpointConfig, nats::service::Group, nats::service::Endpoint, nats::service::Request, nats::service::ServiceError,
          nats::service::ServiceStats, nats::service::EndpointStats, nats::service::ServicePing, nats::service::ServiceInfo, nats::service::Discovery,
          check, same, textOf, failing, fakeClient, infoOf, goodVersions, badVersions };
-export { serviceTests };
+export { serviceTests, Stand };
 
 // Services and those who look for them, on a connection whose server is this test: what they send is read here, and what they
 // get is handed to them.

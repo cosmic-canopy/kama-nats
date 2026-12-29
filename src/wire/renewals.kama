@@ -1,0 +1,19 @@
+import { nats::Client, nats::Status };
+export { Renewals };
+
+// nats::wire — whether the connection that something was asked over is still the one there is. What the server had for the one
+// before is lost with it, and nobody says so.
+type value Renewals implements Sendable {
+    int64 most = 0i64;
+
+    public ctor none() { }
+    // Taken before asking. While there is no connection, what is asked is sent over the next one, which is one more than so far.
+    public ctor before(ref Client client) {
+        this.most = client.stats().reconnects;
+        if (client.status() != Status::Connected) { this.most = this.most + 1i64; }
+    }
+    // The connection is another.
+    public const fn bool passed(ref Client client) { return client.stats().reconnects > this.most; }
+    // The connection is another, or there is none.
+    public const fn bool lost(ref Client client) { return client.status() != Status::Connected || this.passed(client: client); }
+}

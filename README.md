@@ -67,13 +67,20 @@ fn uint8 main() {
 ```text
 client.requestText(subject: "greeter", text: "joe", timeout: Duration.fromSecs(s: 2i64))     one answer, or an error
 client.startRequest(subject: …, headers: …, data: …)                                         ask now, `wait` later
+client.requestMany(subject: …, data: …, timeout: …)                                          every answer that comes in time
 client.respondText(to: message, text: "hello")                                               answer one
 client.queueSubscribe(subject: "greeter", queue: "greeters")                                 share the work
 ```
 
 A request that nobody listens for fails at once, with `NoResponders`, rather than after its timeout. All of a
 connection's requests share one subscription, so asking many at once is cheap. Each message to a queue group goes to one of
-its members, wherever they run. [examples/request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) has a service and its client.
+its members, wherever they run.
+
+`requestMany` gives `Answers`, whose `next()` waits for one answer after the other and says `None` when there are no more. Use it
+when several subscribers answer, or when one sends its answer in parts. With `requestManyWith`, `ManyOptions` can also end it after a
+silence (`setQuiet`) or after a number of answers (`setMost`). When you have seen enough, drop it.
+
+[examples/request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) has a service and its client.
 
 ## Ending without losing anything
 
@@ -242,6 +249,10 @@ fn uint8 main() {
   twice must be harmless**.
 - **Reading in order.** `js.ordered(stream:, subject:)` gives every message once, in order, with nothing to acknowledge. It
   makes its own consumer, and makes it again where it left off when one is lost, its server's death included.
+- **Reading without a consumer.** `getMessage` and `getLastMessage` read one stored message. `getMessages(stream:, range:)` reads
+  those from a sequence or a time on, of one subject if you like, and `getLastMessages(stream:, subjects:, asOf:)` the last one of
+  each of up to 1,024 subjects, now or at a point in the past. Both give `StoredMessages`: call `next()` until it says `None`. They ask
+  for up to 1,000 messages or 8 MiB at a time, and need a stream with `setAllowDirect(on: true)`.
 - **Managing.** Streams, consumers and stored messages can be made, changed, listed, purged, paused and deleted. A server
   setting this version has no name for goes through `setField(name:, json:)`.
 
@@ -285,8 +296,13 @@ fn uint8 main() {
 `watch(pattern:)` gives what is there, then `UpToDate`, then each change as it happens. `create` succeeds only for a key that
 is not there, `createFor` lets it expire, `history` has a key's earlier values, `remove` keeps them and `purge` does not.
 
-In a replicated bucket, `get` may be answered by a replica that is a moment behind. `setReadFromLeader(on: true)` always
-reads what was last written.
+`getMany(keys:)` reads many keys with one request for up to 1,024 of them, and one more for every 8 MiB of values. It answers in
+the order of the keys, with `None` where `get` would say `None`. With a round trip of 20 ms to the server, 1,000 small values took
+about 30 ms like this, and 22 s with one `get` after another. `entries(pattern:)` gives every key that has a value, with its value, however
+many there are.
+
+In a replicated bucket, `get` and `getMany` may be answered by a replica that is a moment behind. `setReadFromLeader(on: true)`
+always reads what was last written; `getMany` then takes a request for each key, 64 at a time.
 
 ## Object stores
 
@@ -443,7 +459,7 @@ Each is a project of its own that reads `NATS_URL` and checks its own result. `t
 | [request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) | a service and its client; a hundred requests at once |
 | [queue_workers](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
 | [jetstream_worker](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
-| [key_value](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/key_value/src/main.kama) | settings that are watched, and a counter many can change |
+| [key_value](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/key_value/src/main.kama) | settings that are watched or read together, and a counter many can change |
 | [object_store](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |
 | [service](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/service/src/main.kama) | a service with two endpoints, five readers and an error; found, and its statistics read |
 | [resilient](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/resilient/src/main.kama) | what a long-running service sets and logs |

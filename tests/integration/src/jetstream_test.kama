@@ -1,10 +1,10 @@
 import { core::println, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
-         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, std::time::unixNow,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, std::time::unixNow, std::time::Timestamp,
          nats::Connection, nats::Client, nats::Headers, nats::NatsError, nats::Events, nats::EventKind, nats::Config,
          nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::StreamState, nats::jetstream::Storage, nats::jetstream::Retention, nats::jetstream::Discard,
          nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo, nats::jetstream::Consumer, nats::jetstream::ConsumeOptions, nats::jetstream::Deliver, nats::jetstream::AckPolicy,
          nats::jetstream::Batch, nats::jetstream::Messages, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PublishOptions,
-         nats::jetstream::PendingAck, nats::jetstream::StoredMessage, nats::jetstream::Purge, nats::jetstream::AccountInfo,
+         nats::jetstream::PendingAck, nats::jetstream::StoredMessage, nats::jetstream::StoredMessages, nats::jetstream::MessageRange, nats::jetstream::AsOf, nats::jetstream::Purge, nats::jetstream::AccountInfo,
          check, same, ms, secs, Server, configFor, connectWith, connectTo, awaitEvent, versionAtLeast };
 export { streamTests, consumeTests, streamRestartTests, must, JS_CONFIG };
 
@@ -24,6 +24,7 @@ fn int32 streamTests() {
     int32 failed = streams(js: js);
     failed = failed + publishing(js: js);
     failed = failed + stored(js: js);
+    failed = failed + batched(js: js);
     failed = failed + consumers(js: js);
     failed = failed + absent();
     return failed;
@@ -239,6 +240,119 @@ fn int32 stored(ref JetStream js) {
     failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: early), what: "purge") == 1ui64, what: "purge before a sequence");
     failed = failed + check(ok: must(r: js.purgeStream(name: "GET", what: Purge.all()), what: "purge") == 4ui64, what: "purge of the rest");
     u = must(r: js.deleteStream(name: "GET"), what: "deleteStream");
+    return failed;
+}
+
+// Every message in turn: how many, the first and the last; and whatever is not as it should be. Message n says "m<n>" first.
+fn string span(ref StoredMessages all) {
+    int32 n = 0;
+    uint64 first = 0ui64;
+    uint64 last = 0ui64;
+    while (true) {
+        Result<Optional<StoredMessage>, NatsError> got = all.next();
+        Optional<StoredMessage> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { int32 c = e.apiCode(); return "${n} ! ".concat(other: e.message()); } };
+        StoredMessage m = match (give o) { case Some(value: x): give x; case None: { return "${n}: ${first} to ${last}"; } };
+        uint64 at = m.sequence();
+        if (at <= last) { return "${at} after ${last}"; }
+        string text = must(r: m.text(), what: "text");
+        if (!text.startsWith(prefix: "m${at} ")) { return "${at} is another message"; }
+        if (m.headers().length() != 0) { return "${at} has headers"; }
+        if (first == 0ui64) { first = at; }
+        last = at; n = n + 1;
+    }
+}
+fn string rangeOf(ref JetStream js, const ref string stream, const ref MessageRange range) {
+    StoredMessages all = must(r: js.getMessages(stream: stream, range: range), what: "getMessages");
+    return span(all: all);
+}
+fn string lastOf(ref JetStream js, const ref string stream, const ref string subjects, AsOf asOf) {
+    DynamicArray<string> each = DynamicArray.empty();
+    foreach (string s in subjects.split(separator: ",")) { each.add(item: give s); }
+    StoredMessages all = must(r: js.getLastMessages(stream: stream, subjects: each, asOf: give asOf), what: "getLastMessages");
+    return span(all: all);
+}
+// Messages `from` to `to`, each with its number and `size` bytes more, over so many subjects.
+fn void number(ref JetStream js, const ref string root, int32 subjects, int32 from, int32 to, isize size) {
+    string more = "";
+    while (more.length() < size) { more = more.concat(other: "0123456789"); }
+    DynamicArray<PendingAck> waiting = DynamicArray.empty();
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    int32 i = from;
+    while (i <= to) {
+        int32 of = i % subjects;
+        waiting.add(item: must(r: js.startPublish(subject: "${root}.${of}", headers: none, options: plain, data: "m${i} ${more}".bytes()), what: "publish"));
+        i = i + 1;
+    }
+    foreach (ref PendingAck p in waiting) { PubAck a = must(r: p.wait(timeout: secs(n: 20i64)), what: "an acknowledgement"); }
+}
+fn Timestamp timeOf(ref JetStream js, const ref string stream, uint64 sequence) {
+    StoredMessage m = must(r: js.getMessage(stream: stream, sequence: sequence), what: "getMessage");
+    return match (m.time()) { case Some(value: t): t; case None: { panic(msg: "no time"); } };
+}
+
+// Many messages for one request.
+fn int32 batched(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig config = streamOf(name: "MANY", subject: "many.>");
+    config.setAllowDirect(on: true);
+    StreamInfo made = must(r: js.createStream(config: config), what: "createStream");
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: MessageRange.all()), want: "0: 0 to 0", what: "an empty stream");
+    failed = failed + same(got: lastOf(js: js, stream: "MANY", subjects: "many.>", asOf: AsOf::Now), want: "0: 0 to 0", what: "the last messages of an empty stream");
+    number(js: js, root: "many", subjects: 5, from: 1, to: 2000, size: 0);
+    sleep(d: ms(n: 30i64));
+    number(js: js, root: "many", subjects: 5, from: 2001, to: 2500, size: 0);
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: MessageRange.all()), want: "2500: 1 to 2500", what: "a whole stream");
+    InlineArray<uint64>#(7) away = [1ui64, 10ui64, 11ui64, 12ui64, 1000ui64, 1001ui64, 2500ui64];
+    foreach (uint64 gone in away) { Unit u = must(r: js.deleteMessage(stream: "MANY", sequence: gone, erase: false), what: "deleteMessage"); }
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: MessageRange.all()), want: "2493: 2 to 2499", what: "without those deleted");
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: MessageRange.from(sequence: 1000ui64)), want: "1498: 1002 to 2499", what: "from a place");
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: MessageRange.from(sequence: 2500ui64)), want: "0: 0 to 0", what: "from beyond the end");
+    MessageRange some = MessageRange.all();
+    some.setSubject(pattern: "many.3");
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: some), want: "500: 3 to 2498", what: "of a subject");
+    some.setMost(messages: 1i64);
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: some), want: "1: 3 to 3", what: "one of a subject");
+    some = MessageRange.from(sequence: 5ui64);
+    some.setMost(messages: 1500i64);
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: some), want: "1500: 5 to 1509", what: "so many of them");
+    some = MessageRange.all();
+    some.setSubject(pattern: "many.none");
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: some), want: "0: 0 to 0", what: "of a subject without any");
+    Timestamp later = timeOf(js: js, stream: "MANY", sequence: 2001ui64);
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: MessageRange.since(time: later)), want: "499: 2001 to 2499", what: "from a time");
+
+    failed = failed + same(got: lastOf(js: js, stream: "MANY", subjects: "many.*", asOf: AsOf::Now), want: "5: 2495 to 2499", what: "the last message of each subject");
+    failed = failed + same(got: lastOf(js: js, stream: "MANY", subjects: "many.1,many.none,many.3", asOf: AsOf::Now), want: "2: 2496 to 2498", what: "of some subjects");
+    failed = failed + same(got: lastOf(js: js, stream: "MANY", subjects: "many.none", asOf: AsOf::Now), want: "0: 0 to 0", what: "of none that is there");
+    failed = failed + same(got: lastOf(js: js, stream: "MANY", subjects: "many.*", asOf: AsOf::Sequence(sequence: 100ui64)), want: "5: 96 to 100", what: "as of a place");
+    failed = failed + same(got: lastOf(js: js, stream: "MANY", subjects: "many.*", asOf: AsOf::Time(time: later)), want: "5: 1996 to 2000", what: "as of a time");
+
+    // 18 MB, which no single request gives.
+    config = streamOf(name: "LARGE", subject: "large.>");
+    config.setAllowDirect(on: true);
+    made = must(r: js.createStream(config: config), what: "createStream");
+    number(js: js, root: "large", subjects: 5, from: 1, to: 60, size: 300000);
+    failed = failed + same(got: rangeOf(js: js, stream: "LARGE", range: MessageRange.all()), want: "60: 1 to 60", what: "large messages");
+    failed = failed + same(got: lastOf(js: js, stream: "LARGE", subjects: "large.>", asOf: AsOf::Now), want: "5: 56 to 60", what: "the last of them");
+    // 28 of them are a request's 8 MiB, and leave one. 2.11 says then that it leaves none.
+    uint64 purged = must(r: js.purgeStream(name: "LARGE", what: Purge.all()), what: "purgeStream");
+    number(js: js, root: "large", subjects: 29, from: 61, to: 89, size: 300000);
+    failed = failed + same(got: lastOf(js: js, stream: "LARGE", subjects: "large.>", asOf: AsOf::Now), want: "29: 61 to 89", what: "one more than a request gives");
+    Unit u = must(r: js.deleteStream(name: "LARGE"), what: "deleteStream");
+
+    // As many subjects as may be asked for, and one more.
+    config = streamOf(name: "WIDE", subject: "wide.>");
+    config.setAllowDirect(on: true);
+    made = must(r: js.createStream(config: config), what: "createStream");
+    int32 i = 1;
+    while (i <= 1024) { PubAck a = must(r: js.publishText(subject: "wide.${i}", text: "m${i} "), what: "publish"); i = i + 1; }
+    failed = failed + same(got: lastOf(js: js, stream: "WIDE", subjects: "wide.*", asOf: AsOf::Now), want: "1024: 1 to 1024", what: "1,024 subjects");
+    PubAck more = must(r: js.publishText(subject: "wide.more", text: "m1025 "), what: "publish");
+    failed = failed + same(got: lastOf(js: js, stream: "WIDE", subjects: "wide.*", asOf: AsOf::Now), want: "0 ! JetStream refused: Too Many Results (413)", what: "1,025 subjects");
+    u = must(r: js.deleteStream(name: "WIDE"), what: "deleteStream");
+    u = must(r: js.deleteStream(name: "MANY"), what: "deleteStream");
+    failed = failed + same(got: rangeOf(js: js, stream: "MANY", range: MessageRange.all()), want: "0 ! no responders are available for the request", what: "no stream");
     return failed;
 }
 

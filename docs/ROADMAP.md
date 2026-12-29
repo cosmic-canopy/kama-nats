@@ -1,8 +1,9 @@
 # Roadmap
 
 Where this is, 2026-12-29: 0.1.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, on kama
-v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has what comes next, and why
-things are as they are.
+v0.9.1331 (the floor and CI's pin). On `main` since, and in no release yet: requests with many answers, and stored messages and
+keys read many at a time. What each does is in [README.md](../README.md); this file has what comes next, and why things are as
+they are.
 
 The tag `v0.1.0` is the commit that is published. The owner has the registry publish it, from a machine that has
 `../kama-registry`; <https://registry.kama-lang.org/@kama/nats/index.json> tells whether that has been done.
@@ -15,41 +16,11 @@ package, passed with kama's newest build too (`0.9.1331+gb668f5aa`).
 
 | | what | notes |
 |---|---|---|
-| 1 | Direct get in batches, and a request with many answers | ADR-31, ADR-47. The first makes reading many keys one round trip. `Discovery.gather` (`src/service/discovery.kama`) is the second already, for services alone: it goes when there is one for all |
-| 2 | Atomic batch publish | ADR-50, server 2.12 |
-| 3 | Priority groups and pinned consumers | ADR-42, server 2.11 |
-| 4 | KV buckets that mirror or source others | |
-| 5 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
-| 6 | Windows | nothing here is known to stand in the way, and nothing has been tried |
-
-### The first of them: where it starts
-
-Read on 2026-12-29: ADR-31, ADR-47, orbit.go's `jetstreamext/getbatch.go` and `natsext/requestmany.go` (nats.go itself has
-neither), and `getDirectRequest` and `getDirectMulti` in nats-server's `server/stream.go`. Then all four servers were asked.
-
-**A request with many answers** is `Client`'s: a subscription to an inbox, which the caller reads and drops when it has enough.
-ADR-47's sentinel needs no callback here. What is left is a longest wait, a wait after the last answer, a number of answers,
-`NoResponders`, and `Disconnected` when the connection was lost meanwhile. `Discovery.gather` has all but the number.
-
-**Direct gets in batches** are two requests to `$JS.API.DIRECT.GET.<stream>`: up to `batch` messages from a sequence or a time, of
-one subject or pattern (`next_by_subj`); and the last message of each of many subjects (`multi_last`). What the servers do:
-
-- The answers end with a status 204 `EOB`. Nothing found is one 404 instead, but a page past the end of `multi_last` is an `EOB`.
-- `Nats-Num-Pending` cannot be trusted. On a message, 2.11 counts the message itself and later servers do not. On the `EOB` of a
-  `multi_last` that a limit ended, 2.11 says one too few: 0 when one is left. Whoever pages until 0 loses it there.
-- `Nats-Last-Sequence` is right in all: the sequence of the message before, 0 on the first. It shows a message that was dropped.
-- There is no flow control, and the server's own limit is 64 MiB, which is a subscription's too. So we always say `max_bytes`. The
-  message that passes it is still sent, so there is always one.
-- `multi_last` takes patterns, names each subject once, and answers 413 when more than 1,024 subjects match, whatever `batch` or
-  `seq` say. More named ones can be asked for in parts; a wider pattern cannot, and is a consumer's work.
-- `up_to_seq`, with which ADR-31 pages, loses keys: one that is written between two pages has no message left before the limit when
-  the bucket keeps one revision, and is then in neither page. For keys that are named, ask again for those not yet answered.
-- `batch` needs a sequence, a time or a subject beside it (408), though ADR-31 says that 1 is the default. A negative one is taken.
-- These requests go to the stream's own subject. Someone who may only use `DIRECT.GET.<stream>.<subject>` is refused, and gets no
-  answer. A stream without `allow_direct` has nobody there: 503.
-
-**To be decided**: whether a bucket gets `getMany(keys:)` alone or also the values of a pattern, with a consumer when there are more than
-1,024; and what `setReadFromLeader` means for it, as only single gets can be sent to the leader.
+| 1 | Atomic batch publish | ADR-50, server 2.12 |
+| 2 | Priority groups and pinned consumers | ADR-42, server 2.11 |
+| 3 | KV buckets that mirror or source others | |
+| 4 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
+| 5 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read.
@@ -90,6 +61,10 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
 - **A refused subscription ends with the server's error**, and a request whose publish or inbox is refused fails at once. When it
   is the inbox, so does every later request until the next connection, instead of timing out. A refused publish has nobody
   waiting, so it is a `Refused` event.
+- **A request with many answers is a subscription that is read** (ADR-47; nats.go has none, orbit.go has). The ADR's sentinel needs
+  nothing here: the caller sees each answer, and drops `Answers` when one was the last. What came in time is handed out however late it
+  is asked for, and then it unsubscribes, so that whoever answers without end cannot keep it going. When the connection was lost
+  meanwhile, the end is `Disconnected`: some may have been missed.
 - **Header names are case-sensitive**, as in nats.go and unlike HTTP.
 - **Post-quantum nkeys are refused** by name: `@kama/sodium` has no such signature yet.
 
@@ -117,6 +92,20 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
 - **Of a header that a server adds, the last of its name counts** (nats.go: the first). A direct answer is the message with the
   server's headers after those its publisher wrote, which may have the same names: a stream's republishing writes them. A key's
   value would else be read as another's, at another revision. The publisher's stay in `headers()`, as `getMessage` has them.
+- **Stored messages are read many at a time in pages** (ADR-31; nats.go has no such call, and orbit.go's does not page) of 1,000
+  messages or 8 MiB. The size is always said: there is no flow control, and the server's own limit is 64 MiB, all that a subscription
+  holds. What four servers were seen to do, 2.11 to 2.15, decides the rest:
+  - *`Nats-Num-Pending` of 0 does not end it.* When a limit has cut the last messages of subjects short, 2.11 says one too few, so 0 with
+    one left. The end is a page that no limit cut short.
+  - *The next page is not held to the first one's place in the stream*, though that (`up_to_seq`) is how the ADR pages. A subject
+    written between two pages has no message left before that place when the stream keeps one of each, and would be in neither page.
+    Without it such a subject may come twice, the later message last.
+  - *A page from a replica that is behind the first one is asked for again*, as it may lack subjects. What it did give is kept.
+  - *`Nats-Last-Sequence` must be the message before.* If it is not, one was dropped on the way, and it asks again from there. It does
+    the same after a reconnect.
+  - *More than 1,024 subjects are an error* (413), whatever the page's size: the server counts all that match.
+- **Such a request goes to `DIRECT.GET.<stream>`**, as the protocol has it. A user who may only use `DIRECT.GET.<stream>.<subject>` can
+  read single messages, and gets no answer to this.
 - **Configurations keep what they do not know.** A stream's configuration read from a newer server and written back loses
   nothing, and `setField` reaches a setting this client has no name for.
 
@@ -124,6 +113,12 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
 
 - **Reads go to any replica**, as every client's do. `setReadFromLeader` is for reading one's own writes.
 - **`get` answers `None` for a key that was never there and for one that is deleted.** `history` tells them apart.
+- **`getMany` asks for the last message of up to 1,024 keys a request**, and no more than a quarter of the server's largest message. It
+  answers for each key asked, in that order, so a key that has no value is seen.
+- **After `setReadFromLeader`, `getMany` asks for each key by itself**, 64 at a time, for only single messages can be had from the
+  leader. Whoever set it wants to read their own writes, and a replica that is behind would quietly not give them.
+- **`entries` reads through an ordered consumer**, as `keys` does, not in batches: a pattern may match more than 1,024 keys, and nobody
+  can know before.
 
 ### Object stores
 

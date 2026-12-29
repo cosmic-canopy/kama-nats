@@ -1,0 +1,230 @@
+import { std::collections::DynamicArray, std::time::Duration, std::time::Timestamp, std::time::sleep, nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::Subscription,
+         nats::checkPattern, nats::wire::Deadline, nats::wire::Fields, nats::wire::Renewals, nats::wire::ROOM, nats::wire::isStatus, nats::wire::statusFailure, StoredMessage, shorter, wholeNumber };
+export { StoredMessages, MessageRange, AsOf };
+
+// What one request asks for at most. The server sends it all at once, without waiting for it to be read.
+comptime int64 PAGE_MESSAGES = 1000i64;
+comptime int64 PAGE_BYTES = 8388608i64;
+// How long to wait before asking again after an answer that cannot be right, or not yet; and how often, when it may be right.
+comptime int64 PAUSE_MS = 250i64;
+comptime int32 MISSES = 3;
+
+// Which messages of a stream to read (`JetStream.getMessages`), in the stream's order.
+type resource MessageRange implements Sendable, Copyable<This>(bare: give) {
+    uint64 first = 1ui64;
+    Optional<Timestamp> earliest;
+    string pattern = "";
+    int64 count = 0i64;
+
+    public ctor all() { this.earliest = Optional::None; }
+    // Those from this place in the stream on.
+    public ctor from(uint64 sequence) { this.earliest = Optional::None; if (sequence > 1ui64) { this.first = sequence; } }
+    // Those that the stream took at this time or later.
+    public ctor since(Timestamp time) { this.earliest = Optional::Some(value: time); }
+    public ctor copy(ref MessageRange source) { this.first = source.first; this.earliest = source.earliest; this.pattern = copy source.pattern; this.count = source.count; }
+
+    // Only those of this subject, which may have wildcards.
+    public fn void setSubject(string pattern) { this.pattern = give pattern; }
+    // No more than so many.
+    public fn void setMost(int64 messages) { this.count = messages; }
+
+    const fn Result<Fields, NatsError> asked() {
+        if (this.count < 0i64) { return Result::Err(error: NatsError::Usage(detail: "fewer than no messages cannot be read")); }
+        Fields f = Fields.empty();
+        if (this.pattern.length() > 0) {
+            Optional<NatsError> wrong = checkPattern(s: this.pattern);
+            match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+            f.setText(name: "next_by_subj", value: this.pattern);
+        }
+        match (this.earliest) { case Some(value: t): { f.setTime(name: "start_time", value: t); } case None: { f.setCount(name: "seq", value: this.first); } };
+        return Result::Ok(value: give f);
+    }
+    const fn int64 most() { return this.count; }
+    friend JetStream::getMessages[asked, most];
+}
+
+// When the last message of a subject was the last (`JetStream.getLastMessages`). The past is what the stream still has of it: a
+// message that a later one has replaced since is not found.
+type enum AsOf implements Sendable {
+    Now,
+    // When the stream had got to this message.
+    Sequence(uint64 sequence),
+    Time(Timestamp time)
+}
+
+// Messages of a stream, read from any of its replicas without a consumer (`JetStream.getMessages`, `getLastMessages`): read them
+// until there are no more.
+//
+// It asks for as many as are worth one request, 1,000 or 8 MiB, and for the next when those have been read. It goes on after the
+// connection was lost, or a server restarted, without missing one. It may be moved to another isolate.
+type resource StoredMessages implements Sendable {
+    Client nc;
+    // Where to ask, for how long to wait, and what for.
+    string place;
+    Duration span;
+    Fields asked;
+    // The last message of each subject, or else all of a range; and as of now.
+    bool lasts;
+    bool present;
+    // How many there may be, 0 without limit; and how many there have been.
+    int64 most;
+    int64 given = 0i64;
+
+    // The answers to one request, unless there is none on its way.
+    Optional<Subscription> page;
+    string inbox = "";
+    bool waiting = false;
+    Renewals renewals;
+    // So far in this request's answer: how many of how many, their bytes, and the last one's place in the stream.
+    int64 count = 0i64;
+    int64 wanted = 0i64;
+    int64 bytes = 0i64;
+    uint64 last = 0ui64;
+    // The first place not yet read, 0 before there is one.
+    uint64 onward = 0ui64;
+    // Where the stream was when the first of the last messages were sent.
+    uint64 level = 0ui64;
+
+    // Whether the stream is known to answer; and how often it has said since that there is nothing.
+    bool known = false;
+    int32 misses = 0;
+    bool over = false;
+    bool failed = false;
+
+    ctor make(Client client, string place, Duration span, Fields asked, bool lasts, bool present, int64 most) {
+        this.nc = give client; this.place = give place; this.span = span; this.asked = give asked; this.lasts = lasts; this.present = present; this.most = most;
+        this.page = Optional::None; this.renewals = Renewals.none();
+    }
+    friend JetStream::getMessages[make];
+    friend JetStream::getLastMessages[make];
+
+    // The next message, waiting for it; None when there are no more. After `Timeout`, when none came within the JetStream's
+    // timeout, it may be asked for again, and goes on where it was. Any other error is the end: `NoResponders` when there is
+    // no such stream, or none that may be read like this (`StreamConfig.setAllowDirect`).
+    //
+    // The last messages of subjects come in the order of the stream. A subject that is written to meanwhile may come again,
+    // with its later message after the earlier.
+    public fn Result<Optional<StoredMessage>, NatsError> next() {
+        if (this.failed) { return Result::Err(error: NatsError::Ended); }
+        Deadline until = Deadline.after(span: this.span);
+        while (true) {
+            if (this.over) { this.page = Optional::None; return Result::Ok(value: Optional::None); }
+            if (!this.waiting) {
+                Result<Unit, NatsError> sent = this.ask();
+                match (give sent) { case Ok(value: u): { } case Err(error: e): { this.again(); return Result::Err(error: give e); } };
+            }
+            Result<Optional<Message>, NatsError> got = Result::Ok(value: Optional::None);
+            match (this.page) { case Some(value: p): { got = p.step(timeout: until.remaining()); } case None: { } };
+            Optional<Message> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { return this.fail(why: give e); } };
+            Message m = match (give came) {
+                case Some(value: x): give x;
+                case None: {
+                    // What was still to come is lost with its connection. Asking twice for a message does no harm.
+                    bool lost = this.renewals.passed(client: this.nc);
+                    bool late = until.hasPassed();
+                    if (lost || late) { this.again(); }
+                    if (late) { return Result::Err(error: NatsError::Timeout); }
+                    continue;
+                }
+            };
+            if (isStatus(m: m)) {
+                Optional<NatsError> wrong = this.told(m: m, until: until);
+                match (give wrong) { case Some(value: e): { return this.fail(why: give e); } case None: { } };
+                continue;
+            }
+            Result<Optional<StoredMessage>, NatsError> read = this.read(m: give m);
+            Optional<StoredMessage> one = match (give read) { case Ok(value: o): give o; case Err(error: e): { return this.fail(why: give e); } };
+            match (give one) { case Some(value: s): { return Result::Ok(value: Optional::Some(value: give s)); } case None: { this.rest(until: until); } };
+        }
+    }
+
+    fn Result<Unit, NatsError> ask() {
+        this.renewals = Renewals.before(client: this.nc);
+        bool ready = match (this.page) { case Some(value: p): true; case None: false; };
+        if (!ready) {
+            // A new inbox, so that what may still come of the request before is not taken for this one's.
+            string to = this.nc.newInbox();
+            Result<Subscription, NatsError> made = this.nc.subscribe(subject: to);
+            Subscription s = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            // What is asked for is all that comes, so the requests are the limit of what waits here.
+            _ = s.setLimits(messages: ROOM, bytes: ROOM);
+            this.inbox = give to; this.page = Optional::Some(value: give s);
+        }
+        Fields f = copy this.asked;
+        if (this.onward > 0ui64) { f.unset(name: "start_time"); f.setCount(name: "seq", value: this.onward); }
+        if (!this.lasts) {
+            this.wanted = PAGE_MESSAGES;
+            if (this.most > 0i64 && this.most - this.given < PAGE_MESSAGES) { this.wanted = this.most - this.given; }
+            f.setNumber(name: "batch", value: this.wanted);
+        }
+        // Said, for the server's own limit is what a subscription holds, and what a connection may be behind.
+        f.setNumber(name: "max_bytes", value: PAGE_BYTES);
+        string body = f.json();
+        this.count = 0i64; this.bytes = 0i64; this.last = 0ui64;
+        this.waiting = true;
+        return this.nc.publishWith(subject: this.place, headers: Headers.empty(), reply: Optional::Some(value: copy this.inbox), data: body.bytes());
+    }
+    // Give this request up, and ask for the rest anew.
+    fn void again() { this.waiting = false; this.page = Optional::None; }
+    fn void rest(const ref Deadline until) { this.again(); sleep(d: shorter(a: until.remaining(), b: Duration.fromMillis(ms: PAUSE_MS))); }
+    fn Result<Optional<StoredMessage>, NatsError> fail(NatsError why) { this.failed = true; this.page = Optional::None; return Result::Err(error: give why); }
+
+    // A message; None when it cannot be the next, because one before it is missing.
+    fn Result<Optional<StoredMessage>, NatsError> read(Message m) {
+        isize size = m.size();
+        Headers h = copy m.headers();
+        // How many are still to come differs from server to server (2.11 counts this one too): only that it is said counts here.
+        bool batched = match (h.takeLast(name: "Nats-Num-Pending")) { case Some(value: s): true; case None: false; };
+        if (!batched) { return Result::Err(error: tooOld()); }
+        Optional<uint64> before = match (h.takeLast(name: "Nats-Last-Sequence")) { case Some(value: s): wholeNumber(text: s); case None: Optional::None; };
+        Result<StoredMessage, NatsError> placed = StoredMessage.placed(headers: give h, data: give m.intoData());
+        StoredMessage s = match (give placed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        uint64 at = s.sequence();
+        bool follows = match (before) { case Some(value: b): b == this.last; case None: false; };
+        if (!follows || at < this.onward || at <= this.last || at == 18446744073709551615ui64) { return Result::Ok(value: Optional::None); }
+        this.known = true; this.misses = 0;
+        this.last = at; this.onward = at + 1ui64;
+        this.count = this.count + 1i64; this.bytes = this.bytes + cast<int64>(size);
+        this.given = this.given + 1i64;
+        if (this.most > 0i64 && this.given >= this.most) { this.over = true; }
+        return Result::Ok(value: Optional::Some(value: give s));
+    }
+
+    // What the server says in place of a message: the end of this request's answer, or why there is none.
+    fn Optional<NatsError> told(const ref Message m, const ref Deadline until) {
+        int32 code = m.status();
+        if (code == 204) { this.ended(m: m, until: until); return Optional::None; }
+        // Nobody there, though somebody was: a server is starting.
+        if (code == 503 && this.known) { this.rest(until: until); return Optional::None; }
+        if (code == 503) { return Optional::Some(value: NatsError::NoResponders); }
+        if (code == 404) {
+            if (!this.lasts && this.count == 0i64) { this.over = true; return Optional::None; }
+            bool none = m.statusText() == "No Results";
+            if (none && !this.known) { this.over = true; return Optional::None; }
+            // There were some, or one went just now: a replica may be far behind, or they are gone.
+            if (this.misses < MISSES) { this.misses = this.misses + 1; this.rest(until: until); return Optional::None; }
+            if (none) { this.over = true; return Optional::None; }
+        }
+        if (code == 408 && this.lasts) { return Optional::Some(value: tooOld()); }
+        return Optional::Some(value: statusFailure(m: m));
+    }
+
+    fn void ended(const ref Message m, const ref Deadline until) {
+        Headers h = copy m.headers();
+        uint64 left = match (h.takeLast(name: "Nats-Num-Pending")) { case Some(value: s): match (wholeNumber(text: s)) { case Some(value: n): n; case None: 0ui64; }; case None: 0ui64; };
+        uint64 reached = match (h.takeLast(name: "Nats-UpTo-Sequence")) { case Some(value: s): match (wholeNumber(text: s)) { case Some(value: n): n; case None: 0ui64; }; case None: 0ui64; };
+        if (this.lasts && !this.present) {
+            // The past is one place in the stream for all the requests, whatever each replica makes of the time.
+            if (reached > 0ui64) { this.asked.unset(name: "up_to_time"); this.asked.setCount(name: "up_to_seq", value: reached); }
+        } else if (this.lasts) {
+            // This replica is behind the first, which had more. What it did send stands: a replica has all that is before its last.
+            if (reached < this.level) { this.rest(until: until); return; }
+            if (this.level == 0ui64) { this.level = reached; }
+        }
+        // That there are none left is not to be believed alone: 2.11 says one too few when a limit ended the last messages.
+        bool cut = this.count > 0i64 && (left > 0ui64 || (!this.lasts && this.count >= this.wanted) || this.bytes >= PAGE_BYTES);
+        if (cut) { this.waiting = false; } else { this.over = true; }
+    }
+}
+
+fn NatsError tooOld() { return NatsError::Usage(detail: "messages are given in batches from nats-server 2.11 on, and this one is older"); }

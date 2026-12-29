@@ -1,5 +1,5 @@
 import { std::time::Duration, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::wire::Fields };
-export { Api, apiFailure, checkName, checkBucket, plain, JS_OFF, CONSUMER_GONE, STREAM_GONE, NO_MESSAGE };
+export { Api, apiFailure, isStatus, statusFailure, checkName, checkBucket, plain, JS_OFF, CONSUMER_GONE, STREAM_GONE, NO_MESSAGE };
 
 // JetStream's own numbers for what this package acts on.
 comptime int32 JS_OFF = 10076;
@@ -27,8 +27,11 @@ type resource Api implements Sendable, Copyable<This>(bare: give) {
     // the same words when an account has not got it.
     public fn Result<Fields, NatsError> call(const ref string verb, const ref string body) { return this.callWithin(verb: verb, body: body, limit: this.span); }
     public fn Result<Fields, NatsError> callWithin(const ref string verb, const ref string body, Duration limit) {
-        Result<Message, NatsError> asked = this.nc.requestText(subject: this.subject(verb: verb), text: body, timeout: limit);
-        Message m = match (give asked) {
+        return this.answered(got: this.nc.requestText(subject: this.subject(verb: verb), text: body, timeout: limit));
+    }
+    // The fields of an answer that was waited for elsewhere.
+    public const fn Result<Fields, NatsError> answered(Result<Message, NatsError> got) {
+        Message m = match (give got) {
             case Ok(value: x): give x;
             case Err(error: e): {
                 bool nobody = match (e) { case NoResponders: true; case _: false; };
@@ -55,6 +58,15 @@ fn Optional<NatsError> apiFailure(const ref Fields answer) {
     if (!answer.has(name: "error")) { return Optional::None; }
     Fields e = answer.inner(name: "error");
     return Optional::Some(value: NatsError::Api(error: ApiError.make(code: e.small(name: "code"), errorCode: e.small(name: "err_code"), description: e.text(name: "description"))));
+}
+
+// A direct answer is the stored message itself, or a status in place of one. A stored message may have a status line of its own;
+// an answer about none has no sequence.
+fn bool isStatus(const ref Message m) { return m.status() != 0 && !m.headers().has(name: "Nats-Sequence"); }
+fn NatsError statusFailure(const ref Message m) {
+    int32 fine = 0;
+    if (m.status() == 404) { fine = NO_MESSAGE; }
+    return NatsError::Api(error: ApiError.make(code: m.status(), errorCode: fine, description: copy m.statusText()));
 }
 
 // A stream's, a consumer's or a bucket's name is one token of a subject, and a file's name on the server.

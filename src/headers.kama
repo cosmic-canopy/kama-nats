@@ -15,7 +15,8 @@ type resource Headers implements Sendable, Copyable<This>(bare: give) {
     public ctor copy(ref Headers source) { this.names = copy source.names; this.values = copy source.values; }
 
     friend nats::readHeaders[put];
-    friend nats::jetstream::StoredMessage::direct[takeLast];
+    friend nats::jetstream::StoredMessage::placed[takeLast];
+    friend nats::jetstream::StoredMessages[takeLast];
 
     // One more header, after the rest; a name already there keeps its values too.
     public fn Result<Unit, NatsError> add(string name, string value) {

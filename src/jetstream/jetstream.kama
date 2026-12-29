@@ -1,9 +1,12 @@
-import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::base64::decode as unbase64, std::encoding::base64::DecodeError, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error, std::time::Duration, std::time::sleep,
+import { std::collections::ConstView, std::collections::Deque, std::collections::DynamicArray, std::encoding::base64::decode as unbase64, std::encoding::base64::DecodeError, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error, std::time::Duration, std::time::sleep,
          std::time::Timestamp, std::time::TimeError, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::PendingReply, nats::Nuid,
          nats::readHeaders, nats::checkPattern, nats::checkSubject,
-         nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::Deadline, nats::wire::checkName, nats::wire::NO_MESSAGE, nats::wire::STREAM_GONE, nats::wire::CONSUMER_GONE,
-         StreamConfig, StreamInfo, ConsumerConfig, ConsumerInfo, AckPolicy, Deliver, Consumer, OrderedMessages, PubAck, PublishOptions, PendingAck };
-export { JetStream, StoredMessage, AccountInfo, Purge };
+         nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::Deadline, nats::wire::checkName, nats::wire::isStatus, nats::wire::statusFailure, nats::wire::NO_MESSAGE, nats::wire::STREAM_GONE, nats::wire::CONSUMER_GONE,
+         StreamConfig, StreamInfo, ConsumerConfig, ConsumerInfo, AckPolicy, Deliver, Consumer, OrderedMessages, PubAck, PublishOptions, PendingAck, StoredMessages, MessageRange, AsOf };
+export { JetStream, StoredMessage, AccountInfo, Purge, wholeNumber };
+
+// How many requests for the last message of a subject are on their way at once (`lastOfEach`).
+comptime isize AHEAD = 64;
 
 // nats::jetstream — streams: messages that the server keeps, and consumers that read them at their own pace and
 // acknowledge them.
@@ -213,15 +216,71 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
     fn Result<StoredMessage, NatsError> direct(const ref string verb, const ref string body) {
         Result<Message, NatsError> got = this.nc.requestText(subject: this.api.subject(verb: verb), text: body, timeout: this.span);
         Message m = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
-        int32 code = m.status();
-        // A stored message may have a status line of its own; an answer about none has no sequence.
-        if (code != 0 && !m.headers().has(name: "Nats-Sequence")) {
-            int32 fine = 0;
-            if (code == 404) { fine = NO_MESSAGE; }
-            return Result::Err(error: NatsError::Api(error: ApiError.make(code: code, errorCode: fine, description: copy m.statusText())));
-        }
-        return StoredMessage.direct(m: give m);
+        if (isStatus(m: m)) { return Result::Err(error: statusFailure(m: m)); }
+        Headers h = copy m.headers();
+        return StoredMessage.placed(headers: give h, data: give m.intoData());
     }
+    // Many messages with one request, or with few: those of a range, in the stream's order. As for one, they come from any
+    // replica, which may be behind, and the stream must allow it. For all there is and all that will be, use a consumer.
+    // From nats-server 2.11.
+    public fn Result<StoredMessages, NatsError> getMessages(const ref string stream, const ref MessageRange range) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<Fields, NatsError> asked = range.asked();
+        Fields f = match (give asked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: StoredMessages.make(client: copy this.nc, place: this.api.subject(verb: "DIRECT.GET.".concat(other: stream)), span: this.span, asked: give f, lasts: false, present: false, most: range.most()));
+    }
+    // The last message of each of these subjects, which may have wildcards; a subject without one is passed over. No more than
+    // 1,024 subjects may match: when more do, reading them is an error, `Api` with the code 413.
+    public fn Result<StoredMessages, NatsError> getLastMessages(const ref string stream, const ref DynamicArray<string> subjects, AsOf asOf) {
+        Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        if (subjects.length() == 0) { return Result::Err(error: NatsError::Usage(detail: "the last messages of no subject cannot be read")); }
+        foreach (const ref string s in subjects) {
+            Optional<NatsError> bad = checkPattern(s: s);
+            match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        }
+        Fields f = Fields.empty();
+        f.setTexts(name: "multi_last", values: subjects);
+        bool present = match (asOf) {
+            case Now: true;
+            case Sequence(sequence: s): { if (s == 0ui64) { return Result::Err(error: NatsError::Usage(detail: "a stream's first sequence is 1")); } f.setCount(name: "up_to_seq", value: s); := false; }
+            case Time(time: t): { f.setTime(name: "up_to_time", value: t); := false; }
+        };
+        return Result::Ok(value: StoredMessages.make(client: copy this.nc, place: this.api.subject(verb: "DIRECT.GET.".concat(other: stream)), span: this.span, asked: give f, lasts: true, present: present, most: 0i64));
+    }
+    // The last message of each of these subjects that has one, from the stream's leader: as many requests, with some on their way
+    // at once. For a bucket that is read from its leader, which batches are not.
+    fn Result<DynamicArray<StoredMessage>, NatsError> lastOfEach(const ref string stream, const ref DynamicArray<string> subjects) {
+        DynamicArray<StoredMessage> all = DynamicArray.empty();
+        Deque<PendingReply> ahead = Deque.empty();
+        Headers none = Headers.empty();
+        string place = this.api.subject(verb: "STREAM.MSG.GET.".concat(other: stream));
+        isize sent = 0;
+        while (sent < subjects.length() || ahead.length() > 0) {
+            if (sent < subjects.length() && ahead.length() < AHEAD) {
+                JsonObject o = JsonObject.make();
+                o.text(name: "last_by_subj", value: subjects[sent]);
+                string body = give o.finish();
+                Result<PendingReply, NatsError> asked = this.nc.startRequest(subject: place, headers: none, data: body.bytes());
+                match (give asked) { case Ok(value: r): { ahead.pushBack(item: give r); } case Err(error: e): { return Result::Err(error: give e); } };
+                sent = sent + 1;
+                continue;
+            }
+            Optional<PendingReply> first = ahead.popFront();
+            PendingReply reply = match (give first) { case Some(value: r): give r; case None: { break; } };
+            Result<Fields, NatsError> got = this.api.answered(got: reply.wait(timeout: this.span));
+            match (give got) {
+                case Ok(value: f): {
+                    Result<StoredMessage, NatsError> read = StoredMessage.read(f: f.inner(name: "message"));
+                    match (give read) { case Ok(value: m): { all.add(item: give m); } case Err(error: e): { return Result::Err(error: give e); } };
+                }
+                case Err(error: e): { if (e.apiCode() != NO_MESSAGE) { return Result::Err(error: give e); } }
+            };
+        }
+        return Result::Ok(value: give all);
+    }
+    friend nats::kv::Bucket::getMany[lastOfEach];
     // Delete one message. With `erase` its bytes are overwritten on disk, which takes longer.
     public fn Result<Unit, NatsError> deleteMessage(const ref string stream, uint64 sequence, bool erase) {
         Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
@@ -399,24 +458,22 @@ type resource StoredMessage implements Sendable, Copyable<This>(bare: give) {
     }
     // From a direct answer, which is the message itself, with where it was in headers after its own. A message may have such
     // headers of its own: anyone may write them, and a stream's republishing does.
-    ctor Result<StoredMessage, NatsError> direct(Message m) {
-        Headers h = copy m.headers();
+    ctor Result<StoredMessage, NatsError> placed(Headers headers, DynamicArray<uint8> data) {
+        Headers h = give headers;
         string subject = match (h.takeLast(name: "Nats-Subject")) { case Some(value: s): give s; case None: ""; };
         string place = match (h.takeLast(name: "Nats-Sequence")) { case Some(value: s): give s; case None: ""; };
         string when = match (h.takeLast(name: "Nats-Time-Stamp")) { case Some(value: s): give s; case None: ""; };
         if (subject.length() == 0 || place.length() == 0) { return Result::Err(error: NatsError::Value(detail: "the answer is not a stream's message")); }
-        uint64 seq = 0ui64;
-        foreach (uint8 b in place) {
-            if (b < 48ui8 || b > 57ui8 || seq > 1844674407370955160ui64) { return Result::Err(error: NatsError::Value(detail: "the answer's sequence is not a number")); }
-            seq = seq * 10ui64 + cast<uint64>(b - 48ui8);
-        }
+        uint64 seq = match (wholeNumber(text: place)) { case Some(value: n): n; case None: { return Result::Err(error: NatsError::Value(detail: "the answer's sequence is not a number")); } };
         Result<Timestamp, TimeError> parsed = Timestamp.parse(text: when);
         Optional<Timestamp> time = match (parsed) { case Ok(value: t): Optional::Some(value: t); case Err(error: e): Optional::None; };
         _ = h.takeLast(name: "Nats-Stream");
-        return Result::Ok(value: StoredMessage.make(subject: give subject, sequence: seq, time: time, headers: give h, data: give m.intoData()));
+        return Result::Ok(value: StoredMessage.make(subject: give subject, sequence: seq, time: time, headers: give h, data: give data));
     }
     friend JetStream::stored[read];
-    friend JetStream::direct[direct];
+    friend JetStream::lastOfEach[read];
+    friend JetStream::direct[placed];
+    friend StoredMessages::read[placed];
 
     public const fn const ref string subject() { return this.subjectText; }
     public const fn uint64 sequence() { return this.seq; }
@@ -435,6 +492,19 @@ type resource StoredMessage implements Sendable, Copyable<This>(bare: give) {
 fn Result<DynamicArray<uint8>, NatsError> unpacked(const ref string text) {
     Result<DynamicArray<uint8>, DecodeError> r = unbase64(text: text);
     return match (give r) { case Ok(value: b): Result::Ok(value: give b); case Err(error: e): Result::Err(error: NatsError::Value(detail: "a stored message is not base64")); };
+}
+
+// Decimal digits that are a number of 64 bits, as a header has them.
+fn Optional<uint64> wholeNumber(const ref string text) {
+    if (text.length() == 0) { return Optional::None; }
+    uint64 n = 0ui64;
+    foreach (uint8 b in text) {
+        if (b < 48ui8 || b > 57ui8) { return Optional::None; }
+        uint64 d = cast<uint64>(b - 48ui8);
+        if (n > (18446744073709551615ui64 - d) / 10ui64) { return Optional::None; }
+        n = n * 10ui64 + d;
+    }
+    return Optional::Some(value: n);
 }
 
 // What an account uses of JetStream.

@@ -1,5 +1,6 @@
-// Settings in a key-value bucket: put, get, change without losing another's change, and watch. The server needs JetStream.
-import { core::println, core::env::envOr, std::time::Duration, nats::Connection, nats::NatsError, nats::jetstream::JetStream,
+// Settings in a key-value bucket: put, get, change without losing another's change, watch, and read many at once. The server
+// needs JetStream.
+import { core::println, core::env::envOr, std::collections::DynamicArray, std::time::Duration, nats::Connection, nats::NatsError, nats::jetstream::JetStream,
          nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, nats::kv::Operation };
 
 // Add one to a counter that others change too.
@@ -25,6 +26,23 @@ fn Result<uint64, NatsError> increment(ref Bucket bucket, const ref string key) 
         bool lost = match (wrote) { case Ok(value: r): false; case Err(error: e): e.isConflict(); };
         if (!lost) { return give wrote; }
     }
+}
+
+// Several settings with one request, each with a value of its own when it is not set.
+fn Result<string, NatsError> summary(ref Bucket bucket) {
+    DynamicArray<string> keys = DynamicArray.empty();
+    keys.add(item: "app.theme"); keys.add(item: "app.starts");
+    Result<DynamicArray<Optional<Entry>>, NatsError> got = bucket.getMany(keys: keys);
+    DynamicArray<Optional<Entry>> values = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    string text = "";
+    isize i = 0;
+    while (i < keys.length()) {
+        string value = match (values[i]) { case Some(value: e): match (e.text()) { case Ok(value: t): give t; case Err(error: x): "(bytes)"; }; case None: "(not set)"; };
+        string key = copy keys[i];
+        text = text.concat(other: "${key}: ${value}; ");
+        i = i + 1;
+    }
+    return Result::Ok(value: give text);
 }
 
 fn Result<Unit, NatsError> run(const ref string url) {
@@ -63,6 +81,10 @@ fn Result<Unit, NatsError> run(const ref string url) {
             }
         };
     }
+    Result<string, NatsError> read = summary(bucket: settings);
+    string all = match (give read) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
+    println(s: copy all);
+    if (all != "app.theme: (not set); app.starts: 1; ") { return Result::Err(error: NatsError::Value(detail: "the settings are not what they should be")); }
     return Bucket::destroy(js: js, bucket: "example_settings");
 }
 

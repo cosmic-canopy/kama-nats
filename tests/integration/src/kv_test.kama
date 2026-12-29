@@ -16,6 +16,8 @@ fn int32 kvTests() {
         failed = failed + watching(js: js);
         failed = failed + cleaning(js: js);
         failed = failed + counting(js: js);
+        failed = failed + manyKeys(js: js);
+        failed = failed + whileWritten(js: js);
         if (versionAtLeast(minor: 11)) { failed = failed + brief(js: js); }
     }
     failed = failed + watchThroughRestart();
@@ -230,6 +232,95 @@ fn int32 counting(ref JetStream js) {
     string n = match (end) { case Some(value: e): must(r: e.text(), what: "text"); case None: "-"; };
     int32 failed = same(got: give n, want: "200", what: "200 steps of 4 isolates");
     Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "n"), what: "destroy");
+    return failed;
+}
+
+fn string allOf(const ref DynamicArray<Optional<Entry>> all) {
+    string text = "";
+    foreach (const ref Optional<Entry> o in all) { string one = match (o) { case Some(value: e): shown(e: e); case None: "-"; }; text = text.concat(other: one).concat(other: ","); }
+    return give text;
+}
+// Many keys at once are what each is alone.
+fn int32 manyKeys(ref JetStream js) {
+    int32 failed = 0;
+    Bucket b = bucketOf(js: js, name: "m", history: 2);
+    DynamicArray<string> keys = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 2500) {
+        string half = "a";
+        if (i % 2 == 1) { half = "b"; }
+        string key = "${half}.${i}";
+        if (i % 7 != 0) { uint64 r = must(r: b.putText(key: key, text: "v${i}"), what: "put"); }
+        if (i % 10 == 0) { Unit u = must(r: b.remove(key: key), what: "remove"); }
+        keys.add(item: give key);
+        i = i + 1;
+    }
+    string want = "";
+    int32 there = 0;
+    foreach (const ref string k in keys) { string one = got(r: b.get(key: k)); if (one != "-") { there = there + 1; } want = want.concat(other: one).concat(other: ","); }
+    failed = failed + check(ok: there > 1800 && there < 2200, what: "some keys have a value, and some have not: ${there}");
+    failed = failed + check(ok: allOf(all: must(r: b.getMany(keys: keys), what: "getMany")) == want, what: "getMany is get for each key");
+    b.setReadFromLeader(on: true);
+    failed = failed + check(ok: allOf(all: must(r: b.getMany(keys: keys), what: "getMany")) == want, what: "and from the leader");
+    b.setReadFromLeader(on: false);
+    DynamicArray<string> twice = DynamicArray.empty();
+    twice.add(item: "b.1"); twice.add(item: "none"); twice.add(item: "b.1");
+    failed = failed + same(got: allOf(all: must(r: b.getMany(keys: twice), what: "getMany")), want: "2 v1,-,2 v1,", what: "a key asked for twice");
+
+    DynamicArray<Entry> all = must(r: b.entries(pattern: ""), what: "entries");
+    failed = failed + check(ok: cast<int32>(all.length()) == there, what: "entries has every key with a value");
+    bool right = true;
+    foreach (const ref Entry e in all) { string v = must(r: e.text(), what: "text"); if (!e.key().endsWith(suffix: v.replace(old: "v", with: "."))) { right = false; } }
+    failed = failed + check(ok: right, what: "and its value");
+    isize halves = must(r: b.entries(pattern: "a.*"), what: "entries").length() + must(r: b.entries(pattern: "b.>"), what: "entries").length();
+    failed = failed + check(ok: cast<int32>(halves) == there, what: "entries of a pattern");
+    failed = failed + check(ok: must(r: b.entries(pattern: "c.*"), what: "entries").length() == 0, what: "entries of nothing");
+    Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "m"), what: "destroy");
+    return failed;
+}
+
+fn void rewrite(Bucket mine, DynamicArray<string> keys, Receiver<bool> stop, Sender<int32> done) {
+    DynamicArray<uint8> value = DynamicArray.empty();
+    while (value.length() < 60000) { value.add(item: 120ui8); }
+    int32 n = 0;
+    isize i = 0;
+    while (true) {
+        bool over = match (stop.tryRecv()) { case Ok(value: x): true; case Err(error: e): false; };
+        if (over) { _ = done.send(item: n); return; }
+        uint64 r = must(r: mine.put(key: keys[i], value: value.view()), what: "put");
+        n = n + 1;
+        // Not in the order in which they are read.
+        i = (i + 101) % keys.length();
+    }
+}
+// Keys that always have a value have one in every answer, however they change while it is made. The bucket keeps one revision
+// of each, and an answer takes three requests.
+fn int32 whileWritten(ref JetStream js) {
+    Bucket b = bucketOf(js: js, name: "w", history: 1);
+    DynamicArray<string> keys = DynamicArray.empty();
+    DynamicArray<uint8> value = DynamicArray.empty();
+    while (value.length() < 60000) { value.add(item: 120ui8); }
+    int32 i = 0;
+    while (i < 300) { uint64 r = must(r: b.put(key: "k${i}", value: value.view()), what: "put"); keys.add(item: "k${i}"); i = i + 1; }
+    Channel<bool> stop = Channel.bounded(capacity: 1);
+    Channel<int32> done = Channel.bounded(capacity: 1);
+    Sender<bool> halt = stop.sender();
+    Receiver<int32> wrote = done.receiver();
+    Isolate writer = spawn rewrite(mine: copy b, keys: copy keys, stop: stop.receiver(), done: done.sender());
+    int32 rounds = 0;
+    int32 missing = 0;
+    int32 cut = 0;
+    Instant from = monotonicNow();
+    while (from.elapsed().asMillis() < 1500i64 || rounds < 3) {
+        DynamicArray<Optional<Entry>> all = must(r: b.getMany(keys: keys), what: "getMany");
+        foreach (const ref Optional<Entry> o in all) { match (o) { case Some(value: e): { if (e.value().length() != 60000) { cut = cut + 1; } } case None: { missing = missing + 1; } }; }
+        rounds = rounds + 1;
+    }
+    _ = halt.send(item: true);
+    int32 writes = match (wrote.recvTimeout(timeout: secs(n: 10i64))) { case Ok(value: n): n; case Err(error: e): 0; };
+    int32 failed = check(ok: writes > 100, what: "the keys were written meanwhile: ${writes}");
+    failed = failed + check(ok: missing == 0 && cut == 0, what: "${missing} values are missing and ${cut} are not whole, in ${rounds} rounds");
+    Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "w"), what: "destroy");
     return failed;
 }
 

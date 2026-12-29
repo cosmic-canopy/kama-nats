@@ -1,8 +1,8 @@
-import { std::collections::ConstView, std::collections::DynamicArray, std::collections::OrderedMap, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error,
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Map, std::collections::OrderedMap, std::collections::Set, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error,
          std::time::Duration, std::time::Timestamp, std::time::unixNow, nats::NatsError, nats::Headers, nats::Message,
          nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::Discard,
          nats::jetstream::ConsumerConfig, nats::jetstream::Deliver, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PublishOptions,
-         nats::jetstream::PubAck, nats::jetstream::StoredMessage, nats::jetstream::Purge, nats::wire::Deadline, nats::wire::Feed, nats::wire::Fed, nats::wire::checkBucket, nats::wire::plain };
+         nats::jetstream::PubAck, nats::jetstream::StoredMessage, nats::jetstream::StoredMessages, nats::jetstream::AsOf, nats::jetstream::Purge, nats::wire::Deadline, nats::wire::Feed, nats::wire::Fed, nats::wire::checkBucket, nats::wire::plain };
 export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOptions, Change };
 
 // nats::kv — keys and values, kept in a JetStream stream: read and write them, change one only if nobody else has, look
@@ -17,6 +17,8 @@ export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOpt
 comptime string STREAM = "KV_";
 comptime string SUBJECT = "$KV.";
 comptime int64 MOST_HISTORY = 64i64;
+// How many subjects the server looks up for one request.
+comptime isize MOST_SUBJECTS = 1024;
 
 // What a bucket is made of: one value for each key and no limits, on disk, unless set.
 type resource BucketConfig implements Sendable, Copyable<This>(bare: give) {
@@ -323,6 +325,95 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
 
     // ---- Many keys ----
 
+    // The values of many keys, as `get` has them: one for each key asked, in that order, and None for a key that has none. It takes
+    // one request for every 1,024 keys, and one more for every 8 MiB of values. The keys are read at once but not at one moment:
+    // of two that change together, one may be new and the other old. From nats-server 2.11.
+    //
+    // After `setReadFromLeader(on: true)`, and for a bucket that does not allow another, it takes a request for each key,
+    // with 64 of them on their way at a time.
+    public fn Result<DynamicArray<Optional<Entry>>, NatsError> getMany(const ref DynamicArray<string> keys) {
+        DynamicArray<Optional<Entry>> all = DynamicArray.empty();
+        Map<string, isize> places = Map.empty();
+        DynamicArray<string> subjects = DynamicArray.empty();
+        foreach (const ref string k in keys) {
+            Optional<NatsError> wrong = checkKey(key: k);
+            match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+            if (!places.contains(key: k)) { places.put(key: copy k, value: all.length()); subjects.add(item: this.root.concat(other: k)); }
+            all.add(item: Optional::None);
+        }
+        if (!this.direct) {
+            Result<DynamicArray<StoredMessage>, NatsError> got = this.js.lastOfEach(stream: this.stream, subjects: subjects);
+            DynamicArray<StoredMessage> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            while (true) {
+                Optional<StoredMessage> one = found.pop();
+                match (give one) { case Some(value: m): { this.place(message: give m, places: places, into: all); } case None: { break; } };
+            }
+        } else {
+            // A request may not be too large for the server, however long the keys are.
+            int64 room = this.js.client().serverInfo().maxPayload() / 4i64;
+            if (room <= 0i64) { room = 262144i64; }
+            isize from = 0;
+            while (from < subjects.length()) {
+                DynamicArray<string> some = DynamicArray.empty();
+                int64 size = 0i64;
+                while (from < subjects.length() && some.length() < MOST_SUBJECTS && (size == 0i64 || size + cast<int64>(subjects[from].length()) < room)) {
+                    size = size + cast<int64>(subjects[from].length()) + 3i64;
+                    some.add(item: copy subjects[from]);
+                    from = from + 1;
+                }
+                Result<StoredMessages, NatsError> asked = this.js.getLastMessages(stream: this.stream, subjects: some, asOf: AsOf::Now);
+                StoredMessages messages = match (give asked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+                while (true) {
+                    Result<Optional<StoredMessage>, NatsError> got = messages.next();
+                    Optional<StoredMessage> one = match (give got) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
+                    // One that changes meanwhile comes twice; the last word counts.
+                    match (give one) { case Some(value: m): { this.place(message: give m, places: places, into: all); } case None: { break; } };
+                }
+            }
+        }
+        isize i = 0;
+        while (i < all.length()) {
+            bool gone = match (all[i]) { case Some(value: e): e.operation() != Operation::Put; case None: false; };
+            if (gone) { all[i] = Optional::None; }
+            // One that was asked for again.
+            isize first = places.getRef(key: keys[i]);
+            if (first != i) { all[i] = copy all[first]; }
+            i = i + 1;
+        }
+        return Result::Ok(value: give all);
+    }
+    fn void place(StoredMessage message, const ref Map<string, isize> places, ref DynamicArray<Optional<Entry>> into) {
+        // It fails only for an error, which this is not.
+        Result<Optional<Entry>, NatsError> read = this.entryOf(got: Result::Ok(value: give message));
+        Optional<Entry> entry = match (give read) { case Ok(value: o): give o; case Err(error: e): Optional::None; };
+        match (give entry) {
+            case Some(value: e): {
+                if (!places.contains(key: e.key())) { Entry unasked = give e; return; }
+                isize at = places.getRef(key: e.key());
+                into[at] = Optional::Some(value: give e);
+            }
+            case None: { }
+        };
+    }
+
+    // The keys that have a value, with it; those that match `pattern`, unless it is "". Each once, in no order to rely on.
+    // There may be any number of them.
+    public fn Result<DynamicArray<Entry>, NatsError> entries(const ref string pattern) {
+        WatchOptions asIs = WatchOptions.make();
+        Result<DynamicArray<Entry>, NatsError> got = this.collect(pattern: pattern, options: asIs);
+        DynamicArray<Entry> there = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        // From the back: one that changes meanwhile comes twice, and the last word counts.
+        Set<string> seen = Set.empty();
+        DynamicArray<Entry> all = DynamicArray.empty();
+        while (true) {
+            Optional<Entry> last = there.pop();
+            Entry e = match (give last) { case Some(value: x): give x; case None: { return Result::Ok(value: give all); } };
+            bool before = seen.contains(key: e.key());
+            seen.add(key: copy e.key());
+            if (before || e.operation() != Operation::Put) { Entry unwanted = give e; continue; }
+            all.add(item: give e);
+        }
+    }
     // The keys that have a value; those that match `pattern`, unless it is "". Each once, in no order to rely on.
     public fn Result<DynamicArray<string>, NatsError> keys(const ref string pattern) {
         WatchOptions options = WatchOptions.make();

@@ -3,7 +3,7 @@ import { core::println, std::collections::DynamicArray, std::concurrent::Isolate
          nats::Connection, nats::Client, nats::Config, nats::NatsError, nats::Headers,
          nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo,
          nats::jetstream::Messages, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PublishOptions, nats::jetstream::ConsumeOptions,
-         nats::jetstream::Deliver, nats::jetstream::ReplicaInfo,
+         nats::jetstream::Deliver, nats::jetstream::ReplicaInfo, nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry,
          check, same, ms, secs, Server, configFor, connectWith, freePort, must };
 export { streamClusterTests };
 
@@ -132,9 +132,72 @@ fn int32 streamClusterTests() {
         want = want + 1ui64;
     }
     if (dead >= 0) { servers[dead].launch(); }
+    failed = failed + manyThroughLoss(js: js, servers: servers);
     failed = failed + orphaned(js: js, servers: servers);
     conn.close();
     return failed;
+}
+
+// Reads the same keys over and over: how often it had them all, and how often some were missing. A read that fails is tried again.
+fn void readKeys(Bucket mine, DynamicArray<string> keys, Receiver<bool> stop, Sender<int32> done) {
+    int32 full = 0;
+    int32 lacking = 0;
+    while (true) {
+        bool over = match (stop.tryRecv()) { case Ok(value: x): true; case Err(error: e): false; };
+        if (over) { _ = done.send(item: full); _ = done.send(item: lacking); return; }
+        Result<DynamicArray<Optional<Entry>>, NatsError> got = mine.getMany(keys: keys);
+        match (got) {
+            case Ok(value: all): {
+                bool every = true;
+                foreach (const ref Optional<Entry> o in all) { match (o) { case Some(value: e): { } case None: { every = false; } }; }
+                if (every) { full = full + 1; } else { lacking = lacking + 1; }
+            }
+            case Err(error: e): { }
+        };
+    }
+}
+// Many keys are read while the leader of their bucket is killed and comes back: every answer has them all. An answer takes two
+// requests, which two replicas may give.
+fn int32 manyThroughLoss(ref JetStream js, ref DynamicArray<Server> servers) {
+    BucketConfig config = BucketConfig.make(bucket: "B");
+    config.setReplicas(count: 3);
+    Instant from = monotonicNow();
+    Result<Bucket, NatsError> made = Bucket.make(js: copy js, config: copy config);
+    while (again(r: made, from: from)) { made = Bucket.make(js: copy js, config: copy config); }
+    Bucket b = must(r: give made, what: "a bucket of three replicas");
+    DynamicArray<uint8> value = DynamicArray.empty();
+    while (value.length() < 60000) { value.add(item: 120ui8); }
+    DynamicArray<string> keys = DynamicArray.empty();
+    int32 i = 0;
+    from = monotonicNow();
+    while (i < 200) {
+        Result<uint64, NatsError> put = b.put(key: "k${i}", value: value.view());
+        while (again(r: put, from: from)) { put = b.put(key: "k${i}", value: value.view()); }
+        uint64 r = must(r: give put, what: "put");
+        keys.add(item: "k${i}");
+        i = i + 1;
+    }
+    // Every replica has them before it counts.
+    sleep(d: ms(n: 500i64));
+    Channel<bool> stop = Channel.bounded(capacity: 1);
+    Channel<int32> done = Channel.bounded(capacity: 2);
+    Sender<bool> halt = stop.sender();
+    Receiver<int32> counts = done.receiver();
+    Isolate reader = spawn readKeys(mine: copy b, keys: copy keys, stop: stop.receiver(), done: done.sender());
+    sleep(d: ms(n: 300i64));
+    from = monotonicNow();
+    Result<StreamInfo, NatsError> known = js.streamInfo(name: "KV_B");
+    while (again(r: known, from: from)) { known = js.streamInfo(name: "KV_B"); }
+    string leader = must(r: give known, what: "streamInfo").leader();
+    isize k = 0;
+    while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { break; } k = k + 1; }
+    int32 failed = check(ok: k < 3, what: "a bucket has a leader: ${leader}");
+    if (k < 3) { servers[k].kill(); sleep(d: ms(n: 1500i64)); servers[k].launch(); sleep(d: ms(n: 1500i64)); }
+    _ = halt.send(item: true);
+    int32 full = match (counts.recvTimeout(timeout: secs(n: 30i64))) { case Ok(value: n): n; case Err(error: e): 0; };
+    int32 lacking = match (counts.recvTimeout(timeout: secs(n: 1i64))) { case Ok(value: n): n; case Err(error: e): -1; };
+    failed = failed + check(ok: full >= 3, what: "keys are read while their leader is away: ${full} times");
+    return failed + check(ok: lacking == 0, what: "with every key there, but for ${lacking} times");
 }
 
 // An ordered reader whose consumer's server dies for good, while its own connection stays up: nothing but silence tells it.

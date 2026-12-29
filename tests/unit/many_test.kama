@@ -1,0 +1,509 @@
+import { std::collections::DynamicArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Locked, std::concurrent::Isolate,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, std::time::Timestamp,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::Answers, nats::ManyOptions, nats::wire::Core,
+         nats::jetstream::JetStream, nats::jetstream::StoredMessage, nats::jetstream::StoredMessages, nats::jetstream::MessageRange, nats::jetstream::AsOf,
+         nats::kv::Bucket, nats::kv::Entry, check, same, textOf, words, fakeClient, infoOf, Stand };
+export { manyTests };
+
+// Requests with many answers. For `Answers` the test is the server; for direct reads an isolate is, which goes by a script.
+
+fn T must<T>(Result<T, NatsError> r) { return match (give r) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } }; }
+fn string wrong<T>(const ref Result<T, NatsError> r) { return match (r) { case Ok(value: x): "ok"; case Err(error: e): e.message(); }; }
+fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
+
+fn int32 manyTests() {
+    int32 failed = 0;
+    failed = failed + ends();
+    failed = failed + losses();
+    failed = failed + ranges();
+    failed = failed + lasts();
+    failed = failed + troubles();
+    failed = failed + keys();
+    return failed;
+}
+
+// ---- Answers ----
+
+// All that comes, and how it ended.
+fn string readOut(ref Answers a) {
+    string all = "";
+    while (true) {
+        Result<Optional<Message>, NatsError> got = a.next();
+        Optional<Message> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return all.concat(other: "! ").concat(other: e.message()); } };
+        match (o) { case Some(value: m): { all = all.concat(other: textOf(bytes: m.data())).concat(other: " "); } case None: { return all.concat(other: "."); } };
+    }
+}
+// The newest subscription.
+fn int64 newest(ref Stand s) {
+    int64 n = -1i64;
+    foreach (string line in s.sent().split(separator: "\r\n")) {
+        if (!line.startsWith(prefix: "SUB _INBOX.")) { continue; }
+        DynamicArray<string> w = words(text: line, separator: " ");
+        n = numberIn(s: w[w.length() - 1]);
+    }
+    return n;
+}
+fn int64 numberIn(const ref string s) { int64 n = 0i64; foreach (uint8 b in s) { if (b >= 48ui8 && b <= 57ui8) { n = n * 10i64 + cast<int64>(b - 48ui8); } } return n; }
+fn void answer(ref Stand s, int64 sid, const ref string text) { s.hand(sid: sid, subject: "_INBOX.x", reply: "", status: 0, text: text); }
+fn bool around(const ref Instant from, int64 least, int64 most) { int64 t = from.elapsed().asMillis(); return t >= least && t < most; }
+
+fn int32 ends() {
+    int32 failed = 0;
+    Stand s = Stand.make(payload: 1000i64);
+    Client c = s.client();
+    Headers none = Headers.empty();
+
+    Instant from = monotonicNow();
+    Answers a = must(r: c.requestMany(subject: "q", data: "hi".bytes(), timeout: ms(n: 300i64)));
+    int64 sid = newest(s: s);
+    failed = failed + check(ok: s.sent().contains(substring: "PUB q _INBOX.") && s.sent().contains(substring: "hi\r\n"), what: "the request asks for answers at an inbox");
+    answer(s: s, sid: sid, text: "one"); answer(s: s, sid: sid, text: ""); answer(s: s, sid: sid, text: "two");
+    failed = failed + same(got: readOut(a: a), want: "one  two .", what: "every answer there is, an empty one too");
+    failed = failed + check(ok: around(from: from, least: 295i64, most: 3000i64), what: "and it waits until the time is over");
+    failed = failed + check(ok: s.sees(text: "UNSUB ${sid}\r\n"), what: "then it stops listening");
+    failed = failed + same(got: readOut(a: a), want: ".", what: "and the end stays the end");
+
+    // What came in time is handed out later; what goes on coming is not listened to for ever.
+    a = must(r: c.requestMany(subject: "q", data: "".bytes(), timeout: ms(n: 50i64)));
+    sid = newest(s: s);
+    answer(s: s, sid: sid, text: "in"); answer(s: s, sid: sid, text: "time");
+    sleep(d: ms(n: 80i64));
+    failed = failed + check(ok: match (a.next()) { case Ok(value: o): match (o) { case Some(value: m): textOf(bytes: m.data()) == "in"; case None: false; }; case Err(error: e): false; }, what: "an answer that waited to be read");
+    failed = failed + check(ok: s.sees(text: "UNSUB ${sid}\r\n"), what: "an end though answers wait");
+    answer(s: s, sid: sid, text: "late");
+    failed = failed + same(got: readOut(a: a), want: "time .", what: "none that came after the time");
+
+    // A silence ends it, but not before there is an answer.
+    ManyOptions options = ManyOptions.within(timeout: ms(n: 5000i64));
+    options.setQuiet(quiet: ms(n: 100i64));
+    from = monotonicNow();
+    a = must(r: c.requestManyWith(subject: "q", headers: none, data: "".bytes(), options: options));
+    answer(s: s, sid: newest(s: s), text: "x");
+    failed = failed + same(got: readOut(a: a), want: "x .", what: "a silence");
+    failed = failed + check(ok: around(from: from, least: 95i64, most: 3000i64), what: "ends it early");
+    options = ManyOptions.within(timeout: ms(n: 250i64));
+    options.setQuiet(quiet: ms(n: 20i64));
+    from = monotonicNow();
+    a = must(r: c.requestManyWith(subject: "q", headers: none, data: "".bytes(), options: options));
+    failed = failed + same(got: readOut(a: a), want: ".", what: "no answer at all");
+    failed = failed + check(ok: around(from: from, least: 245i64, most: 3000i64), what: "takes the whole time");
+
+    // So does a number, which the server is told too.
+    options = ManyOptions.within(timeout: ms(n: 5000i64));
+    options.setMost(answers: 2i64);
+    from = monotonicNow();
+    a = must(r: c.requestManyWith(subject: "q", headers: none, data: "".bytes(), options: options));
+    sid = newest(s: s);
+    failed = failed + check(ok: s.sees(text: "UNSUB ${sid} 2\r\n"), what: "the server is told how many");
+    answer(s: s, sid: sid, text: "1"); answer(s: s, sid: sid, text: "2"); answer(s: s, sid: sid, text: "3");
+    failed = failed + same(got: readOut(a: a), want: "1 2 .", what: "as many as are wanted");
+    failed = failed + check(ok: around(from: from, least: 0i64, most: 3000i64), what: "at once");
+
+    // Dropped, it stops listening.
+    { Answers b = must(r: c.requestMany(subject: "q", data: "".bytes(), timeout: ms(n: 5000i64))); sid = newest(s: s); }
+    failed = failed + check(ok: s.sees(text: "UNSUB ${sid}\r\n"), what: "dropped before its end");
+
+    failed = failed + check(ok: wrong(r: c.requestMany(subject: "q.*", data: "".bytes(), timeout: ms(n: 50i64))) != "ok", what: "no subject to ask");
+    options.setMost(answers: -1i64);
+    failed = failed + same(got: wrong(r: c.requestManyWith(subject: "q", headers: none, data: "".bytes(), options: options)), want: "a request cannot end after fewer than no answers", what: "no number");
+    s.close();
+    return failed;
+}
+
+fn int32 losses() {
+    int32 failed = 0;
+    Stand s = Stand.make(payload: 1000i64);
+    Client c = s.client();
+    Answers a = must(r: c.requestMany(subject: "q", data: "".bytes(), timeout: ms(n: 5000i64)));
+    s.hand(sid: newest(s: s), subject: "_INBOX.x", reply: "", status: 503, text: "");
+    failed = failed + same(got: readOut(a: a), want: "! no responders are available for the request", what: "nobody there");
+    failed = failed + same(got: readOut(a: a), want: "! the subscription has ended", what: "and nothing after it");
+
+    // Answers may still come after a reconnect, and some may have been missed.
+    a = must(r: c.requestMany(subject: "q", data: "".bytes(), timeout: ms(n: 200i64)));
+    int64 sid = newest(s: s);
+    answer(s: s, sid: sid, text: "before");
+    s.reconnect();
+    answer(s: s, sid: sid, text: "after");
+    failed = failed + same(got: readOut(a: a), want: "before after ! the connection was lost", what: "a connection lost meanwhile");
+    // With all there were to be, none was.
+    ManyOptions options = ManyOptions.within(timeout: ms(n: 5000i64));
+    options.setMost(answers: 2i64);
+    Headers none = Headers.empty();
+    a = must(r: c.requestManyWith(subject: "q", headers: none, data: "".bytes(), options: options));
+    sid = newest(s: s);
+    answer(s: s, sid: sid, text: "before"); s.reconnect(); answer(s: s, sid: sid, text: "after");
+    failed = failed + same(got: readOut(a: a), want: "before after .", what: "a connection lost, and no answer with it");
+    a = must(r: c.requestMany(subject: "q", data: "".bytes(), timeout: ms(n: 5000i64)));
+    s.close();
+    failed = failed + same(got: readOut(a: a), want: "! the connection is closed", what: "a connection closed");
+    return failed;
+}
+
+// ---- Direct reads ----
+
+// A server that answers the requests it gets by a script: its line n is for request n, and there is no answer when there is no
+// line. In a line, separated by blanks:
+//   m<seq>,<pending>,<before>[,<subject>]   a message
+//   f<seq>,<pending>,<before>               one whose publisher wrote headers of those names himself
+//   d<seq>,<pending>,<before>,<subject>     one that deletes a key
+//   o<seq>                                  one from a server before 2.11
+//   e<pending>,<last>[,<up to>]             the end of a batch
+//   s<code>,<words with _>                  a status
+//   cut                                     the connection is lost, and made again
+//
+// A stream's leader has the last message of every subject but those that end in 0, and says how many ask it at once.
+comptime string INFO_JSON = "{\"max_payload\":1000000,\"headers\":true}";
+type resource Player {
+    Locked<Core> core;
+    DynamicArray<string> script;
+    Sender<string> notes;
+    isize asked = 0;
+    int64 sid = 0i64;
+    int64 mux = 0i64;
+    bool over = false;
+
+    public ctor make(Locked<Core> core, DynamicArray<string> script, Sender<string> notes) { this.core = give core; this.script = give script; this.notes = give notes; }
+    fn void hand(Headers headers, int32 code, string text, string body) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        data.addAll(items: body.bytes());
+        isize n = data.length() + 100;
+        borrow this.core.lock().value() as c { c.deliver(sid: this.sid, message: Message.make(subject: "_INBOX.x", reply: "", headers: give headers, status: StatusLine.make(code: code, text: give text), data: give data, wireSize: n)); }
+    }
+    fn void message(const ref string token) {
+        DynamicArray<string> p = words(text: token.substring(start: 1, end: token.length()), separator: ",");
+        Headers h = Headers.empty();
+        string subject = "s.".concat(other: p[0]);
+        if (p.length() > 3) { subject = copy p[3]; }
+        if (token[0] == 102ui8) {
+            _ = h.add(name: "Nats-Num-Pending", value: "x"); _ = h.add(name: "Nats-Last-Sequence", value: "999"); _ = h.add(name: "Nats-Sequence", value: "999"); _ = h.add(name: "Nats-UpTo-Sequence", value: "1");
+        }
+        if (token[0] == 100ui8) { _ = h.add(name: "KV-Operation", value: "DEL"); }
+        _ = h.add(name: "Nats-Stream", value: "S"); _ = h.add(name: "Nats-Subject", value: give subject); _ = h.add(name: "Nats-Sequence", value: copy p[0]); _ = h.add(name: "Nats-Time-Stamp", value: "2026-12-29T00:00:00Z");
+        if (p.length() > 2) { _ = h.add(name: "Nats-Num-Pending", value: copy p[1]); _ = h.add(name: "Nats-Last-Sequence", value: copy p[2]); }
+        this.hand(headers: give h, code: 0, text: "", body: "v".concat(other: p[0]));
+    }
+    fn void json(string to, const ref string body) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        data.addAll(items: body.bytes());
+        isize n = data.length();
+        borrow this.core.lock().value() as c { c.deliver(sid: this.mux, message: Message.make(subject: give to, reply: "", headers: Headers.empty(), status: StatusLine.none(), data: give data, wireSize: n)); }
+    }
+    unsafe fn void play(const ref string line) {
+        foreach (string token in line.split(separator: " ")) {
+            if (token.length() == 0) { continue; }
+            uint8 kind = token[0];
+            if (token == "cut") {
+                DynamicArray<uint8> none = DynamicArray.empty();
+                borrow this.core.lock().value() as c { c.lose(taken: none.view(), written: 0, why: "cut", error: Optional::None); }
+                sleep(d: ms(n: 20i64));
+                ServerInfo info = infoOf(json: INFO_JSON);
+                borrow this.core.lock().value() as c { c.open(info: give info, place: "one:1"); }
+                continue;
+            }
+            DynamicArray<string> p = words(text: token.substring(start: 1, end: token.length()), separator: ",");
+            if (kind == 101ui8) {
+                Headers h = Headers.empty();
+                _ = h.add(name: "Nats-Num-Pending", value: copy p[0]); _ = h.add(name: "Nats-Last-Sequence", value: copy p[1]);
+                if (p.length() > 2) { _ = h.add(name: "Nats-UpTo-Sequence", value: copy p[2]); }
+                this.hand(headers: give h, code: 204, text: "EOB", body: "");
+            } else if (kind == 115ui8) {
+                this.hand(headers: Headers.empty(), code: cast<int32>(numberIn(s: p[0])), text: p[1].replace(old: "_", with: " "), body: "");
+            } else { this.message(token: token); }
+        }
+    }
+    public unsafe fn void run() {
+        while (!this.over) {
+            DynamicArray<uint8> out = DynamicArray.empty();
+            borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+            bool direct = false;
+            DynamicArray<string> singles = DynamicArray.empty();
+            string single = "";
+            foreach (string line in textOf(bytes: out.view()).split(separator: "\r\n")) {
+                if (direct) {
+                    direct = false;
+                    _ = this.notes.send(item: copy line);
+                    isize n = this.asked;
+                    this.asked = this.asked + 1;
+                    if (n < this.script.length()) { string answers = copy this.script[n]; this.play(line: answers); }
+                    continue;
+                }
+                if (single.length() > 0) {
+                    bool there = !line.endsWith(suffix: "0\"}");
+                    string subject = line.replace(old: "{\"last_by_subj\":\"", with: "").replace(old: "\"}", with: "");
+                    if (there) { singles.add(item: single.concat(other: " {\"message\":{\"subject\":\"${subject}\",\"seq\":7,\"time\":\"2026-12-29T00:00:00Z\"}}")); }
+                    else { singles.add(item: single.concat(other: " {\"error\":{\"code\":404,\"err_code\":10037,\"description\":\"no\"}}")); }
+                    single = "";
+                    continue;
+                }
+                if (line.startsWith(prefix: "PUB $JS.API.STREAM.INFO.")) { this.json(to: copy words(text: line, separator: " ")[2], body: "{\"config\":{\"name\":\"KV_b\",\"max_msgs_per_subject\":1,\"allow_direct\":true}}"); }
+                if (line.startsWith(prefix: "PUB $JS.API.STREAM.MSG.GET.")) { single = copy words(text: line, separator: " ")[2]; }
+                if (line.startsWith(prefix: "SUB _INBOX.")) {
+                    DynamicArray<string> w = words(text: line, separator: " ");
+                    int64 n = numberIn(s: w[w.length() - 1]);
+                    if (w[1].endsWith(suffix: ".*")) { this.mux = n; } else { this.sid = n; }
+                }
+                if (line.startsWith(prefix: "PUB $JS.API.DIRECT.GET.")) { direct = true; }
+                if (line.startsWith(prefix: "PUB stop ")) { this.over = true; }
+            }
+            if (singles.length() > 0) {
+                isize many = singles.length();
+                _ = this.notes.send(item: "${many}");
+                foreach (const ref string one in singles) {
+                    DynamicArray<string> w = words(text: one, separator: " {");
+                    this.json(to: copy w[0], body: "{".concat(other: w[1]));
+                }
+            }
+            sleep(d: ms(n: 1i64));
+        }
+    }
+}
+fn void play(Locked<Core> core, DynamicArray<string> script, Sender<string> notes) { Player p = Player.make(core: give core, script: give script, notes: give notes); p.run(); }
+
+// A JetStream whose server goes by `script`, whose lines are separated by |; and what it is asked.
+type resource Scene {
+    JetStream js;
+    Client client;
+    Receiver<string> notes;
+    Isolate server;
+    public ctor make(const ref string script) {
+        Locked<Core> core = Locked.make(value: Core.make(limit: 1000000i64, inbox: "_INBOX"));
+        ServerInfo info = infoOf(json: INFO_JSON);
+        borrow core.lock().value() as c { c.openFirst(info: give info, place: "one:1"); }
+        this.client = fakeClient(core: copy core);
+        this.js = JetStream.of(client: copy this.client);
+        _ = this.js.setTimeout(limit: ms(n: 1500i64));
+        Channel<string> ch = Channel.bounded(capacity: 1000);
+        this.notes = ch.receiver();
+        Isolate i = spawn play(core: give core, script: words(text: script, separator: "|"), notes: ch.sender());
+        this.server = give i;
+    }
+    public fn JetStream jetStream() { return copy this.js; }
+    // What it has been asked since the last time.
+    public fn DynamicArray<string> asked() {
+        DynamicArray<string> all = DynamicArray.empty();
+        while (true) { match (this.notes.tryRecv()) { case Ok(value: s): { all.add(item: give s); } case Err(error: e): { break; } }; }
+        return give all;
+    }
+    ~Scene() { _ = this.client.publishText(subject: "stop", text: ""); }
+}
+// The sequences that come, and how it ended.
+fn string readAll(ref StoredMessages r) {
+    string all = "";
+    while (true) {
+        Result<Optional<StoredMessage>, NatsError> got = r.next();
+        Optional<StoredMessage> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return all.concat(other: "! ").concat(other: e.message()); } };
+        match (o) { case Some(value: m): { uint64 n = m.sequence(); all = all.concat(other: "${n} "); } case None: { return all.concat(other: "."); } };
+    }
+}
+fn string ranged(const ref string script, const ref MessageRange range) {
+    Scene s = Scene.make(script: script);
+    JetStream js = s.jetStream();
+    StoredMessages r = must(r: js.getMessages(stream: "S", range: range));
+    return readAll(r: r);
+}
+fn DynamicArray<string> subjectsOf(const ref string text) { return words(text: text, separator: ","); }
+fn string lasting(const ref string script) {
+    Scene s = Scene.make(script: script);
+    JetStream js = s.jetStream();
+    DynamicArray<string> subjects = subjectsOf(text: "s.>");
+    StoredMessages r = must(r: js.getLastMessages(stream: "S", subjects: subjects, asOf: AsOf::Now));
+    return readAll(r: r);
+}
+
+fn int32 ranges() {
+    int32 failed = 0;
+    MessageRange all = MessageRange.all();
+    failed = failed + same(got: ranged(script: "m1,2,0 m3,1,1 m4,0,3 e0,4", range: all), want: "1 3 4 .", what: "a range");
+    failed = failed + same(got: ranged(script: "s404,Message_Not_Found", range: all), want: ".", what: "a range of nothing");
+    failed = failed + same(got: ranged(script: "m1,5,0 m2,4,1 e3,2|m3,2,0 e2,3|m4,1,0 m5,0,4 e0,5", range: all), want: "1 2 3 4 5 .", what: "page after page");
+    failed = failed + same(got: ranged(script: "m1,1,0 e1,1|s404,Message_Not_Found", range: all), want: "1 .", what: "nothing left of what was said to be left");
+
+    {
+        Scene s = Scene.make(script: "m7,3,0 e2,7|m8,2,0 m9,1,8");
+        JetStream js = s.jetStream();
+        MessageRange some = MessageRange.from(sequence: 7ui64);
+        some.setSubject(pattern: "a.*"); some.setMost(messages: 3i64);
+        StoredMessages r = must(r: js.getMessages(stream: "S", range: some));
+        failed = failed + same(got: readAll(r: r), want: "7 8 9 .", what: "no more than are wanted, without waiting for the end");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && asked[0].contains(substring: "\"batch\":3") && asked[0].contains(substring: "\"seq\":7") && asked[0].contains(substring: "\"next_by_subj\":\"a.*\"") && asked[0].contains(substring: "\"max_bytes\":8388608"), what: "what is asked");
+        failed = failed + check(ok: asked.length() == 2 && asked[1].contains(substring: "\"batch\":2") && asked[1].contains(substring: "\"seq\":8"), what: "and what then");
+    }
+    {
+        Scene s = Scene.make(script: "m5,1,0 e1,5|m6,0,0 e0,6");
+        JetStream js = s.jetStream();
+        Timestamp t = Timestamp.fromUnixSecs(s: 1700000000i64);
+        StoredMessages r = must(r: js.getMessages(stream: "S", range: MessageRange.since(time: t)));
+        failed = failed + same(got: readAll(r: r), want: "5 6 .", what: "from a time");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && asked[0].contains(substring: "\"start_time\":\"2023-11-14T22:13:20") && !asked[0].contains(substring: "\"seq\"") && !asked[1].contains(substring: "start_time") && asked[1].contains(substring: "\"seq\":6"), what: "then from a place");
+    }
+    // A full page is not the end, whatever the server says is left.
+    string page = "";
+    int32 i = 1;
+    while (i <= 1000) { int32 b = i - 1; page = page.concat(other: "m${i},0,${b} "); i = i + 1; }
+    {
+        Scene s = Scene.make(script: page.concat(other: "e0,1000|m1001,0,0 e0,1001"));
+        JetStream js = s.jetStream();
+        StoredMessages r = must(r: js.getMessages(stream: "S", range: all));
+        failed = failed + check(ok: readAll(r: r).endsWith(suffix: " 1000 1001 ."), what: "a message after a full page");
+    }
+    JetStream js = JetStream.of(client: Stand.make(payload: 1000i64).client());
+    failed = failed + check(ok: wrong(r: js.getMessages(stream: "a.b", range: all)) != "ok", what: "no stream's name");
+    MessageRange bad = MessageRange.all();
+    bad.setSubject(pattern: "a..b");
+    failed = failed + check(ok: wrong(r: js.getMessages(stream: "S", range: bad)) != "ok", what: "no subject");
+    bad = MessageRange.all(); bad.setMost(messages: -1i64);
+    failed = failed + check(ok: wrong(r: js.getMessages(stream: "S", range: bad)) != "ok", what: "no number of messages");
+    return failed;
+}
+
+fn int32 lasts() {
+    int32 failed = 0;
+    failed = failed + same(got: lasting(script: "m4,1,0 m6,0,4 e0,6,9"), want: "4 6 .", what: "last messages");
+    failed = failed + same(got: lasting(script: "s404,No_Results"), want: ".", what: "last messages of nothing");
+    failed = failed + same(got: lasting(script: "s413,Too_Many_Results"), want: "! JetStream refused: Too Many Results (413)", what: "too many subjects");
+    // What was written meanwhile comes after what it replaces.
+    failed = failed + same(got: lasting(script: "m4,2,0 e2,4,9|m6,1,0 m12,0,6 e0,12,12"), want: "4 6 12 .", what: "last messages over two pages");
+    failed = failed + same(got: lasting(script: "m4,2,0 e2,4,9|e0,0,9"), want: "4 .", what: "a page past the end");
+    // A replica that is behind the first.
+    failed = failed + same(got: lasting(script: "m4,2,0 e2,4,9|e0,0,5|m6,1,0 e0,6,7|m9,0,0 e0,9,9"), want: "4 6 9 .", what: "a replica that is behind");
+    failed = failed + same(got: lasting(script: "m4,2,0 e2,4,9|s404,No_Results|m6,1,0 e0,6,9"), want: "4 6 .", what: "one that has nothing yet");
+    failed = failed + same(got: lasting(script: "m4,2,0 e2,4,9|s404,No_Results|s404,No_Results|s404,No_Results|s404,No_Results"), want: "4 .", what: "nothing left");
+    failed = failed + same(got: lasting(script: "m4,2,0 s404,Message_Not_Found|m6,0,0 e0,6,9"), want: "4 6 .", what: "a message that went just now");
+    {
+        Scene s = Scene.make(script: "m4,2,0 e2,4,8|m6,0,0 e0,6,8");
+        JetStream js = s.jetStream();
+        DynamicArray<string> two = subjectsOf(text: "a.b,c.*");
+        StoredMessages r = must(r: js.getLastMessages(stream: "S", subjects: two, asOf: AsOf::Time(time: Timestamp.fromUnixSecs(s: 1700000000i64))));
+        failed = failed + same(got: readAll(r: r), want: "4 6 .", what: "the past");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && asked[0].contains(substring: "\"multi_last\":[\"a.b\",\"c.*\"]") && asked[0].contains(substring: "\"up_to_time\":\"2023") && !asked[0].contains(substring: "\"seq\"") && !asked[0].contains(substring: "batch"), what: "what is asked of the past");
+        failed = failed + check(ok: asked.length() == 2 && !asked[1].contains(substring: "up_to_time") && asked[1].contains(substring: "\"up_to_seq\":8") && asked[1].contains(substring: "\"seq\":5"), what: "and then of the same place in it");
+    }
+    {
+        Scene s = Scene.make(script: "m4,2,0 e2,4|m6,0,0 e0,6");
+        JetStream js = s.jetStream();
+        DynamicArray<string> one = subjectsOf(text: "a");
+        StoredMessages r = must(r: js.getLastMessages(stream: "S", subjects: one, asOf: AsOf::Time(time: Timestamp.fromUnixSecs(s: 1700000000i64))));
+        failed = failed + same(got: readAll(r: r), want: "4 6 .", what: "the past of a server that does not say where that is");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && asked[1].contains(substring: "\"up_to_time\":\"2023") && !asked[1].contains(substring: "up_to_seq"), what: "is not the present");
+    }
+    {
+        Scene s = Scene.make(script: "m4,2,0 e2,4,8|m6,0,0 e0,6,8");
+        JetStream js = s.jetStream();
+        DynamicArray<string> one = subjectsOf(text: "a");
+        StoredMessages r = must(r: js.getLastMessages(stream: "S", subjects: one, asOf: AsOf::Now));
+        failed = failed + same(got: readAll(r: r), want: "4 6 .", what: "the present");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && !asked[1].contains(substring: "up_to"), what: "is not held to where it began");
+        DynamicArray<string> no = DynamicArray.empty();
+        failed = failed + check(ok: wrong(r: js.getLastMessages(stream: "S", subjects: no, asOf: AsOf::Now)) != "ok", what: "no subjects");
+        failed = failed + check(ok: wrong(r: js.getLastMessages(stream: "S", subjects: one, asOf: AsOf::Sequence(sequence: 0ui64))) != "ok", what: "before the first message");
+    }
+    return failed;
+}
+
+fn int32 troubles() {
+    int32 failed = 0;
+    MessageRange all = MessageRange.all();
+    failed = failed + same(got: ranged(script: "m1,3,0 m3,1,2 m4,0,3 e0,4|m2,2,0 m3,1,2 m4,0,3 e0,4", range: all), want: "1 2 3 4 .", what: "a message that was dropped on the way");
+    failed = failed + same(got: ranged(script: "m1,3,0 m2,2,1 cut|m3,1,0 m4,0,3 e0,4", range: all), want: "1 2 3 4 .", what: "a connection lost in a page");
+    failed = failed + same(got: ranged(script: "f1,1,0 f2,0,1 e0,2", range: all), want: "1 2 .", what: "a publisher who writes the server's headers");
+    failed = failed + same(got: ranged(script: "o1", range: all), want: "! messages are given in batches from nats-server 2.11 on, and this one is older", what: "a server before 2.11");
+    failed = failed + same(got: lasting(script: "s408,Empty_Request"), want: "! messages are given in batches from nats-server 2.11 on, and this one is older", what: "and of last messages");
+    failed = failed + same(got: ranged(script: "s503,", range: all), want: "! no responders are available for the request", what: "a stream that allows no direct reads");
+    failed = failed + same(got: ranged(script: "m1,1,0 e1,1|s503,|m2,0,0 e0,2", range: all), want: "1 2 .", what: "a server that is starting");
+    failed = failed + same(got: ranged(script: "m1,1,0 m1,0,1 e0,1|m2,0,0 e0,2", range: all), want: "1 2 .", what: "the same message twice");
+    {
+        // No answer, and then one.
+        Scene s = Scene.make(script: "m1,2,0||m2,1,0 m3,0,2 e0,3");
+        JetStream js = s.jetStream();
+        _ = js.setTimeout(limit: ms(n: 100i64));
+        StoredMessages r = must(r: js.getMessages(stream: "S", range: all));
+        failed = failed + same(got: readAll(r: r), want: "1 ! timed out", what: "silence");
+        failed = failed + same(got: readAll(r: r), want: "! timed out", what: "more of it");
+        failed = failed + same(got: readAll(r: r), want: "2 3 .", what: "and on from there");
+        failed = failed + same(got: readAll(r: r), want: ".", what: "to the end");
+    }
+    return failed;
+}
+
+// ---- Keys ----
+
+// What each key has: its revision, or -.
+fn string held(const ref DynamicArray<Optional<Entry>> all) {
+    string text = "";
+    foreach (const ref Optional<Entry> o in all) {
+        string one = match (o) { case Some(value: e): { string k = copy e.key(); uint64 n = e.revision(); := "${k}=${n} "; } case None: "- "; };
+        text = text.concat(other: one);
+    }
+    return give text;
+}
+fn Bucket bucketIn(ref Scene s) { return must(r: Bucket.open(js: s.jetStream(), bucket: "b")); }
+
+fn int32 keys() {
+    int32 failed = 0;
+    {
+        Scene s = Scene.make(script: "m3,3,0,$KV.b.c m4,2,3,$KV.b.x d5,1,4,$KV.b.d e1,5,9|m8,1,0,$KV.b.a m9,0,8,$KV.b.c e0,9,9");
+        Bucket b = bucketIn(s: s);
+        DynamicArray<string> want = subjectsOf(text: "a,b,c,d,a");
+        failed = failed + same(got: held(all: must(r: b.getMany(keys: want))), want: "a=8 - c=9 - a=8 ", what: "many keys, in the order asked");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && asked[0].contains(substring: "[\"$KV.b.a\",\"$KV.b.b\",\"$KV.b.c\",\"$KV.b.d\"]"), what: "each asked for once");
+        DynamicArray<string> none = DynamicArray.empty();
+        failed = failed + check(ok: must(r: b.getMany(keys: none)).length() == 0 && s.asked().length() == 0, what: "no keys are no request");
+        want = subjectsOf(text: "a,b.*");
+        failed = failed + check(ok: wrong(r: b.getMany(keys: want)) != "ok" && s.asked().length() == 0, what: "a pattern is no key");
+    }
+    {
+        Scene s = Scene.make(script: "s404,No_Results|m9,0,0,$KV.b.k1025 e0,9,9");
+        Bucket b = bucketIn(s: s);
+        DynamicArray<string> want = DynamicArray.empty();
+        int32 i = 1;
+        while (i <= 1025) { want.add(item: "k${i}"); i = i + 1; }
+        DynamicArray<Optional<Entry>> got = must(r: b.getMany(keys: want));
+        bool last = match (got[1024]) { case Some(value: e): e.key() == "k1025"; case None: false; };
+        failed = failed + check(ok: got.length() == 1025 && last, what: "more keys than one request may name");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && words(text: asked[0], separator: "$KV.b.").length() == 1025 && words(text: asked[1], separator: "$KV.b.").length() == 2, what: "are asked for with two");
+    }
+    {
+        // Long ones: 100 of 4,000 bytes, where a request may have 250,000.
+        Scene s = Scene.make(script: "s404,No_Results|s404,No_Results");
+        Bucket b = bucketIn(s: s);
+        string lengthy = "";
+        while (lengthy.length() < 4000) { lengthy = lengthy.concat(other: "0123456789"); }
+        DynamicArray<string> want = DynamicArray.empty();
+        int32 i = 0;
+        while (i < 100) { want.add(item: lengthy.concat(other: "${i}")); i = i + 1; }
+        failed = failed + check(ok: must(r: b.getMany(keys: want)).length() == 100, what: "long keys");
+        DynamicArray<string> asked = s.asked();
+        failed = failed + check(ok: asked.length() == 2 && asked[0].length() < 250100, what: "are asked for with requests that the server takes");
+    }
+    {
+        Scene s = Scene.make(script: "");
+        Bucket b = bucketIn(s: s);
+        b.setReadFromLeader(on: true);
+        DynamicArray<string> want = DynamicArray.empty();
+        int32 i = 1;
+        while (i <= 200) { want.add(item: "k${i}"); i = i + 1; }
+        DynamicArray<Optional<Entry>> got = must(r: b.getMany(keys: want));
+        bool right = got.length() == 200;
+        i = 1;
+        foreach (const ref Optional<Entry> o in got) {
+            string k = "k${i}";
+            bool fine = match (o) { case Some(value: e): i % 10 != 0 && e.key() == k && e.revision() == 7ui64; case None: i % 10 == 0; };
+            if (!fine) { right = false; }
+            i = i + 1;
+        }
+        failed = failed + check(ok: right, what: "many keys from the leader");
+        int64 all = 0i64;
+        bool few = true;
+        foreach (string n in s.asked()) { int64 k = numberIn(s: n); all = all + k; if (k > 64i64) { few = false; } }
+        failed = failed + check(ok: all == 200i64 && few, what: "one request for each, 64 at a time");
+    }
+    return failed;
+}
