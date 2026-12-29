@@ -11,12 +11,12 @@ fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
 type resource Peer implements Sendable {
     TcpListener listener;
     string mode;
-    // How long it reads nothing after the greeting.
-    int64 hold;
+    // It reads nothing after the greeting until this says so, or its sender is gone.
+    Optional<Receiver<int64>> gate;
     Sender<int64> done;
     int64 count = 0i64;
-    ctor make(TcpListener listener, string mode, int64 hold, Sender<int64> done) { this.listener = give listener; this.mode = give mode; this.hold = hold; this.done = give done; }
-    friend start[make];
+    ctor make(TcpListener listener, string mode, Optional<Receiver<int64>> gate, Sender<int64> done) { this.listener = give listener; this.mode = give mode; this.gate = give gate; this.done = give done; }
+    friend startHeld[make];
     friend serve[run];
 
     unsafe fn bool say(ref TcpStream to, const ref string text) {
@@ -45,12 +45,16 @@ type resource Peer implements Sendable {
                 if (b != 10ui8) { if (line.length() < 64) { line.add(item: b); } continue; }
                 string words = decodeLossy(bytes: line.view()).trim();
                 line.clear();
-                if (words == "PING") { _ = this.say(to: c, text: this.pong()); if (this.hold > 0i64) { sleep(d: ms(n: this.hold)); this.hold = 0i64; } }
+                if (words == "PING") { _ = this.say(to: c, text: this.pong()); this.wait(); }
                 if (words.startsWith(prefix: "PUB p ")) { this.count = this.count + 1i64; }
                 if (words.startsWith(prefix: "SUB a ")) { this.subscribed(to: c, sid: words.substring(start: 6, end: words.length())); }
             }
         }
         _ = this.done.send(item: this.count);
+    }
+    fn void wait() {
+        match (this.gate) { case Some(value: g): { _ = g.recvTimeout(timeout: Duration.fromSecs(s: 20i64)); } case None: { } };
+        this.gate = Optional::None;
     }
     fn string pong() {
         if (this.mode != "limits") { return "PONG\r\n"; }
@@ -66,10 +70,11 @@ type resource Peer implements Sendable {
 fn void serve(Peer peer) { peer.run(); }
 
 // Start it: its address, and where it says how much it was sent, at the end.
-unsafe fn string start(string mode, int64 hold, Sender<int64> done, ref DynamicArray<Isolate> running) {
+fn string start(string mode, Sender<int64> done, ref DynamicArray<Isolate> running) { return startHeld(mode: give mode, gate: Optional::None, done: give done, running: running); }
+unsafe fn string startHeld(string mode, Optional<Receiver<int64>> gate, Sender<int64> done, ref DynamicArray<Isolate> running) {
     TcpListener l = match (TcpListener.bind(host: "127.0.0.1", port: 0ui16)) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "cannot listen on 127.0.0.1"); } };
     uint16 port = match (l.localAddr()) { case Ok(value: a): a.port; case Err(error: e): 0ui16; };
-    Isolate i = spawn serve(peer: Peer.make(listener: give l, mode: give mode, hold: hold, done: give done));
+    Isolate i = spawn serve(peer: Peer.make(listener: give l, mode: give mode, gate: give gate, done: give done));
     running.add(item: give i);
     return "nats://127.0.0.1:${port}";
 }
@@ -94,7 +99,7 @@ fn int32 floods() {
     DynamicArray<Isolate> running = DynamicArray.empty();
     Channel<int64> ch = Channel.bounded(capacity: 1);
     Receiver<int64> total = ch.receiver();
-    Config config = configOf(url: start(mode: "", hold: 0i64, done: ch.sender(), running: running));
+    Config config = configOf(url: start(mode: "", done: ch.sender(), running: running));
     _ = config.setPendingLimit(bytes: 1000000i64, timeout: Duration.fromSecs(s: 2i64));
     Connection conn = connected(config: config);
     Client c = conn.client();
@@ -110,7 +115,9 @@ fn int32 floods() {
     // The server is slow to read; then it reads, and what waited must go though nobody calls again.
     Channel<int64> ch2 = Channel.bounded(capacity: 1);
     Receiver<int64> total2 = ch2.receiver();
-    Connection slow = connected(config: configOf(url: start(mode: "", hold: 300i64, done: ch2.sender(), running: running)));
+    Channel<int64> gate = Channel.bounded(capacity: 1);
+    Sender<int64> open = gate.sender();
+    Connection slow = connected(config: configOf(url: startHeld(mode: "", gate: Optional::Some(value: gate.receiver()), done: ch2.sender(), running: running)));
     Client s = slow.client();
     i = 0;
     while (i < 5000) { _ = s.publish(subject: "p", data: data.view()); i = i + 1; }
@@ -118,8 +125,9 @@ fn int32 floods() {
     i = 0;
     while (i < 1000) { _ = s.publish(subject: "p", data: data.view()); i = i + 1; }
     int64 before = s.pendingBytes();
+    _ = open.send(item: 1i64);
     Instant from = monotonicNow();
-    while (s.pendingBytes() > 0i64 && from.elapsed().asMillis() < 3000i64) { sleep(d: ms(n: 5i64)); }
+    while (s.pendingBytes() > 0i64 && from.elapsed().asMillis() < 10000i64) { sleep(d: ms(n: 5i64)); }
     int64 left = s.pendingBytes();
     failed = failed + check(ok: before > 0i64 && left == 0i64, what: "what waited for a slow server goes by itself: ${left} of ${before} left");
     slow.close();
@@ -137,12 +145,15 @@ fn int32 closes() {
     while (round < 4) {
         Channel<int64> ch = Channel.bounded(capacity: 1);
         Receiver<int64> total = ch.receiver();
-        Connection conn = connected(config: configOf(url: start(mode: "", hold: 200i64, done: ch.sender(), running: running)));
+        Channel<int64> gate = Channel.bounded(capacity: 1);
+        Sender<int64> open = gate.sender();
+        Connection conn = connected(config: configOf(url: startHeld(mode: "", gate: Optional::Some(value: gate.receiver()), done: ch.sender(), running: running)));
         Client c = conn.client();
         int32 i = 0;
         while (i < 5000) { _ = c.publish(subject: "p", data: data.view()); i = i + 1; }
         sleep(d: ms(n: 50i64));
         while (i < 6000) { _ = c.publish(subject: "p", data: data.view()); i = i + 1; }
+        _ = open.send(item: 1i64);
         conn.close();
         int64 came = told(from: total);
         failed = failed + check(ok: came == 6000i64, what: "closing sends what was published: ${came} of 6000");
@@ -168,7 +179,7 @@ fn int32 drains() {
     DynamicArray<Isolate> running = DynamicArray.empty();
     Channel<int64> ch = Channel.bounded(capacity: 1);
     Receiver<int64> total = ch.receiver();
-    Connection conn = connected(config: configOf(url: start(mode: "many", hold: 0i64, done: ch.sender(), running: running)));
+    Connection conn = connected(config: configOf(url: start(mode: "many", done: ch.sender(), running: running)));
     Client c = conn.client();
     bool none = match (c.requestText(subject: "x", text: "", timeout: ms(n: 20i64))) { case Ok(value: m): false; case Err(error: e): true; };
     Subscription sub = match (c.subscribe(subject: "a")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
@@ -187,7 +198,7 @@ fn int32 odd() {
     DynamicArray<Isolate> running = DynamicArray.empty();
     Channel<int64> ch = Channel.bounded(capacity: 8);
     // Headers that are none: one publisher's mistake must not cost its readers the connection.
-    Connection conn = connected(config: configOf(url: start(mode: "garbled", hold: 0i64, done: ch.sender(), running: running)));
+    Connection conn = connected(config: configOf(url: start(mode: "garbled", done: ch.sender(), running: running)));
     Client c = conn.client();
     Events events = c.events();
     Subscription sub = match (c.subscribe(subject: "a")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
@@ -198,7 +209,7 @@ fn int32 odd() {
     conn.close();
 
     // The server's second word on what this client may do comes right behind its first PONG.
-    Connection limited = connected(config: configOf(url: start(mode: "limits", hold: 0i64, done: ch.sender(), running: running)));
+    Connection limited = connected(config: configOf(url: start(mode: "limits", done: ch.sender(), running: running)));
     Client l = limited.client();
     Instant from = monotonicNow();
     while (l.serverInfo().maxPayload() != 500i64 && from.elapsed().asMillis() < 1000i64) { sleep(d: ms(n: 5i64)); }
@@ -207,7 +218,7 @@ fn int32 odd() {
     limited.close();
 
     // One that talks without end and never answers.
-    Config config = configOf(url: start(mode: "endless", hold: 0i64, done: ch.sender(), running: running));
+    Config config = configOf(url: start(mode: "endless", done: ch.sender(), running: running));
     _ = config.setConnectTimeout(timeout: ms(n: 300i64));
     from = monotonicNow();
     bool refused = match (Connection.connect(config: config)) { case Ok(value: x): false; case Err(error: e): true; };
@@ -215,7 +226,7 @@ fn int32 odd() {
     failed = failed + check(ok: refused && took < 2000i64, what: "connecting to a server that never stops talking ends in time: ${took} ms");
 
     // As long as there is.
-    Connection patient = connected(config: configOf(url: start(mode: "later", hold: 0i64, done: ch.sender(), running: running)));
+    Connection patient = connected(config: configOf(url: start(mode: "later", done: ch.sender(), running: running)));
     Client p = patient.client();
     Subscription late = match (p.subscribe(subject: "a")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
     string got = match (late.next(timeout: Optional::Some(value: Duration.fromSecs(s: 9223372036i64)))) { case Ok(value: o): match (o) { case Some(value: m): "message"; case None: "nothing"; }; case Err(error: e): e.message(); };
@@ -235,7 +246,7 @@ fn int32 narrow() {
     int32 failed = 0;
     DynamicArray<Isolate> running = DynamicArray.empty();
     Channel<int64> ch = Channel.bounded(capacity: 1);
-    Config config = configOf(url: start(mode: "", hold: 0i64, done: ch.sender(), running: running));
+    Config config = configOf(url: start(mode: "", done: ch.sender(), running: running));
     _ = config.setPendingLimit(bytes: 1000i64, timeout: Duration.fromSecs(s: 3i64));
     Connection conn = connected(config: config);
     Client c = conn.client();

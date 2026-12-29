@@ -38,5 +38,12 @@ bad=0
 wait "$debug" || bad=1
 wait "$release" || bad=1
 for mode in debug release; do sed "s/\$/ [$mode]/" "$unit/$mode.log"; done
+# On GitHub, say what failed where it can be read without the log.
+if [ "$bad" != 0 ] && [ -n "${GITHUB_ACTIONS:-}" ]; then
+    for mode in debug release; do
+        ! grep -q '^unit tests: OK$' "$unit/$mode.log" || continue
+        echo "::error title=unit tests ($mode)::$(tail -n 20 "$unit/$mode.log" | cut -c1-300 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')"
+    done
+fi
 [ "$bad" = 0 ] || { echo "test.sh: FAILED" >&2; exit 1; }
 echo "test.sh: OK"

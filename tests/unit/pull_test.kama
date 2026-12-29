@@ -202,8 +202,10 @@ fn Client stage(Scene scene, Sender<string> notes, ref DynamicArray<Isolate> run
     running.add(item: give server);
     return give client;
 }
-fn DynamicArray<string> noted(ref Receiver<string> notes) {
+// What it has noted; `least` of them are waited for.
+fn DynamicArray<string> noted(ref Receiver<string> notes, isize least) {
     DynamicArray<string> all = DynamicArray.empty();
+    while (all.length() < least) { match (notes.recvTimeout(timeout: Duration.fromSecs(s: 10i64))) { case Ok(value: s): { all.add(item: give s); } case Err(error: e): { panic(msg: "the server was not asked"); } }; }
     while (true) { match (notes.tryRecv()) { case Ok(value: s): { all.add(item: give s); } case Err(error: e): { break; } }; }
     return give all;
 }
@@ -231,7 +233,6 @@ fn int32 pullTests() {
 fn int32 orderedOnes(ref DynamicArray<Isolate> running) {
     int32 failed = 0;
     Channel<string> ch = Channel.bounded(capacity: 4096);
-    Receiver<string> notes = ch.receiver();
 
     Client lost = stage(scene: Scene::Lost, notes: ch.sender(), running: running);
     OrderedMessages a = must::<OrderedMessages>(r: JetStream.of(client: copy lost).ordered(stream: "S", subject: ""));
@@ -252,12 +253,14 @@ fn int32 orderedOnes(ref DynamicArray<Isolate> running) {
     got = shown(r: b.next(timeout: within(ms: 2000i64))).concat(other: ",").concat(other: shown(r: b.next(timeout: within(ms: 2000i64)))).concat(other: ",").concat(other: shown(r: b.next(timeout: within(ms: 300i64))));
     failed = failed + same(got: copy got, want: "1,2,-", what: "a heartbeat that counts one more tells of a lost message");
     _ = skipped.publishText(subject: "stop", text: "");
-    DynamicArray<string> seen = noted(notes: notes);
 
-    Client capped = stage(scene: Scene::Capped, notes: ch.sender(), running: running);
+    // Where notes are looked at they have a channel of their own: an earlier server may still be at its last one.
+    Channel<string> chCapped = Channel.bounded(capacity: 4096);
+    Receiver<string> notesCapped = chCapped.receiver();
+    Client capped = stage(scene: Scene::Capped, notes: chCapped.sender(), running: running);
     OrderedMessages c = must::<OrderedMessages>(r: JetStream.of(client: copy capped).ordered(stream: "S", subject: ""));
     _ = c.next(timeout: within(ms: 100i64));
-    seen = noted(notes: notes);
+    DynamicArray<string> seen = noted(notes: notesCapped, least: 2);
     failed = failed + same(got: copy seen[1], want: "NEXT {\"batch\":100,\"expires\":4000000000,\"idle_heartbeat\":2000000000}", what: "no more is asked than the consumer allows");
     _ = capped.publishText(subject: "stop", text: "");
 
@@ -265,23 +268,26 @@ fn int32 orderedOnes(ref DynamicArray<Isolate> running) {
     OrderedMessages d = must::<OrderedMessages>(r: JetStream.of(client: copy refusing).ordered(stream: "S", subject: ""));
     failed = failed + check(ok: shown(r: d.next(timeout: within(ms: 2000i64))).contains(substring: "Exceeded MaxRequestBatch of 100"), what: "a refusal for good ends an ordered reader");
     _ = refusing.publishText(subject: "stop", text: "");
-    seen = noted(notes: notes);
 
-    Client deleted = stage(scene: Scene::Deleted, notes: ch.sender(), running: running);
+    Channel<string> chDeleted = Channel.bounded(capacity: 4096);
+    Receiver<string> notesDeleted = chDeleted.receiver();
+    Client deleted = stage(scene: Scene::Deleted, notes: chDeleted.sender(), running: running);
     OrderedMessages g = must::<OrderedMessages>(r: JetStream.of(client: copy deleted).ordered(stream: "S", subject: ""));
     got = shown(r: g.next(timeout: within(ms: 1000i64)));
     _ = deleted.publishText(subject: "stop", text: "");
-    seen = noted(notes: notes);
+    seen = noted(notes: notesDeleted, least: 0);
     isize tries = beginning(all: seen, prefix: "CREATE");
     failed = failed + check(ok: got == "-" && tries >= 2 && tries <= 5, what: "consumers that end at once are not made in haste: ${tries} in 1 s");
 
     ConsumerConfig fresh = ConsumerConfig.ephemeral();
     fresh.setDeliver(from: Deliver::New);
-    Client dead = stage(scene: Scene::Dead, notes: ch.sender(), running: running);
+    Channel<string> chDead = Channel.bounded(capacity: 4096);
+    Receiver<string> notesDead = chDead.receiver();
+    Client dead = stage(scene: Scene::Dead, notes: chDead.sender(), running: running);
     OrderedMessages e = must::<OrderedMessages>(r: JetStream.of(client: copy dead).orderedWith(stream: "S", config: fresh));
     got = shown(r: e.next(timeout: within(ms: 3000i64)));
     _ = dead.publishText(subject: "stop", text: "");
-    seen = noted(notes: notes);
+    seen = noted(notes: notesDead, least: 1);
     isize made = beginning(all: seen, prefix: "CREATE");
     failed = failed + check(ok: got == "-" && made >= 2 && made <= 5, what: "consumers that nobody answers for are not made in haste: ${made} in 3 s");
     string second = "";
@@ -375,7 +381,7 @@ fn int32 answers(ref DynamicArray<Isolate> running) {
     failed = failed + check(ok: said.contains(substring: "no"), what: "an answer with a code no error has: ${said}");
     _ = js.getLastMessageDirect(stream: "S", subject: "a.*");
     _ = js.getLastMessageDirect(stream: "S", subject: "a.b");
-    DynamicArray<string> seen = noted(notes: notes);
+    DynamicArray<string> seen = noted(notes: notes, least: 0);
     failed = failed + check(ok: seen.length() == 2 && seen[0] == "$JS.API.DIRECT.GET.S {\"last_by_subj\":\"a.*\"}" && seen[1] == "$JS.API.DIRECT.GET.S.a.b ", what: "the last message of several subjects");
     StreamConfig sc = StreamConfig.make(name: "S");
     sc.setMetadata(name: "a\"b", value: "v\\");
