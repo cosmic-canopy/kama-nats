@@ -1,7 +1,7 @@
 // Settings in a key-value bucket: put, get, change without losing another's change, watch, and read and change several at
-// once. It needs nats-server 2.12 or later, with JetStream.
+// once. The server needs JetStream, and to change several at once it must be nats-server 2.12 or later.
 import { core::println, core::env::envOr, std::collections::DynamicArray, std::time::Duration, nats::Connection, nats::NatsError, nats::jetstream::JetStream,
-         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, nats::kv::Operation, nats::kv::KeyChanges };
+         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::BucketStatus, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, nats::kv::Operation, nats::kv::KeyChanges };
 
 // Add one to a counter that others change too.
 fn Result<uint64, NatsError> increment(ref Bucket bucket, const ref string key) {
@@ -96,6 +96,13 @@ fn Result<Unit, NatsError> run(const ref string url) {
     println(s: copy all);
     if (all != "app.theme: (not set); app.starts: 1; ") { return Result::Err(error: NatsError::Value(detail: "the settings are not what they should be")); }
 
+    // A server before 2.12 takes no notice of `setAllowAtomicPublish`, and `commit` would be an error.
+    Result<BucketStatus, NatsError> asked = settings.status();
+    bool together = match (give asked) { case Ok(value: s): s.stream().config().allowAtomicPublish(); case Err(error: e): { return Result::Err(error: give e); } };
+    if (!together) {
+        println(s: "this server cannot change several settings together");
+        return Bucket::destroy(js: js, bucket: "example_settings");
+    }
     Result<Unit, NatsError> sized = resize(bucket: settings, width: "800", height: "600");
     match (give sized) { case Ok(value: u): { println(s: "800 x 600"); } case Err(error: e): { return Result::Err(error: give e); } };
     // It is there now, so making it again changes nothing, the one key as little as the other.

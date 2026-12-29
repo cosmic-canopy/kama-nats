@@ -45,6 +45,8 @@ tools/check-readme.sh; tools/check-examples.sh
 
 - The whole live matrix is 120 runs, and takes about 140 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
+- CI runs the README's programs and the examples on every server, and the two scripts take 2.15.4 unless told: after a change to either,
+  run them with `--server 2.11.17` too. What needs a newer server asks first whether it can.
 - **A fix comes with a test that fails without it**: undo the fix in a copy, and see the test fail.
 - The live tests download pinned nats-servers (`tools/nats.sh`) into `out/`, and each group starts its own on free ports.
   `tools/with-server.sh CMD` runs anything against a fresh one.

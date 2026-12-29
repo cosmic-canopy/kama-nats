@@ -14,9 +14,6 @@ and 2.15, debug and release), the README's programs and the examples.
 the credentials and on the dialer, which was not a `const fn`. On `main` it is, and the unit tests pass on the floor and on kama's
 `dev` branch (`0.9.1390+g68ad78c1`). So the next version of this package should be out before kama's is.
 
-CI on `776cf36`: Linux and all four servers passed. The macOS job never ran, as GitHub had no machine free, so the run says failure.
-What CI says of the commits after it is in its runs.
-
 ## Next, in the order their use suggests
 
 | | what | notes |
