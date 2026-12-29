@@ -9,8 +9,9 @@ and 2.15, debug and release), the README's programs and the examples.
 
 ## Before 0.1.0 is published
 
-1. **CI green.** Until its first run, nothing here had ever been built or run on Linux. Look there first:
-   <https://github.com/cosmic-canopy/kama-nats/actions>.
+1. **One CI run that is green throughout**: <https://github.com/cosmic-canopy/kama-nats/actions>. On Linux x64 every job has
+   passed, unit and live against all four servers (run 52442186443, commit 8af9037). In that run GitHub had no Mac to give
+   the macOS unit job, which had passed in the run before. Live tests that fail there say why in an annotation.
 2. The version's date in CHANGELOG.md, in place of "Unreleased".
 3. `kama publish kama.json --dry-run`, read through. It needs everything committed, and lists what would ship.
 4. Publishing itself, which only the owner decides.
