@@ -1,0 +1,70 @@
+// Files in an object store: put one, describe it, list what there is, read it a piece at a time, and get it back as a file.
+// The server needs JetStream.
+import { core::println, core::env::envOr, std::collections::DynamicArray, std::fs::TempDir, std::fs::readText, std::fs::writeText, std::io::IoError,
+         nats::Connection, nats::NatsError, nats::jetstream::JetStream,
+         nats::object::ObjectStore, nats::object::ObjectStoreConfig, nats::object::ObjectMeta, nats::object::ObjectInfo, nats::object::ObjectReader };
+
+fn Result<Unit, NatsError> run(const ref string url, const ref string dir) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+    Result<ObjectStore, NatsError> opened = ObjectStore.makeOrUpdate(js: copy js, config: ObjectStoreConfig.make(bucket: "example_files"));
+    ObjectStore files = match (give opened) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+
+    // A file of about 1 MB, which goes in eight chunks.
+    string report = "";
+    while (report.length() < 1000000) { report = report.concat(other: "All is well, and here is why. "); }
+    string from = dir.concat(other: "/report.txt");
+    Result<isize, IoError> wrote = writeText(path: from, text: report);
+    match (wrote) { case Ok(value: n): { } case Err(error: e): { return Result::Err(error: NatsError::Local(error: e)); } };
+    Result<ObjectInfo, NatsError> put = files.putFile(name: "reports/december.txt", path: from);
+    ObjectInfo stored = match (give put) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+    uint64 chunks = stored.chunks();
+    println(s: "stored in ${chunks} chunks");
+
+    // What is said of it can change without its bytes being sent again; so can its name.
+    ObjectMeta meta = stored.meta();
+    meta.setDescription(text: "how the year ended");
+    Result<Optional<ObjectInfo>, NatsError> described = files.updateMeta(name: "reports/december.txt", meta: meta);
+    match (give described) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+    Result<ObjectInfo, NatsError> linked = files.addLink(name: "reports/latest.txt", target: stored);
+    match (give linked) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<DynamicArray<ObjectInfo>, NatsError> listed = files.list();
+    DynamicArray<ObjectInfo> all = match (give listed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    foreach (const ref ObjectInfo i in all) {
+        string name = i.name();
+        uint64 size = i.size();
+        string about = i.description();
+        println(s: "${name}: ${size} bytes ${about}");
+    }
+
+    // A piece at a time, for what does not fit in memory. `None` means that it is whole, and the bytes are those that were put.
+    Result<Optional<ObjectReader>, NatsError> got = files.get(name: "reports/latest.txt");
+    Optional<ObjectReader> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    ObjectReader reader = match (give found) { case Some(value: r): give r; case None: { return Result::Err(error: NatsError::Value(detail: "the report is not there")); } };
+    isize bytes = 0;
+    while (true) {
+        Result<Optional<DynamicArray<uint8>>, NatsError> next = reader.next();
+        Optional<DynamicArray<uint8>> piece = match (give next) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<uint8> data = match (give piece) { case Some(value: x): give x; case None: { break; } };
+        bytes = bytes + data.length();
+    }
+    println(s: "read ${bytes} bytes");
+
+    // As a file, which takes its place only once it is whole.
+    string to = dir.concat(other: "/copy.txt");
+    Result<Optional<ObjectInfo>, NatsError> saved = files.getFile(name: "reports/december.txt", path: to);
+    match (give saved) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+    bool same = match (readText(path: to)) { case Ok(value: t): t == report; case Err(error: e): false; };
+    if (!same || bytes != report.length()) { return Result::Err(error: NatsError::Value(detail: "the copy is not the report")); }
+    println(s: "the copy is the report");
+    return ObjectStore::destroy(js: js, bucket: "example_files");
+}
+
+fn uint8 main() {
+    Result<TempDir, IoError> made = TempDir.make(prefix: "nats-example");
+    TempDir dir = match (give made) { case Ok(value: d): give d; case Err(error: e): { println(s: e.message()); return 1ui8; } };
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"), dir: dir.path());
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

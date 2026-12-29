@@ -1,0 +1,78 @@
+import { std::collections::ConstView, std::collections::Deque, std::digest::sha256::Sha256, nats::NatsError, nats::Headers, nats::wire::Deadline, nats::wire::digestText,
+         nats::jetstream::JetStream, nats::jetstream::PublishOptions, nats::jetstream::PendingAck, nats::jetstream::PubAck, nats::jetstream::Purge };
+export { Upload, aheadFor };
+
+// nats::wire — an object's chunks on their way into a stream: one after the other, without waiting for each, and with an
+// account of them. One that fails ends it. It is not sent again: others are behind it already, and it would come after them.
+
+// The most bytes of one object to have on their way, in either direction.
+comptime int64 MOST_BYTES = 8388608i64;
+
+// How many chunks of this size that is.
+fn int64 aheadFor(int64 chunk) {
+    int64 n = MOST_BYTES;
+    if (chunk > 0i64) { n = MOST_BYTES / chunk; }
+    if (n < 2i64) { return 2i64; }
+    if (n > 500i64) { return 500i64; }
+    return n;
+}
+
+type resource Upload {
+    JetStream js;
+    string stream;
+    string subject;
+    Headers none;
+    PublishOptions plain;
+    Deque<PendingAck> unacked;
+    int64 most;
+    Sha256 hash;
+    uint64 size = 0ui64;
+    int64 count = 0i64;
+
+    public ctor make(JetStream js, string stream, string subject, int64 chunk) {
+        this.js = give js; this.stream = give stream; this.subject = give subject;
+        this.none = Headers.empty(); this.plain = PublishOptions.make(); this.unacked = Deque.empty(); this.most = aheadFor(chunk: chunk); this.hash = Sha256.make();
+    }
+
+    public fn Result<Unit, NatsError> send(ConstView<uint8> chunk) {
+        while (cast<int64>(this.unacked.length()) >= this.most) {
+            Result<Unit, NatsError> kept = this.settle();
+            match (give kept) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        Result<PendingAck, NatsError> sent = this.js.startPublish(subject: this.subject, headers: this.none, options: this.plain, data: chunk);
+        match (give sent) { case Ok(value: p): { this.unacked.pushBack(item: give p); } case Err(error: e): { return Result::Err(error: give e); } };
+        this.hash.update(bytes: chunk);
+        this.size = this.size + cast<uint64>(chunk.length());
+        this.count = this.count + 1i64;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // `Ok` once the stream has every chunk.
+    public fn Result<Unit, NatsError> finish() {
+        while (this.unacked.length() > 0) {
+            Result<Unit, NatsError> kept = this.settle();
+            match (give kept) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        return Result::Ok(value: Unit::Unit);
+    }
+    // Take back what the stream has. A chunk that is still on its way would come after the purge, so each is waited for.
+    public fn void abort() {
+        if (this.count == 0i64) { return; }
+        Deadline until = Deadline.after(span: this.js.timeout());
+        while (this.unacked.length() > 0) {
+            match (this.unacked.popFront()) { case Some(value: p): { _ = p.wait(timeout: until.remaining()); } case None: { } };
+        }
+        Purge mine = Purge.all();
+        mine.setFilter(subject: copy this.subject);
+        _ = this.js.purgeStream(name: this.stream, what: mine);
+    }
+    fn Result<Unit, NatsError> settle() {
+        PendingAck first = match (this.unacked.popFront()) { case Some(value: p): give p; case None: { return Result::Ok(value: Unit::Unit); } };
+        Result<PubAck, NatsError> kept = first.wait(timeout: this.js.timeout());
+        return match (give kept) { case Ok(value: a): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    public const fn uint64 bytes() { return this.size; }
+    public const fn int64 chunks() { return this.count; }
+    // Of all that was sent. Once.
+    public fn string digest() { InlineArray<uint8>#(32) d = this.hash.finish(); return digestText(hash: d.view()); }
+}

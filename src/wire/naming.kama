@@ -1,0 +1,42 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::base64::encodeUrl, std::encoding::base64::decodeUrl, std::encoding::base64::DecodeError, nats::NatsError, nats::wire::plain };
+export { nameToken, checkObject, checkId, digestText, readDigest };
+
+// nats::wire — how an object store (ADR-20) writes an object's name into a subject, and its digest: in URL-safe base64 with
+// its padding, which std leaves out. Without it no other client finds the object.
+
+// A command to the server is 4,096 bytes at most, or it ends the connection; the longest here has the name once, a third
+// longer in base64, and the bucket's twice.
+comptime isize LONGEST_NAME = 2048;
+comptime string SHA256 = "SHA-256=";
+
+fn string padded(ConstView<uint8> bytes) {
+    string s = encodeUrl(bytes: bytes);
+    while (s.length() % 4 != 0) { s = s.concat(other: "="); }
+    return give s;
+}
+fn string nameToken(const ref string name) { return padded(bytes: name.bytes()); }
+
+fn Optional<NatsError> checkObject(const ref string name) {
+    if (name.length() == 0) { return Optional::Some(value: NatsError::Usage(detail: "an object must have a name")); }
+    isize n = name.length();
+    if (n > LONGEST_NAME) { return Optional::Some(value: NatsError::Usage(detail: "an object's name is ${LONGEST_NAME} bytes at most, and this one ${n}")); }
+    return Optional::None;
+}
+// An object's id comes from the server, and becomes a token of a subject.
+fn bool checkId(const ref string id) {
+    foreach (uint8 b in id) { if (!plain(b: b)) { return false; } }
+    return id.length() > 0 && id.length() <= 255;
+}
+
+fn string digestText(ConstView<uint8> hash) { return SHA256.concat(other: padded(bytes: hash)); }
+// The 32 bytes of a digest, or why it is none this client can check.
+fn Result<DynamicArray<uint8>, NatsError> readDigest(const ref string text) {
+    if (text.length() == 0) { return Result::Err(error: NatsError::Value(detail: "the object has no digest to check it by")); }
+    if (!text.startsWithIgnoringAsciiCase(prefix: SHA256)) { return Result::Err(error: NatsError::Value(detail: "the object's digest is not SHA-256: ".concat(other: text))); }
+    isize end = text.length();
+    while (end > SHA256.length() && text[end - 1] == 61ui8) { end = end - 1; }
+    Result<DynamicArray<uint8>, DecodeError> r = decodeUrl(text: text.substring(start: SHA256.length(), end: end));
+    DynamicArray<uint8> hash = match (give r) { case Ok(value: b): give b; case Err(error: e): DynamicArray.empty(); };
+    if (hash.length() != 32) { return Result::Err(error: NatsError::Value(detail: "the object's digest does not read: ".concat(other: text))); }
+    return Result::Ok(value: give hash);
+}

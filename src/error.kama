@@ -36,6 +36,9 @@ type enum NatsError implements Error, Sendable {
     Ended,
     // The socket failed.
     Io(IoError error),
+    // What was to be stored could not be read, or what was fetched could not be written: the application's own file or
+    // reader failed, not the connection.
+    Local(IoError error),
     // The server sent bytes that are not the NATS protocol.
     Protocol(string detail),
     // The server refused something, with -ERR.
@@ -65,6 +68,7 @@ type enum NatsError implements Error, Sendable {
             case Closed: "the connection is closed";
             case Ended: "the subscription has ended";
             case Io(error: e): ioMessage(e: e);
+            case Local(error: e): e.message();
             case Protocol(detail: d): "the server broke the protocol: ".concat(other: d);
             case Server(error: e): e.message();
             case Connect(error: e): e.message();

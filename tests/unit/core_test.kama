@@ -1,7 +1,7 @@
 import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Deque, std::concurrent::Channel, std::concurrent::Receiver, std::concurrent::RecvError, std::time::Duration,
          nats::NatsError, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::ServerError, nats::Event, nats::EventKind, nats::Status, nats::encodeHeaders,
          nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Taken, nats::wire::Reader, nats::wire::Frame, nats::wire::keepPublishes, nats::wire::Deadline, check, same, why, textOf, words };
-export { coreTests };
+export { coreTests, infoOf };
 
 fn ServerInfo infoOf(string json) {
     Reader r = Reader.make(largest: 10i64);

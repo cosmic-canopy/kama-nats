@@ -1,0 +1,559 @@
+import { std::collections::ConstView, std::collections::View, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+         std::digest::sha256::Sha256, std::encoding::base64::encodeUrl, std::fs::readText, std::fs::writeText, std::fs::readDir, std::io::IoError, std::io::Reader,
+         std::time::Duration, std::time::Instant, std::time::Timestamp, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::NatsError, nats::Headers, nats::Events, nats::EventKind, nats::Config,
+         nats::jetstream::JetStream, nats::jetstream::Storage, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::PublishOptions, nats::jetstream::StoredMessage,
+         nats::object::ObjectStore, nats::object::ObjectStoreConfig, nats::object::ObjectStoreStatus, nats::object::ObjectMeta, nats::object::ObjectInfo, nats::object::ObjectReader,
+         nats::object::ObjectWatcher, nats::object::ObjectChange,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, awaitEvent, must, JS_CONFIG };
+export { objectTests };
+
+fn int32 objectTests() {
+    int32 failed = 0;
+    {
+        Server server = Server.start(config: JS_CONFIG);
+        Connection conn = connectTo(url: server.url());
+        JetStream js = JetStream.of(client: conn.client());
+        failed = failed + stores(js: js);
+        failed = failed + contents(js: js);
+        failed = failed + files(js: js, dir: server.home());
+        failed = failed + described(js: js);
+        failed = failed + links(js: js);
+        failed = failed + removed(js: js);
+        failed = failed + watching(js: js);
+        failed = failed + fromOthers(js: js);
+        failed = failed + limits(js: js);
+        failed = failed + mirrored(js: js);
+        failed = failed + together(js: js);
+    }
+    failed = failed + inDomain();
+    failed = failed + readThroughRestart();
+    failed = failed + putThroughRestart();
+    return failed;
+}
+
+fn ObjectStoreConfig inMemory(string name) { ObjectStoreConfig c = ObjectStoreConfig.make(bucket: give name); c.setStorage(storage: Storage::Memory); return give c; }
+fn ObjectStore storeOf(ref JetStream js, string name) { return must(r: ObjectStore.make(js: copy js, config: inMemory(name: give name)), what: "a store"); }
+fn string textIn(ref ObjectStore s, const ref string name) {
+    return match (s.getText(name: name)) { case Ok(value: o): match (o) { case Some(value: t): copy t; case None: "-"; }; case Err(error: e): "! ".concat(other: e.message()); };
+}
+fn string wrong<T>(Result<T, NatsError> r) { return match (r) { case Ok(value: x): "ok"; case Err(error: e): e.message(); }; }
+fn int32 codeOf<T>(Result<T, NatsError> r) { return match (r) { case Ok(value: x): -1; case Err(error: e): e.apiCode(); }; }
+fn bool isUsage<T>(Result<T, NatsError> r) { return match (r) { case Ok(value: x): false; case Err(error: e): match (e) { case Usage(detail: d): true; case _: false; }; }; }
+fn ObjectInfo infoOf(ref ObjectStore s, const ref string name) {
+    Optional<ObjectInfo> o = must(r: s.lastInfo(name: name), what: "lastInfo");
+    return match (give o) { case Some(value: i): give i; case None: { panic(msg: "no object ".concat(other: name)); } };
+}
+fn bool isThere(ref ObjectStore s, const ref string name) { return match (must(r: s.info(name: name), what: "info")) { case Some(value: i): true; case None: false; }; }
+fn bool isNone<T>(const ref Optional<T> o) { return match (o) { case Some(value: x): false; case None: true; }; }
+fn bool leads(const ref ObjectInfo i, const ref string bucket, const ref string name) { return match (i.link()) { case Some(value: l): l.bucket() == bucket && l.name() == name; case None: false; }; }
+fn uint64 messages(ref ObjectStore s) { return must(r: s.status(), what: "status").stream().state().messages; }
+fn DynamicArray<uint8> pattern(isize n) {
+    DynamicArray<uint8> all = DynamicArray.empty();
+    uint32 x = 1ui32;
+    isize i = 0;
+    while (i < n) { x = (x * 75ui32 + 74ui32) % 65537ui32; all.add(item: truncate<uint8>(x)); i = i + 1; }
+    return give all;
+}
+fn bool equal(ConstView<uint8> a, ConstView<uint8> b) {
+    if (a.length() != b.length()) { return false; }
+    isize i = 0;
+    while (i < a.length()) { if (a[i] != b[i]) { return false; } i = i + 1; }
+    return true;
+}
+
+fn int32 stores(ref JetStream js) {
+    int32 failed = 0;
+    failed = failed + check(ok: codeOf::<ObjectStore>(r: ObjectStore.open(js: copy js, bucket: "none")) == 10059, what: "a store that is not there");
+    failed = failed + check(ok: codeOf::<ObjectStore>(r: ObjectStore.make(js: copy js, config: inMemory(name: "a.b"))) == 0, what: "a store's name with a dot");
+    ObjectStoreConfig config = inMemory(name: "one");
+    config.setDescription(text: "files");
+    config.setTtl(ttl: secs(n: 60i64));
+    config.setMetadata(name: "team", value: "a");
+    ObjectStore s = must(r: ObjectStore.make(js: copy js, config: copy config), what: "a store");
+    ObjectStore again = must(r: ObjectStore.make(js: copy js, config: copy config), what: "a store again");
+    ObjectStoreStatus now = must(r: s.status(), what: "status");
+    failed = failed + check(ok: now.bucket() == "one" && now.description() == "files" && now.ttl().asSecs() == 60i64 && now.bytes() == 0ui64 && !now.isSealed() && !now.isCompressed(), what: "a store's status");
+    failed = failed + same(got: now.stream().name(), want: "OBJ_one", what: "a store's stream");
+    config.setCompressed(on: true);
+    failed = failed + check(ok: codeOf::<ObjectStore>(r: ObjectStore.make(js: copy js, config: copy config)) == 10058, what: "a store's name in use");
+    ObjectStore changed = must(r: ObjectStore.makeOrUpdate(js: copy js, config: give config), what: "makeOrUpdate");
+    failed = failed + check(ok: must(r: changed.status(), what: "status").isCompressed(), what: "a store is changed");
+    ObjectStore two = storeOf(js: js, name: "two");
+    DynamicArray<string> names = must::<DynamicArray<string>>(r: ObjectStore::names(js: js), what: "names");
+    failed = failed + check(ok: names.length() == 2 && names.contains(item: "one") && names.contains(item: "two"), what: "the names of the stores");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "one"), what: "destroy");
+    u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "two"), what: "destroy");
+    failed = failed + check(ok: codeOf::<ObjectStore>(r: ObjectStore.open(js: copy js, bucket: "one")) == 10059, what: "a store that was destroyed");
+    return failed;
+}
+
+fn int32 contents(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "c");
+    // Around the size of a chunk, and many.
+    DynamicArray<uint8> all = pattern(n: 5000003);
+    foreach (string size in "0 1 131071 131072 131073 262144 5000003".split(separator: " ")) {
+        isize n = 0;
+        foreach (uint8 b in size) { n = n * 10 + cast<isize>(b - 48ui8); }
+        ObjectInfo put = must(r: s.putBytes(name: "big", data: all.slice(from: 0, count: n)), what: "putBytes");
+        uint64 chunks = cast<uint64>((n + 131071) / 131072);
+        Optional<DynamicArray<uint8>> back = must(r: s.getBytes(name: "big"), what: "getBytes");
+        bool whole = match (back) { case Some(value: x): equal(a: x.view(), b: all.slice(from: 0, count: n)); case None: false; };
+        failed = failed + check(ok: whole && put.size() == cast<uint64>(n) && put.chunks() == chunks, what: "an object of ${size} bytes");
+        ObjectInfo i = infoOf(s: s, name: "big");
+        failed = failed + check(ok: i.size() == cast<uint64>(n) && i.chunks() == chunks && i.digest() == digestOf(data: all.slice(from: 0, count: n)) && i.bucket() == "c" && i.id() == put.id() && i.chunkSize() == 131072i64, what: "what is known of an object of ${size} bytes");
+        uint64 m = messages(s: s);
+        failed = failed + check(ok: m == chunks + 1ui64, what: "nothing is left of the one before: ${m} messages for ${size} bytes");
+    }
+    foreach (string name in "a|a b|/tmp/x.y/z|*|>|$JS.API|ü ñ 漢字|.|a..b| ".split(separator: "|")) {
+        _ = must(r: s.putText(name: name, text: "of ".concat(other: name)), what: "putText");
+        failed = failed + same(got: textIn(s: s, name: name), want: "of ".concat(other: name), what: "an object's name");
+    }
+    failed = failed + check(ok: isUsage::<ObjectInfo>(r: s.putText(name: "", text: "x")) && isUsage::<Optional<string>>(r: s.getText(name: "")), what: "an object without a name");
+    failed = failed + same(got: textIn(s: s, name: "none"), want: "-", what: "an object that is not there");
+    // As long as a name may be: it must reach the server and come back, in each request that has it.
+    string wide = "";
+    while (wide.length() < 2048) { wide = wide.concat(other: "0123456789abcdef"); }
+    _ = must(r: s.putText(name: wide, text: "w"), what: "a long name");
+    failed = failed + same(got: textIn(s: s, name: wide), want: "w", what: "the longest name");
+    failed = failed + check(ok: must::<bool>(r: s.remove(name: wide), what: "remove"), what: "the longest name is deleted");
+
+    // As a reader, by odd sizes.
+    _ = must(r: s.putBytes(name: "big", data: all.slice(from: 0, count: 300000)), what: "putBytes");
+    ObjectReader r = readerOf(s: s, name: "big");
+    DynamicArray<uint8> some = DynamicArray.empty();
+    InlineArray<uint8>#(7001) into = [0; 7001];
+    while (true) {
+        isize n = match (r.read(into: into.viewMut())) { case Ok(value: x): x; case Err(error: e): { panic(msg: "read"); } };
+        if (n == 0) { break; }
+        some.addAll(items: into.view().slice(from: 0, count: n));
+    }
+    failed = failed + check(ok: equal(a: some.view(), b: all.slice(from: 0, count: 300000)) && isNone::<NatsError>(o: r.error()), what: "an object as a reader");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "c"), what: "destroy");
+    return failed;
+}
+fn ObjectReader readerOf(ref ObjectStore s, const ref string name) {
+    Optional<ObjectReader> o = must(r: s.get(name: name), what: "get");
+    return match (give o) { case Some(value: x): give x; case None: { panic(msg: "no object to read"); } };
+}
+fn string digestOf(ConstView<uint8> data) {
+    Sha256 h = Sha256.make();
+    h.update(bytes: data);
+    InlineArray<uint8>#(32) d = h.finish();
+    return "SHA-256=".concat(other: encodeUrl(bytes: d.view())).concat(other: "=");
+}
+
+fn int32 files(ref JetStream js, const ref string dir) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "f");
+    string from = dir.concat(other: "/from");
+    string to = dir.concat(other: "/to");
+    _ = writeText(path: from, text: "what the file has");
+    ObjectInfo i = must(r: s.putFile(name: "file", path: from), what: "putFile");
+    failed = failed + same(got: textIn(s: s, name: "file"), want: "what the file has", what: "a file is put");
+    _ = writeText(path: to, text: "something longer that was there before, and goes");
+    Optional<ObjectInfo> o = must(r: s.getFile(name: "file", path: to), what: "getFile");
+    failed = failed + check(ok: match (o) { case Some(value: x): x.id() == i.id(); case None: false; }, what: "getFile tells what it got");
+    failed = failed + same(got: fileText(path: to), want: "what the file has", what: "a file is got in place of another");
+    failed = failed + check(ok: match (must(r: s.getFile(name: "none", path: to), what: "getFile")) { case Some(value: x): false; case None: true; }, what: "no object, no file");
+    failed = failed + check(ok: isLocal(r: s.putFile(name: "file", path: dir.concat(other: "/none"))) , what: "a file that is not there");
+    failed = failed + check(ok: match (s.getFile(name: "file", path: dir.concat(other: "/no/such/place"))) { case Ok(value: x): false; case Err(error: e): match (e) { case Local(error: w): true; case _: false; }; }, what: "a place that is not there");
+
+    // Bytes that are not those that were put: the file that was there stays, and nothing is left beside it.
+    string id = i.id();
+    describe(js: js, bucket: "f", name: "bad", json: "{\"name\":\"bad\",\"bucket\":\"f\",\"nuid\":\"${id}\",\"size\":17,\"chunks\":1,\"digest\":\"SHA-256=IdgP4UYMGt47rgecOqFoLrd24AXukHf5-SVzqQ5Psg8=\"}");
+    failed = failed + check(ok: wrong::<Optional<ObjectInfo>>(r: s.getFile(name: "bad", path: to)).contains(substring: "not those that were put"), what: "a digest that is not the bytes'");
+    failed = failed + check(ok: textIn(s: s, name: "bad").contains(substring: "not those that were put"), what: "a digest that is not the text's");
+    failed = failed + same(got: fileText(path: to), want: "what the file has", what: "the file is as it was");
+    failed = failed + check(ok: parts(dir: dir) == 0, what: "nothing is left beside it");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "f"), what: "destroy");
+    return failed;
+}
+fn string fileText(const ref string path) { return match (readText(path: path)) { case Ok(value: t): copy t; case Err(error: e): "! ".concat(other: e.message()); }; }
+fn bool isLocal(Result<ObjectInfo, NatsError> r) { return match (r) { case Ok(value: x): false; case Err(error: e): match (e) { case Local(error: w): true; case _: false; }; }; }
+fn int32 parts(const ref string dir) {
+    int32 n = 0;
+    Result<DynamicArray<string>, IoError> r = readDir(path: dir);
+    match (r) { case Ok(value: all): { foreach (const ref string name in all) { if (name.endsWith(suffix: ".part")) { n = n + 1; } } } case Err(error: e): { n = -1; } };
+    return n;
+}
+// Metadata as somebody else publishes it.
+fn void describe(ref JetStream js, const ref string bucket, const ref string name, const ref string json) {
+    Headers h = Headers.empty();
+    _ = h.add(name: "Nats-Rollup", value: "sub");
+    PublishOptions none = PublishOptions.make();
+    string token = encodeUrl(bytes: name.bytes());
+    while (token.length() % 4 != 0) { token = token.concat(other: "="); }
+    _ = must(r: js.publishWith(subject: "$O.${bucket}.M.${token}", headers: h, options: none, data: json.bytes()), what: "metadata");
+}
+
+fn int32 described(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "d");
+    ObjectMeta m = ObjectMeta.make(name: "a");
+    m.setDescription(text: "first");
+    m.setMetadata(name: "k", value: "v");
+    Headers h = Headers.empty();
+    _ = h.add(name: "Content-Type", value: "text/plain"); _ = h.add(name: "X", value: "1"); _ = h.add(name: "X", value: "2");
+    m.setHeaders(headers: h);
+    _ = m.setChunkSize(bytes: 4);
+    string text1 = "0123456789";
+    TextReader from = TextReader.make(text: copy text1);
+    ObjectInfo i = must(r: s.put(meta: m, from: from), what: "put");
+    ObjectInfo seen = infoOf(s: s, name: "a");
+    failed = failed + check(ok: seen.description() == "first" && seen.metadata().length() == 1 && seen.headers().getAll(name: "X").length() == 2 && seen.chunks() == 3ui64 && seen.chunkSize() == 4i64 && !isNone::<Timestamp>(o: seen.modified()), what: "what was said of an object");
+    failed = failed + same(got: textIn(s: s, name: "a"), want: copy text1, what: "an object of small chunks");
+
+    ObjectMeta next = seen.meta();
+    next.setDescription(text: "second");
+    ObjectInfo changed = there(o: must(r: s.updateMeta(name: "a", meta: next), what: "updateMeta"));
+    seen = infoOf(s: s, name: "a");
+    failed = failed + check(ok: changed.description() == "second" && seen.description() == "second" && seen.metadata().length() == 1 && seen.id() == i.id() && seen.digest() == i.digest() && seen.chunkSize() == 4i64, what: "an object is described anew");
+    failed = failed + same(got: textIn(s: s, name: "a"), want: copy text1, what: "and has its bytes");
+    // Another name.
+    next.setName(name: "b");
+    _ = there(o: must(r: s.updateMeta(name: "a", meta: next), what: "rename"));
+    uint64 left = messages(s: s);
+    failed = failed + check(ok: textIn(s: s, name: "b") == text1 && !isThere(s: s, name: "a") && left == 4ui64, what: "an object has another name, and the old one leaves nothing: ${left}");
+    _ = must(r: s.putText(name: "c", text: "c"), what: "put");
+    ObjectMeta taken = ObjectMeta.make(name: "c");
+    failed = failed + check(ok: isUsage::<Optional<ObjectInfo>>(r: s.updateMeta(name: "b", meta: taken)) && textIn(s: s, name: "c") == "c" && textIn(s: s, name: "b") == text1, what: "a name that is taken");
+    failed = failed + check(ok: must::<bool>(r: s.remove(name: "c"), what: "remove"), what: "c is deleted");
+    _ = there(o: must(r: s.updateMeta(name: "b", meta: taken), what: "rename"));
+    failed = failed + check(ok: textIn(s: s, name: "c") == text1 && !isThere(s: s, name: "b"), what: "the name of a deleted object");
+    failed = failed + check(ok: match (must(r: s.updateMeta(name: "none", meta: taken), what: "updateMeta")) { case Some(value: x): false; case None: true; }, what: "nothing to describe");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "d"), what: "destroy");
+    return failed;
+}
+fn ObjectInfo there(Optional<ObjectInfo> o) { return match (give o) { case Some(value: i): give i; case None: { panic(msg: "no object"); } }; }
+type resource TextReader implements Reader {
+    string text;
+    isize at = 0;
+    ctor make(string text) { this.text = give text; }
+    friend described[make];
+    friend limits[make];
+    public fn Result<isize, IoError> read(View<uint8> into) {
+        isize n = 0;
+        while (n < 3 && n < into.length() && this.at < this.text.length()) { into[n] = this.text[this.at]; n = n + 1; this.at = this.at + 1; }
+        return Result::Ok(value: n);
+    }
+}
+
+fn int32 links(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "l");
+    ObjectStore t = storeOf(js: js, name: "m");
+    ObjectInfo a = must(r: s.putText(name: "a", text: "A"), what: "put");
+    ObjectInfo b = must(r: t.putText(name: "b", text: "B"), what: "put");
+    _ = must(r: s.addLink(name: "to a", target: a), what: "addLink");
+    _ = must(r: s.addLink(name: "to b", target: b), what: "addLink");
+    failed = failed + same(got: textIn(s: s, name: "to a").concat(other: textIn(s: s, name: "to b")), want: "AB", what: "a link leads to its object, in another bucket too");
+    ObjectInfo link = infoOf(s: s, name: "to b");
+    failed = failed + check(ok: leads(i: link, bucket: "m", name: "b") && link.size() == 0ui64, what: "a link says where it leads");
+    failed = failed + check(ok: isUsage::<ObjectInfo>(r: s.addLink(name: "c", target: link)), what: "a link to a link");
+    failed = failed + check(ok: isUsage::<ObjectInfo>(r: s.addLink(name: "a", target: b)) && textIn(s: s, name: "a") == "A", what: "a link in place of an object");
+    _ = must(r: s.addLink(name: "to a", target: b), what: "addLink");
+    failed = failed + same(got: textIn(s: s, name: "to a"), want: "B", what: "a link in place of a link");
+    _ = must(r: s.addBucketLink(name: "all", bucket: "m"), what: "addBucketLink");
+    failed = failed + check(ok: isUsage::<Optional<string>>(r: s.getText(name: "all")) && leads(i: infoOf(s: s, name: "all"), bucket: "m", name: ""), what: "a link to a bucket");
+    _ = must(r: t.putText(name: "b", text: "B2"), what: "put");
+    failed = failed + same(got: textIn(s: s, name: "to b"), want: "B2", what: "a link leads to the object as it is");
+    failed = failed + check(ok: must::<bool>(r: s.remove(name: "to b"), what: "remove") && textIn(s: t, name: "b") == "B2", what: "a link is deleted, and not its object");
+    ObjectInfo gone = infoOf(s: s, name: "to b");
+    failed = failed + check(ok: isUsage::<ObjectInfo>(r: s.addLink(name: "x", target: gone)), what: "a link to what was deleted");
+    // Round and round: an object that a link leads to becomes a link itself.
+    ObjectInfo p = must(r: s.putText(name: "p", text: "P"), what: "put");
+    ObjectInfo q = must(r: s.putText(name: "q", text: "Q"), what: "put");
+    failed = failed + check(ok: must::<bool>(r: s.remove(name: "p"), what: "remove") && must::<bool>(r: s.remove(name: "q"), what: "remove"), what: "both are deleted");
+    _ = must(r: s.addLink(name: "p", target: q), what: "a link in place of a deleted object");
+    failed = failed + same(got: textIn(s: s, name: "p"), want: "-", what: "a link that leads nowhere");
+    _ = must(r: s.addLink(name: "q", target: p), what: "addLink");
+    failed = failed + check(ok: isUsage::<Optional<string>>(r: s.getText(name: "p")), what: "links that lead to one another");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "l"), what: "destroy");
+    u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "m"), what: "destroy");
+    return failed;
+}
+
+fn int32 removed(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "r");
+    ObjectInfo a = must(r: s.putText(name: "a", text: "A"), what: "put");
+    failed = failed + check(ok: must::<bool>(r: s.remove(name: "a"), what: "remove"), what: "an object is deleted");
+    ObjectInfo last = infoOf(s: s, name: "a");
+    failed = failed + check(ok: !isThere(s: s, name: "a") && textIn(s: s, name: "a") == "-" && last.isDeleted() && last.size() == 0ui64 && last.digest() == "" && last.id() == a.id(), what: "what is left of it");
+    uint64 m = messages(s: s);
+    failed = failed + check(ok: m == 1ui64 && !must::<bool>(r: s.remove(name: "a"), what: "remove") && !must::<bool>(r: s.remove(name: "none"), what: "remove"), what: "nothing more to delete: ${m}");
+    _ = must(r: s.putText(name: "a", text: "A2"), what: "put");
+    failed = failed + check(ok: textIn(s: s, name: "a") == "A2" && messages(s: s) == 2ui64, what: "it is put again");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "r"), what: "destroy");
+    return failed;
+}
+
+// Changes until all that was there is told, or `most` of them: "name=size" each, and "." for the first.
+fn string changesIn(ref ObjectWatcher w, int32 most) {
+    string all = "";
+    int32 n = 0;
+    while (n < most) {
+        Optional<ObjectChange> o = must(r: w.next(timeout: Optional::Some(value: secs(n: 5i64))), what: "watch");
+        ObjectChange c = match (give o) { case Some(value: x): give x; case None: { return all.concat(other: "(none)"); } };
+        match (give c) {
+            case Object(info: i): {
+                string of = i.name();
+                uint64 size = i.size();
+                string t = "${of}=${size} ";
+                if (i.isDeleted()) { t = "${of} DEL "; }
+                all = all.concat(other: t);
+            }
+            case UpToDate: { return all.concat(other: "."); }
+        };
+        n = n + 1;
+    }
+    return give all;
+}
+fn string listed(ref ObjectStore s) {
+    DynamicArray<ObjectInfo> l = must::<DynamicArray<ObjectInfo>>(r: s.list(), what: "list");
+    string all = "";
+    foreach (const ref ObjectInfo i in l) { all = all.concat(other: i.name()).concat(other: " "); }
+    return give all;
+}
+fn int32 watching(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "w");
+    failed = failed + same(got: listed(s: s), want: "", what: "nothing to list");
+    ObjectWatcher w = must(r: s.watch(updatesOnly: false), what: "watch");
+    failed = failed + same(got: changesIn(w: w, most: 1), want: ".", what: "nothing yet");
+    _ = must(r: s.putText(name: "a", text: "1"), what: "put");
+    _ = must(r: s.putText(name: "b", text: "22"), what: "put");
+    _ = must(r: s.putText(name: "a", text: "333"), what: "put");
+    failed = failed + check(ok: must::<bool>(r: s.remove(name: "b"), what: "remove"), what: "b is deleted");
+    failed = failed + same(got: changesIn(w: w, most: 4), want: "a=1 b=2 a=3 b DEL ", what: "a watch sees each change");
+    // What nobody can read ends nothing.
+    describe(js: js, bucket: "w", name: "bad", json: "{");
+    describe(js: js, bucket: "w", name: "worse", json: "{\"name\":\"worse\",\"nuid\":\"a.>\"}");
+    _ = must(r: s.putText(name: "c", text: "c"), what: "put");
+    failed = failed + same(got: changesIn(w: w, most: 1), want: "c=1 ", what: "metadata that does not read is passed over");
+    ObjectWatcher late = must(r: s.watch(updatesOnly: false), what: "watch");
+    failed = failed + same(got: changesIn(w: late, most: 9), want: "a=3 b DEL c=1 .", what: "a watch that begins late");
+    ObjectWatcher fresh = must(r: s.watch(updatesOnly: true), what: "watch");
+    _ = must(r: s.putText(name: "d", text: "4444"), what: "put");
+    failed = failed + same(got: changesIn(w: fresh, most: 1), want: "d=4 ", what: "a watch of what is new");
+    failed = failed + same(got: listed(s: s), want: "a c d ", what: "the objects there are");
+    failed = failed + check(ok: codeOf::<Optional<string>>(r: s.getText(name: "worse")) == 0, what: "an id that would be another subject");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "w"), what: "destroy");
+    return failed;
+}
+
+// An object as nats.go 1.56 writes it, with a field that this client does not know.
+fn int32 fromOthers(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "go");
+    _ = must(r: js.publishText(subject: "$O.go.C.GoNuid0000000000000001", text: "hello"), what: "chunk");
+    _ = must(r: js.publishText(subject: "$O.go.C.GoNuid0000000000000001", text: " go"), what: "chunk");
+    string digest = digestOf(data: "hello go".bytes());
+    describe(js: js, bucket: "go", name: "from go", json: "{\"name\":\"from go\",\"description\":\"d\",\"headers\":{\"X\":[\"1\",\"2\"]},\"metadata\":{\"k\":\"v\"},\"options\":{\"max_chunk_size\":5,\"later\":[1]},\"bucket\":\"go\",\"nuid\":\"GoNuid0000000000000001\",\"size\":8,\"mtime\":\"0001-01-01T00:00:00Z\",\"chunks\":2,\"digest\":\"${digest}\",\"new\":{\"a\":1}}");
+    failed = failed + same(got: textIn(s: s, name: "from go"), want: "hello go", what: "an object of another client");
+    ObjectInfo i = infoOf(s: s, name: "from go");
+    failed = failed + check(ok: i.headers().getAll(name: "X").length() == 2 && i.description() == "d" && i.chunkSize() == 5i64, what: "what it said of it");
+    ObjectMeta m = i.meta();
+    m.setDescription(text: "e");
+    string json = there(o: must(r: s.updateMeta(name: "from go", meta: m), what: "updateMeta")).json();
+    failed = failed + check(ok: json.contains(substring: "\"new\":{\"a\":1}") && json.contains(substring: "\"later\":[1]") && json.contains(substring: "\"description\":\"e\""), what: "what this client does not know is kept: ".concat(other: json));
+    // And what this one writes.
+    ObjectInfo ours = must(r: s.putText(name: "x", text: "hello go"), what: "put");
+    StoredMessage raw = must(r: js.getLastMessage(stream: "OBJ_go", subject: "$O.go.M.eA=="), what: "the metadata");
+    string id = ours.id();
+    failed = failed + same(got: must(r: raw.text(), what: "text"), want: "{\"name\":\"x\",\"options\":{\"max_chunk_size\":131072},\"bucket\":\"go\",\"nuid\":\"${id}\",\"size\":8,\"chunks\":1,\"digest\":\"${digest}\"}", what: "metadata as other clients read it");
+    failed = failed + check(ok: match (raw.header(name: "Nats-Rollup")) { case Some(value: v): v == "sub"; case None: false; }, what: "it takes the place of what was there");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "go"), what: "destroy");
+    return failed;
+}
+
+fn int32 limits(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStoreConfig small = inMemory(name: "s");
+    small.setMaxBytes(bytes: 20000i64);
+    ObjectStore s = must(r: ObjectStore.make(js: copy js, config: give small), what: "a store");
+    _ = must(r: s.putText(name: "a", text: "A"), what: "put");
+    ObjectMeta m = ObjectMeta.make(name: "a");
+    _ = m.setChunkSize(bytes: 1000);
+    string long1 = "";
+    while (long1.length() < 60000) { long1 = long1.concat(other: "0123456789"); }
+    TextReader from = TextReader.make(text: give long1);
+    int32 code = codeOf::<ObjectInfo>(r: s.put(meta: m, from: from));
+    uint64 left = messages(s: s);
+    failed = failed + check(ok: code == 10077 && textIn(s: s, name: "a") == "A" && left == 2ui64, what: "a store that is full: ${code}, and ${left} messages");
+    Unit u = must(r: s.seal(), what: "seal");
+    failed = failed + check(ok: must(r: s.status(), what: "status").isSealed() && textIn(s: s, name: "a") == "A", what: "a sealed store is read");
+    code = codeOf::<ObjectInfo>(r: s.putText(name: "a", text: "B"));
+    failed = failed + check(ok: code > 0 && codeOf::<bool>(r: s.remove(name: "a")) > 0 && textIn(s: s, name: "a") == "A", what: "and not written: ${code}");
+    u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "s"), what: "destroy");
+
+    ObjectStoreConfig brief = inMemory(name: "t");
+    brief.setTtl(ttl: secs(n: 1i64));
+    ObjectStore t = must(r: ObjectStore.make(js: copy js, config: give brief), what: "a store");
+    _ = must(r: t.putText(name: "a", text: "A"), what: "put");
+    Instant begun = monotonicNow();
+    while (isThere(s: t, name: "a") && begun.elapsed().asSecs() < 10i64) { sleep(d: ms(n: 50i64)); }
+    failed = failed + check(ok: !isThere(s: t, name: "a") && messages(s: t) == 0ui64, what: "an object goes by age");
+    u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "t"), what: "destroy");
+    return failed;
+}
+
+// A store that is another's mirror, under its own name.
+fn int32 mirrored(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "near");
+    StreamConfig c = StreamConfig.make(name: "OBJ_far");
+    c.setStorage(storage: Storage::Memory);
+    c.setAllowRollup(on: true);
+    c.setField(name: "mirror", json: "{\"name\":\"OBJ_near\",\"subject_transforms\":[{\"src\":\"$O.near.>\",\"dest\":\"$O.far.>\"}]}");
+    _ = must(r: js.createStream(config: c), what: "a mirror");
+    _ = must(r: s.putText(name: "a", text: "abc"), what: "put");
+    ObjectStore far = must(r: ObjectStore.open(js: copy js, bucket: "far"), what: "open");
+    Instant begun = monotonicNow();
+    while (textIn(s: far, name: "a") != "abc" && begun.elapsed().asSecs() < 10i64) { sleep(d: ms(n: 20i64)); }
+    failed = failed + same(got: textIn(s: far, name: "a").concat(other: ", ").concat(other: listed(s: far)), want: "abc, a ", what: "a mirror is read");
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "far"), what: "destroy");
+    u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "near"), what: "destroy");
+    return failed;
+}
+
+fn void putMany(ObjectStore s, string text, int32 times) {
+    int32 i = 0;
+    while (i < times) {
+        match (s.putText(name: "x", text: text)) { case Ok(value: o): { } case Err(error: e): { string w = e.message(); panic(msg: "put: ${w}"); } };
+        i = i + 1;
+    }
+}
+// Several isolates put one name, and it is always one of theirs, whole, with nothing left of the others.
+fn int32 together(ref JetStream js) {
+    int32 failed = 0;
+    ObjectStore s = storeOf(js: js, name: "x");
+    DynamicArray<Isolate> all = DynamicArray.empty();
+    foreach (string t in "one two three four".split(separator: " ")) { Isolate i = spawn putMany(s: copy s, text: copy t, times: 25); all.add(item: give i); }
+    all.clear();
+    string end = textIn(s: s, name: "x");
+    uint64 left = messages(s: s);
+    failed = failed + check(ok: (end == "one" || end == "two" || end == "three" || end == "four") && left == 2ui64, what: "4 isolates put one name: ".concat(other: end).concat(other: ", and ${left} messages"));
+    Unit u = must::<Unit>(r: ObjectStore::destroy(js: js, bucket: "x"), what: "destroy");
+    return failed;
+}
+
+// In a JetStream domain, whose API does not carry an object's subjects.
+fn int32 inDomain() {
+    int32 failed = 0;
+    Server server = Server.start(config: "jetstream: { max_mem: 64M, max_file: 64M, domain: hub }");
+    Connection conn = connectTo(url: server.url());
+    JetStream js = must(r: JetStream.inDomain(client: conn.client(), domain: "hub"), what: "inDomain");
+    ObjectStore s = storeOf(js: js, name: "d");
+    _ = must(r: s.putText(name: "a", text: "A"), what: "put in a domain");
+    failed = failed + same(got: textIn(s: s, name: "a").concat(other: ", ").concat(other: listed(s: s)), want: "A, a ", what: "get in a domain");
+    failed = failed + check(ok: must::<bool>(r: s.remove(name: "a"), what: "remove in a domain") && messages(s: s) == 1ui64, what: "remove in a domain");
+    return failed;
+}
+
+fn Config restless(const ref string url) {
+    Config config = configFor(url: url);
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    return give config;
+}
+// The server is killed while an object is read, and the rest of it comes after.
+fn int32 readThroughRestart() {
+    int32 failed = 0;
+    Server server = Server.start(config: JS_CONFIG);
+    Connection conn = connectWith(config: restless(url: server.url()), what: "readThroughRestart");
+    Client client = conn.client();
+    Events events = client.events();
+    ObjectStore s = must(r: ObjectStore.make(js: JetStream.of(client: copy client), config: ObjectStoreConfig.make(bucket: "r")), what: "a store");
+    DynamicArray<uint8> all = pattern(n: 20000000);
+    _ = must(r: s.putBytes(name: "a", data: all.view()), what: "putBytes");
+    ObjectReader r = readerOf(s: s, name: "a");
+    DynamicArray<uint8> back = DynamicArray.empty();
+    int32 n = 0;
+    string end = "";
+    while (end == "") {
+        Result<Optional<DynamicArray<uint8>>, NatsError> one = r.next();
+        match (one) {
+            case Ok(value: o): { match (o) { case Some(value: chunk): { back.addAll(items: chunk.view()); } case None: { end = "whole"; } }; }
+            case Err(error: e): { end = e.message(); }
+        };
+        n = n + 1;
+        if (n == 3) {
+            server.kill();
+            string down = awaitEvent(events: events, kind: EventKind::Disconnected);
+            server.launch();
+            string up = awaitEvent(events: events, kind: EventKind::Reconnected);
+        }
+    }
+    isize got = back.length();
+    failed = failed + check(ok: end == "whole" && equal(a: back.view(), b: all.view()), what: "an object read through a restart: ${got} bytes, ".concat(other: end));
+    conn.close();
+    return failed;
+}
+
+// Gives some of its bytes, lets the test do what it will, and goes on.
+type resource Halting implements Reader {
+    DynamicArray<uint8> all;
+    isize at = 0;
+    Sender<int32> reached;
+    Receiver<int32> go;
+    ctor make(DynamicArray<uint8> all, Sender<int32> reached, Receiver<int32> go) { this.all = give all; this.reached = give reached; this.go = give go; }
+    friend putHalting[make];
+    public fn Result<isize, IoError> read(View<uint8> into) {
+        isize half = this.all.length() / 2;
+        if (this.at == half) { _ = this.reached.send(item: 1); _ = this.go.recv(); }
+        isize n = this.all.length() - this.at;
+        if (this.at < half) { n = half - this.at; }
+        if (n > into.length()) { n = into.length(); }
+        into.slice(from: 0, count: n).copyFrom(source: this.all.slice(from: this.at, count: n));
+        this.at = this.at + n;
+        return Result::Ok(value: n);
+    }
+}
+fn void putHalting(ObjectStore s, DynamicArray<uint8> all, Sender<int32> reached, Receiver<int32> go, Sender<string> done) {
+    ObjectMeta m = ObjectMeta.make(name: "a");
+    _ = m.setChunkSize(bytes: 10000);
+    Halting from = Halting.make(all: give all, reached: give reached, go: give go);
+    string end = match (s.put(meta: m, from: from)) { case Ok(value: i): "ok"; case Err(error: e): e.message(); };
+    _ = done.send(item: give end);
+}
+// The server is killed while an object is put. Either it is there, whole, or the one before is; and nothing else.
+fn int32 putThroughRestart() {
+    int32 failed = 0;
+    Server server = Server.start(config: JS_CONFIG);
+    Connection conn = connectWith(config: restless(url: server.url()), what: "putThroughRestart");
+    Client client = conn.client();
+    Events events = client.events();
+    ObjectStore s = must(r: ObjectStore.make(js: JetStream.of(client: copy client), config: ObjectStoreConfig.make(bucket: "p")), what: "a store");
+    DynamicArray<uint8> all = pattern(n: 2000000);
+    int32 round = 0;
+    while (round < 4) {
+        string before = "before ${round}";
+        _ = must(r: s.putText(name: "a", text: before), what: "put");
+        Channel<int32> half = Channel.bounded(capacity: 1);
+        Channel<int32> gate = Channel.bounded(capacity: 1);
+        Channel<string> end = Channel.bounded(capacity: 1);
+        Receiver<int32> reached = half.receiver();
+        Sender<int32> go = gate.sender();
+        Receiver<string> done = end.receiver();
+        Isolate writer = spawn putHalting(s: copy s, all: copy all, reached: half.sender(), go: gate.receiver(), done: end.sender());
+        _ = reached.recv();
+        server.kill();
+        // Every other time it goes on while there is no server.
+        if (round % 2 == 0) { _ = go.send(item: 1); }
+        string down = awaitEvent(events: events, kind: EventKind::Disconnected);
+        server.launch();
+        string up = awaitEvent(events: events, kind: EventKind::Reconnected);
+        if (round % 2 == 1) { _ = go.send(item: 1); }
+        string how = match (done.recv()) { case Some(value: x): give x; case None: "nothing"; };
+        Optional<DynamicArray<uint8>> now = must(r: s.getBytes(name: "a"), what: "getBytes");
+        bool right = match (now) { case Some(value: x): (how == "ok" && equal(a: x.view(), b: all.view())) || (how != "ok" && equal(a: x.view(), b: before.bytes())); case None: false; };
+        uint64 left = messages(s: s);
+        uint64 chunks = infoOf(s: s, name: "a").chunks();
+        failed = failed + check(ok: right && left == chunks + 1ui64, what: "an object put through a restart, round ${round}: ${left} messages, ".concat(other: how));
+        round = round + 1;
+    }
+    conn.close();
+    return failed;
+}

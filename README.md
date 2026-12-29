@@ -1,12 +1,12 @@
 # @kama/nats
 
 The [NATS](https://nats.io) client for [kama](https://kama-lang.org): publish, subscribe, request and reply, queue
-groups, JetStream streams and consumers, and key-value buckets. It speaks the NATS protocol directly, in kama, over
-`std::net`, so there is no C client to install. TLS comes from [`@kama/tls`](https://github.com/cosmic-canopy/kama-tls)
+groups, JetStream streams and consumers, key-value buckets, and object stores. It speaks the NATS protocol directly, in
+kama, over `std::net`, so there is no C client to install. TLS comes from [`@kama/tls`](https://github.com/cosmic-canopy/kama-tls)
 and nkey signatures from [`@kama/sodium`](https://github.com/cosmic-canopy/kama-sodium).
 
-> **Status: 0.1.0.** Tested live on nats-server 2.11, 2.12, 2.14 and 2.15, alone and as a cluster of three, on macOS.
-> Object stores, the services framework and WebSocket connections are not written yet: see the
+> **Status: 0.1.0.** Tested live on nats-server 2.11, 2.12, 2.14 and 2.15, alone and as a cluster of three, on macOS and
+> Linux. The services framework and WebSocket connections are not written yet: see the
 > [roadmap](https://github.com/cosmic-canopy/kama-nats/blob/main/docs/ROADMAP.md). In 0.x, a minor version may break the
 > API. Needs **kama ≥ 0.9.1331**.
 
@@ -288,6 +288,51 @@ is not there, `createFor` lets it expire, `history` has a key's earlier values, 
 In a replicated bucket, `get` may be answered by a replica that is a moment behind. `setReadFromLeader(on: true)` always
 reads what was last written.
 
+## Object stores
+
+For files, and whatever else is too large for one message. An object is cut into chunks, and comes back whole and checked
+against its digest. Every NATS client reads the same stores.
+
+```kama
+import { core::println, nats::Connection, nats::NatsError, nats::jetstream::JetStream, nats::object::ObjectStore, nats::object::ObjectStoreConfig,
+         nats::object::ObjectInfo };
+
+fn Result<Unit, NatsError> run() {
+    Result<Connection, NatsError> made = Connection.open(url: "nats://127.0.0.1:4222");
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+    Result<ObjectStore, NatsError> opened = ObjectStore.makeOrUpdate(js: copy js, config: ObjectStoreConfig.make(bucket: "files"));
+    ObjectStore files = match (give opened) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+
+    // `putFile` stores a file, `putBytes` what is in memory, and `put` whatever a `std::io::Reader` gives.
+    Result<ObjectInfo, NatsError> put = files.putText(name: "notes/today.txt", text: "all is well");
+    ObjectInfo stored = match (give put) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+    uint64 size = stored.size();
+    println(s: "${size} bytes");
+
+    // `getFile` writes a file, and `get` gives a reader, for what does not fit in memory.
+    Result<Optional<string>, NatsError> got = files.getText(name: "notes/today.txt");
+    Optional<string> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    println(s: match (give found) { case Some(value: t): give t; case None: "(not there)"; });
+    return ObjectStore::destroy(js: js, bucket: "files");
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+- **An object is replaced at once, or not at all.** Until a put is whole, everyone gets the one before; when it fails, that
+  one stays. A put is not tried again by itself, since its source cannot be read twice. After a `Timeout` it may have been
+  stored.
+- **The end of a read is the proof.** `ObjectReader.next` gives chunk after chunk, and `None` once the digest is right. When
+  it is wrong, the last chunk is an error instead. `getBytes`, `getText` and `getFile` give nothing that was not checked, and
+  `getFile` leaves the file that was there until then.
+- **About 8 MiB of an object is in memory at a time**, in either direction. A read goes on after a reconnect.
+- **More than bytes.** `updateMeta` changes a name, a description, headers and metadata; `addLink` makes a name for an
+  object of this bucket or another; `remove`, `list` and `watch` do what they do for keys; `seal` ends all change.
+
 ## Errors
 
 Everything that can fail answers `Result<…, NatsError>`, and `message()` puts any of them in words.
@@ -305,6 +350,7 @@ Everything that can fail answers `Result<…, NatsError>`, and `message()` puts 
 | `Server` | the server refused, in its own words; `serverKind()` to match on |
 | `Api` | JetStream refused; `apiCode()`, `isNotFound()` and `isConflict()` to match on |
 | `Connect` | no server could be reached; it has the reason for each |
+| `Local` | a file or a reader of yours failed, not the connection |
 | `Tls`, `Credentials`, `Io`, `Protocol`, `Unresponsive` | the connection, or making it, failed |
 
 A connection closes for good when you close it, or when reconnecting is off or used up (`setReconnect`,
@@ -322,6 +368,7 @@ Each is a project of its own that reads `NATS_URL` and checks its own result. `t
 | [queue_workers](examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
 | [jetstream_worker](examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
 | [key_value](examples/key_value/src/main.kama) | settings that are watched, and a counter many can change |
+| [object_store](examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |
 | [resilient](examples/resilient/src/main.kama) | what a long-running service sets and logs |
 
 ## Tests

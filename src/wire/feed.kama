@@ -1,0 +1,46 @@
+import { std::time::Duration, nats::NatsError, nats::wire::Deadline, nats::jetstream::OrderedMessages, nats::jetstream::Delivery };
+export { Feed, Fed };
+
+// nats::wire — what a watch reads: a stream's messages in order, and among them, once, the word that everything which was
+// there when it began has been handed out. A bucket's watch and an object store's are both this.
+
+type enum Fed implements Sendable {
+    Message(Delivery delivery),
+    // What follows is new.
+    Level,
+    // The time is over.
+    Nothing
+}
+
+type resource Feed implements Sendable {
+    OrderedMessages messages;
+    bool current;
+    bool told;
+
+    // With `updatesOnly` it begins with nothing, and then never says that it is level.
+    public ctor make(OrderedMessages messages, bool updatesOnly) {
+        messages.tellRenewals();
+        this.current = updatesOnly || messages.isLevel();
+        this.told = updatesOnly;
+        this.messages = give messages;
+    }
+
+    // An error is the end: `Closed` with the connection, `Api` when the stream is gone.
+    public fn Result<Fed, NatsError> next(const ref Deadline until) {
+        while (true) {
+            if (this.current && !this.told) { this.told = true; return Result::Ok(value: Fed::Level); }
+            Optional<Duration> left = Optional::None;
+            if (until.isBounded()) { left = Optional::Some(value: until.remaining()); }
+            Result<Optional<Delivery>, NatsError> got = this.messages.next(timeout: left);
+            Optional<Delivery> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            Delivery d = match (give o) { case Some(value: x): give x; case None: {
+                // The time is over, or there is another consumer, for which nothing more may be there to begin with.
+                if (until.hasPassed()) { return Result::Ok(value: Fed::Nothing); }
+                if (this.messages.isLevel()) { this.current = true; }
+                continue;
+            } };
+            if (d.pending() == 0i64 || this.messages.isLevel()) { this.current = true; }
+            return Result::Ok(value: Fed::Message(delivery: give d));
+        }
+    }
+}

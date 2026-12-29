@@ -25,6 +25,22 @@ lists and maps of itself.
 
 **Workaround:** `Fields` (`src/wire/fields.kama`) keeps each member as its JSON text, and parses it again at every read.
 
+### KNA-4 · MED · `Sha256` is not `Sendable`
+
+```kama
+import { std::digest::sha256::Sha256 };
+type resource Holder implements Sendable { Sha256 hash; public ctor make() { this.hash = Sha256.make(); } }
+fn uint8 main() { Holder h = Holder.make(); return 0ui8; }
+```
+
+> `Holder` declares `implements Sendable`, but its field `hash` (of type `std::digest::sha256::Sha256`) is not Sendable
+
+It is a `type value` of two arrays and two numbers; its siblings `Sha1` and `Sha512` are the same. Whoever hashes what comes
+in pieces cannot go to another isolate half way.
+
+**Workaround:** `ObjectReader` (`src/object/reader.kama`) is not `Sendable`. An `ObjectStore` is, so the isolate that reads
+an object gets it itself.
+
 ### KNA-2 · LOW · `T` is not inferred from a static call's result
 
 ```kama

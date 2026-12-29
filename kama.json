@@ -2,14 +2,14 @@
   "name": "@kama/nats",
   "version": "0.1.0",
   "license": "MIT OR Apache-2.0",
-  "description": "NATS client in kama: publish, subscribe, request and reply, queue groups, JetStream, and key-value buckets",
+  "description": "NATS client in kama: publish, subscribe, request and reply, queue groups, JetStream, key-value buckets, and object stores",
   "repository": "https://github.com/cosmic-canopy/kama-nats",
   "keywords": [
     "nats",
     "jetstream",
     "messaging",
-    "queue",
-    "key-value"
+    "key-value",
+    "object-store"
   ],
   "kind": "library",
   "kama": ">=0.9.1331",
@@ -22,6 +22,7 @@
     "jetstream": { "visibility": "public" },
     "kv": { "visibility": "public" },
     "nkeys": { "visibility": "public" },
+    "object": { "visibility": "public" },
     "secure": { "visibility": "internal" },
     "wire": { "visibility": "internal" }
   },

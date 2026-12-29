@@ -16,6 +16,8 @@ type resource OrderedMessages implements Sendable {
     JetStream js;
     string stream;
     ConsumerConfig config;
+    // The most messages to have on hand or on their way.
+    int64 ahead;
     Optional<Messages> reading;
     string consumer;
     // Where to go on from: after `last`, once `placed`; before that, wherever the configuration says.
@@ -35,11 +37,11 @@ type resource OrderedMessages implements Sendable {
     bool telling = false;
     bool over = false;
 
-    ctor make(JetStream js, string stream, ConsumerConfig config) {
-        this.js = give js; this.stream = give stream; this.config = give config; this.reading = Optional::None; this.consumer = ""; this.last = 0ui64;
+    ctor make(JetStream js, string stream, ConsumerConfig config, int64 ahead) {
+        this.js = give js; this.stream = give stream; this.config = give config; this.ahead = ahead; this.reading = Optional::None; this.consumer = ""; this.last = 0ui64;
         this.since = monotonicNow();
     }
-    friend JetStream::orderedWith[make, renew];
+    friend JetStream::orderedAhead[make, renew];
 
     // The next message, waiting for it: up to `timeout`, or for as long as it takes with None. No message in time is
     // `Ok(None)`. An error is the end: `Closed` with the connection, `Api` when the stream is gone.
@@ -103,8 +105,8 @@ type resource OrderedMessages implements Sendable {
     // present one was made has been handed out.
     fn void tellRenewals() { this.telling = true; }
     const fn bool isLevel() { return this.handed >= this.goal; }
-    friend nats::kv::Watcher::make[tellRenewals, isLevel];
-    friend nats::kv::Watcher::next[isLevel];
+    friend nats::wire::Feed::make[tellRenewals, isLevel];
+    friend nats::wire::Feed::next[isLevel];
 
     // Wait before the next try: longer each time, up to 5 s.
     fn void rest(const ref Deadline until) {
@@ -152,7 +154,8 @@ type resource OrderedMessages implements Sendable {
         if (most.asNanos() > 0i64) { life = shorter(a: life, b: most); }
         _ = options.setExpires(life: life, heartbeat: shorter(a: Duration.fromSecs(s: 5i64), b: Duration.fromNanos(n: life.asNanos() / 2i64)));
         int64 batch = info.config().maxBatch();
-        if (batch > 0i64 && batch < 500i64) { _ = options.setMaxMessages(count: batch); }
+        if (batch <= 0i64 || batch > this.ahead) { batch = this.ahead; }
+        _ = options.setMaxMessages(count: batch);
         Result<Messages, NatsError> read = reader.messagesWith(options: give options);
         match (give read) { case Ok(value: m): { m.doubt(); this.reading = Optional::Some(value: give m); } case Err(error: e): { return Result::Err(error: give e); } };
         return Result::Ok(value: Unit::Unit);

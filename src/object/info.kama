@@ -1,0 +1,146 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Map, std::time::Timestamp, nats::NatsError, nats::Headers, nats::wire::Fields, nats::wire::checkId };
+export { ObjectMeta, ObjectInfo, ObjectLink, CHUNK };
+
+// nats::object — what an object is called and what is said of it (ObjectMeta), and what a store has of it (ObjectInfo). Both
+// are the JSON that every client reads and writes; what this one has no name for is kept as it came.
+
+// The bytes of a chunk, unless its object says otherwise.
+comptime int64 CHUNK = 131072i64;
+
+type resource ObjectMeta implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+
+    // Any text is a name, up to 2,048 bytes of it: a file's path, with blanks or without.
+    public ctor make(string name) { this.f = Fields.empty(); this.f.setText(name: "name", value: name); }
+    ctor of(Fields fields) { this.f = give fields; }
+    friend ObjectInfo::meta[of];
+    public ctor copy(ref ObjectMeta source) { this.f = copy source.f; }
+
+    public fn void setName(string name) { this.f.setText(name: "name", value: name); }
+    public fn void setDescription(string text) { this.f.setText(name: "description", value: text); }
+    // Headers of the application's own; a name may have several values.
+    public fn void setHeaders(const ref Headers headers) {
+        Fields all = Fields.empty();
+        isize i = 0;
+        while (i < headers.length()) {
+            all.setTexts(name: copy headers.nameAt(index: i), values: headers.getAll(name: headers.nameAt(index: i)));
+            i = i + 1;
+        }
+        this.f.setInner(name: "headers", value: all);
+    }
+    public fn void setMetadata(string name, string value) {
+        Fields m = this.f.inner(name: "metadata");
+        m.setText(name: give name, value: value);
+        this.f.setInner(name: "metadata", value: m);
+    }
+    // How many bytes of it one message of the stream has; 128 KiB unless set. The server takes no message larger than its
+    // max_payload, 1 MiB unless it is configured.
+    public fn Result<Unit, NatsError> setChunkSize(int32 bytes) {
+        if (bytes < 1) { return Result::Err(error: NatsError::Usage(detail: "a chunk has at least 1 byte")); }
+        Fields o = this.f.inner(name: "options");
+        o.setNumber(name: "max_chunk_size", value: cast<int64>(bytes));
+        this.f.setInner(name: "options", value: o);
+        return Result::Ok(value: Unit::Unit);
+    }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string description() { return this.f.text(name: "description"); }
+    public const fn Headers headers() { return headersIn(f: this.f); }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    // 0 when it was not set.
+    public const fn int64 chunkSize() { return this.f.inner(name: "options").number(name: "max_chunk_size"); }
+
+    const fn Fields fields() { return copy this.f; }
+    friend ObjectStore::complete[fields];
+    friend ObjectInfo::described[fields];
+}
+
+// Where a link leads (`ObjectInfo.link`).
+type resource ObjectLink implements Sendable, Copyable<This>(bare: give) {
+    string inBucket;
+    string called;
+    public ctor make(string bucket, string name) { this.inBucket = give bucket; this.called = give name; }
+    public ctor copy(ref ObjectLink source) { this.inBucket = copy source.inBucket; this.called = copy source.called; }
+    public const fn const ref string bucket() { return this.inBucket; }
+    // The object; "" when it is the whole bucket.
+    public const fn const ref string name() { return this.called; }
+}
+
+type resource ObjectInfo implements Sendable, Copyable<This>(bare: give) {
+    Fields f;
+    uint64 seq;
+    Optional<Timestamp> at;
+
+    ctor make(Fields fields, uint64 sequence, Optional<Timestamp> time) { this.f = give fields; this.seq = sequence; this.at = time; }
+    // As a store has it. What a server says is checked here: the id is to be part of a subject.
+    ctor Result<ObjectInfo, NatsError> read(ConstView<uint8> data, uint64 sequence, Optional<Timestamp> time) {
+        Result<Fields, NatsError> parsed = Fields.parse(bytes: data);
+        Fields f = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: NatsError::Value(detail: "an object's metadata does not read: ".concat(other: e.message()))); } };
+        if (f.text(name: "name").length() == 0 || !checkId(id: f.text(name: "nuid"))) { return Result::Err(error: NatsError::Value(detail: "an object's metadata does not read: it has no name, or no id")); }
+        return Result::Ok(value: ObjectInfo.make(fields: give f, sequence: sequence, time: time));
+    }
+    friend ObjectStore[make, read, seq, fields, described];
+    friend sequenceOf[place];
+    const fn uint64 place() { return this.seq; }
+    friend ObjectWatcher::next[read];
+    public ctor copy(ref ObjectInfo source) { this.f = copy source.f; this.seq = source.seq; this.at = source.at; }
+
+    public const fn string name() { return this.f.text(name: "name"); }
+    public const fn string description() { return this.f.text(name: "description"); }
+    public const fn Headers headers() { return headersIn(f: this.f); }
+    public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    public const fn string bucket() { return this.f.text(name: "bucket"); }
+    // What this version of the object is known by: another put under the same name has another.
+    public const fn string id() { return this.f.text(name: "nuid"); }
+    public const fn uint64 size() { return this.f.count(name: "size"); }
+    // How many messages it is in, and the most bytes in one.
+    public const fn uint64 chunks() { return this.f.count(name: "chunks"); }
+    public const fn int64 chunkSize() { int64 n = this.f.inner(name: "options").number(name: "max_chunk_size"); if (n < 1i64) { return CHUNK; } return n; }
+    // `SHA-256=` and the hash in URL-safe base64.
+    public const fn string digest() { return this.f.text(name: "digest"); }
+    // When it was last put or changed.
+    public const fn Optional<Timestamp> modified() { return this.at; }
+    public const fn bool isDeleted() { return this.f.flag(name: "deleted"); }
+    // Where it leads, when it is a link.
+    public const fn Optional<ObjectLink> link() {
+        Fields l = this.f.inner(name: "options").inner(name: "link");
+        string bucket = l.text(name: "bucket");
+        if (bucket.length() == 0) { return Optional::None; }
+        return Optional::Some(value: ObjectLink.make(bucket: give bucket, name: l.text(name: "name")));
+    }
+    // What can be said anew of it, to change and give to `ObjectStore.updateMeta`.
+    public const fn ObjectMeta meta() {
+        Fields m = Fields.empty();
+        carry(from: this.f, to: m);
+        return ObjectMeta.of(fields: give m);
+    }
+    // The whole of it, as the store has it.
+    public const fn string json() { return this.f.json(); }
+
+    const fn Fields fields() { return copy this.f; }
+    // The same object, as `meta` describes it.
+    const fn Fields described(const ref ObjectMeta meta) {
+        Fields next = copy this.f;
+        Fields said = meta.fields();
+        carry(from: said, to: next);
+        return give next;
+    }
+}
+
+// What an object is called and what is said of it, and nothing of how it is stored.
+fn void carry(const ref Fields from, ref Fields to) {
+    DynamicArray<string> names = DynamicArray.empty();
+    names.add(item: "name"); names.add(item: "description"); names.add(item: "headers"); names.add(item: "metadata");
+    foreach (const ref string n in names) { if (from.has(name: n)) { to.setRaw(name: copy n, json: from.raw(name: n)); } else { to.unset(name: n); } }
+}
+// A header no message could have is left out.
+fn Headers headersIn(const ref Fields f) {
+    Headers all = Headers.empty();
+    Fields h = f.inner(name: "headers");
+    DynamicArray<string> names = h.names();
+    foreach (const ref string n in names) {
+        DynamicArray<string> values = h.texts(name: n);
+        foreach (const ref string v in values) { _ = all.add(name: copy n, value: copy v); }
+    }
+    return give all;
+}

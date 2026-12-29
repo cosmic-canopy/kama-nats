@@ -18,7 +18,7 @@ kind of package; read how they did it, and do not depend on them.
 | `src/*.kama` | the public core: `Connection`, `Client`, `Subscription`, `Message`, `Config`, `NatsError` |
 | `src/wire/` (internal) | `core.kama` is the state everyone shares, behind one lock; `driver.kama`, the isolate that owns the socket; `opener.kama`, one connect; `reader.kama`, the protocol parser; `api.kama` and `pull.kama`, JetStream's requests |
 | `src/secure/` (internal) | TLS over any `Transport` |
-| `src/jetstream/`, `src/kv/`, `src/nkeys/` | public modules of their own |
+| `src/jetstream/`, `src/kv/`, `src/object/`, `src/nkeys/` | public modules of their own; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama` |
 
 ## Rules of this code
 
@@ -42,17 +42,19 @@ tools/test-integration.sh [group…]       # live; --server V and --mode debug|r
 tools/check-readme.sh; tools/check-examples.sh
 ```
 
-- The whole live matrix is 88 runs, and takes about 80 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
+- The whole live matrix is 96 runs, and takes about 80 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
 - **A fix comes with a test that fails without it**: undo the fix in a copy, and see the test fail.
 - The live tests download pinned nats-servers (`tools/nats.sh`) into `out/`, and each group starts its own on free ports.
   `tools/with-server.sh CMD` runs anything against a fresh one.
-- A server's odd behaviour is played: `tests/unit/wire_test.kama` over loopback, `pull_test.kama` in memory.
+- A server's odd behaviour is played: `tests/unit/wire_test.kama` over loopback, `pull_test.kama` in memory, and
+  `object_test.kama` an object store in memory, which goes wrong when it is told to (`arm`).
 - `tests/unit` reaches internal modules, so `tools/test.sh` compiles it inside a copy of `src/` (KNA-3).
 - After a server of a cluster is killed or comes back, a call may go unanswered, on nats-server 2.12 for 45 s and more. A test
   asks again, as an application must (`again` in `stream_cluster_test.kama`).
 - CI's logs need a login. A live group that fails there says why in an annotation, which the public API gives to anyone:
   `api.github.com/repos/cosmic-canopy/kama-nats/check-runs/<job id>/annotations`.
 - After deleting a consumer, wait a moment before relying on it: a pull request that crosses the deletion may never be answered.
+- A test that passes here and fails on a slow runner: `taskpolicy -b` runs a program on macOS's slow cores, several copies at once.
 - After a server is killed, a message may be delivered a second time however it was acknowledged. A test accepts that, and never
   a loss.

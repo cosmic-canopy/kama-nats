@@ -1,18 +1,17 @@
 # Roadmap
 
-Where this is, 2026-12-28: 0.1.0 is written and not yet published. Core NATS, JetStream and key-value buckets are done, on
-kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has what comes next,
-and why things are as they are.
+Where this is, 2026-12-28: 0.1.0 is written and not yet published. Core NATS, JetStream, key-value buckets and object
+stores are done, on kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
+what comes next, and why things are as they are.
 
-On macOS arm64 everything passed on that day: the unit tests, all 88 live runs (eleven groups, nats-server 2.11, 2.12, 2.14
+On macOS arm64 everything passed on that day: the unit tests, all 96 live runs (twelve groups, nats-server 2.11, 2.12, 2.14
 and 2.15, debug and release), the README's programs and the examples.
 
 ## Before 0.1.0 is published
 
-1. **One CI run that is green throughout**: <https://github.com/cosmic-canopy/kama-nats/actions>. On Linux x64 every job has
-   passed, unit and live against all four servers (commits 8af9037 and 4361d2f). In both runs GitHub had no Mac to give
-   the macOS unit job and cancelled it, which marks the run as failed; the job had passed on 961a4e9, with the same `src/`.
-   "Re-run failed jobs" on the run's page tries again, and so does the next push.
+1. **The last commit's CI run is green**: <https://github.com/cosmic-canopy/kama-nats/actions>. That of 3463ba5 was, throughout:
+   unit on Linux x64 and macOS arm64, live against all four servers. (The Linux unit job of 3459be7 had failed. The test
+   program had a race that a slow machine loses, found with `taskpolicy -b`, and was most likely that.)
 2. The version's date in CHANGELOG.md, in place of "Unreleased".
 3. `kama publish kama.json --dry-run`, read through. It needs everything committed, and lists what would ship.
 4. Publishing itself, which only the owner decides.
@@ -21,27 +20,13 @@ and 2.15, debug and release), the README's programs and the examples.
 
 | | what | notes |
 |---|---|---|
-| 1 | Object store | ADR-20. Chunks in a stream, metadata like a bucket's; the digest is SHA-256, which `std::digest` has |
-| 2 | Services (micro) | ADR-32. Queue subscriptions with `$SRV` discovery and statistics |
-| 3 | Direct get in batches, and a request with many answers | ADR-31, ADR-47. The first makes reading many keys one round trip |
-| 4 | Atomic batch publish | ADR-50, server 2.12 |
-| 5 | Priority groups and pinned consumers | ADR-42, server 2.11 |
-| 6 | KV buckets that mirror or source others | |
-| 7 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
-| 8 | Windows | nothing here is known to stand in the way, and nothing has been tried |
-
-**To begin the object store**, read ADR-20 and `jetstream/object.go` of nats.go v1.56.0. A module of its own, `src/object/`,
-public in kama.json, on what is here: `Bucket.make` in `src/kv/kv.kama` shows a stream made from a bucket's settings,
-`JetStream.startPublish` sends many messages without waiting for each, `JetStream.ordered` reads the chunks back, and a purge
-takes a subject. What must agree with every other client:
-
-- the stream is `OBJ_<bucket>`, with the subjects `$O.<bucket>.C.>` for chunks and `$O.<bucket>.M.>` for metadata;
-- an object's chunks, 128 KiB each unless it says otherwise, are all published to `$O.<bucket>.C.<nuid>`;
-- its metadata is JSON, published to `$O.<bucket>.M.<name>` with `Nats-Rollup: sub`, the name in URL-safe base64 with padding;
-- its digest is `SHA-256=` and the hash in the same base64.
-
-`std::encoding::base64::encodeUrl` leaves the padding out and `decodeUrl` refuses it, so it has to be added and taken off
-here: without it, no other client finds the object. Take the test vectors from nats.go.
+| 1 | Services (micro) | ADR-32. Queue subscriptions with `$SRV` discovery and statistics |
+| 2 | Direct get in batches, and a request with many answers | ADR-31, ADR-47. The first makes reading many keys one round trip |
+| 3 | Atomic batch publish | ADR-50, server 2.12 |
+| 4 | Priority groups and pinned consumers | ADR-42, server 2.11 |
+| 5 | KV buckets that mirror or source others | |
+| 6 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
+| 7 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read.
@@ -114,12 +99,42 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
 - **Reads go to any replica**, as every client's do. `setReadFromLeader` is for reading one's own writes.
 - **`get` answers `None` for a key that was never there and for one that is deleted.** `history` tells them apart.
 
+### Object stores
+
+ADR-20, with nats.go's names on the wire: the stream `OBJ_<bucket>`, chunks at `$O.<bucket>.C.<nuid>`, metadata at
+`$O.<bucket>.M.<name>`, the name and the digest in URL-safe base64 with its padding.
+
+- **Objects are published to `$O.…` as it is, in a JetStream domain too**, unlike keys. nats-server lets a domain's API carry
+  `$KV.>`, but for objects `$OBJ.>`, which nobody uses: a put by way of the API finds no responders.
+- **Two writers of one name leave nothing behind.** Metadata is published expecting the sequence of what it replaces, and
+  on a conflict what is there now is read, and replaced in its turn. In nats.go the chunks of whoever loses stay for ever.
+- **Metadata without an answer is published again**, up to 3 times, with a message id of its own (the object's would make a
+  later `updateMeta` a duplicate). The id tells whether an earlier try was stored. If somebody has replaced it since, the
+  put has succeeded and is over: putting it again would name chunks that they have purged. If nobody can say, the chunks
+  are left, for an object that is there after all would be empty without them.
+- **A chunk that fails ends the put**, and what was sent is purged once nothing is on its way. A chunk sent again would come after
+  those behind it.
+- **A rename that somebody else's put overtakes is taken back and done again**, as the new name would lead to purged chunks.
+- **8 MiB of chunks are on their way at most**, and 500 of them, in either direction, so that is what an object costs in memory.
+- **The digest is checked before the last chunk is handed out**, so an object of one chunk is never seen unchecked. An object
+  without a digest, or with one that is not SHA-256, is an error.
+- **A chunk may take 30 s to come**, which a server's death needs. Meanwhile, whenever the call timeout passes without one, the
+  metadata is looked at: an object replaced or deleted under its reader ends it at once.
+- **Limits on what a caller or a server says**: a name has 2,048 bytes at most, since the server closes the connection at a
+  command of more than 4,096; an id must be one token of a subject; 8 links at most lead to one another.
+- **`addLink` may take a deleted object's name**, as the ADR has it and nats.go does not.
+- **Metadata that does not read is passed over by `list` and `watch`**: one publisher must not end every watch.
+- **`mtime` is not written**, as the ADR says; the time is the message's.
+
 ## How it is tested
 
 - `tools/test.sh`: the pure layers and the connection's state. The parser meets every cut in the middle of a frame, and the
   nkey vectors are OpenSSL's. The driver runs against a server that is played on loopback, slow or odd as no real one is
-  on demand, and JetStream's readers against one played in memory, which loses, repeats and refuses at the worst moment.
-- `tools/test-integration.sh`: eleven groups against four server versions, debug and release. They kill and restart
+  on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
+  worst moment. The object digests are nats.go's own test data.
+- `tools/test-integration.sh`: twelve groups against four server versions, debug and release. They kill and restart
   servers under load, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, and
   let credentials expire and be renewed.
+- Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
+  metadata, and the streams' configurations compared. They are the same.
 - `tools/check-readme.sh` and `tools/check-examples.sh`: every program a reader may copy.

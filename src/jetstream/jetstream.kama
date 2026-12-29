@@ -315,7 +315,10 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
     }
     // The same from where `config` says, and of what it filters. How it acknowledges and where it is kept are not its to
     // say.
-    public fn Result<OrderedMessages, NatsError> orderedWith(const ref string stream, const ref ConsumerConfig config) {
+    public fn Result<OrderedMessages, NatsError> orderedWith(const ref string stream, const ref ConsumerConfig config) { return this.orderedAhead(stream: stream, config: config, ahead: 500i64); }
+    friend nats::object::ObjectStore::chunksOf[orderedAhead];
+    // With no more than `ahead` messages on hand or on their way, for a stream of large ones.
+    fn Result<OrderedMessages, NatsError> orderedAhead(const ref string stream, const ref ConsumerConfig config, int64 ahead) {
         Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
         ConsumerConfig c = copy config;
@@ -325,7 +328,7 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
         c.setMemoryStorage(on: true);
         c.setReplicas(count: 1);
         c.setInactiveThreshold(time: Duration.fromSecs(s: 300i64));
-        OrderedMessages all = OrderedMessages.make(js: copy this, stream: copy stream, config: give c);
+        OrderedMessages all = OrderedMessages.make(js: copy this, stream: copy stream, config: give c, ahead: ahead);
         Result<Unit, NatsError> begun = all.renew();
         return match (give begun) { case Ok(value: u): Result::Ok(value: give all); case Err(error: e): { OrderedMessages unused = give all; := Result::Err(error: give e); } };
     }

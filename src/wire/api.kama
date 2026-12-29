@@ -1,5 +1,5 @@
 import { std::time::Duration, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::wire::Fields };
-export { Api, apiFailure, checkName, JS_OFF, CONSUMER_GONE, STREAM_GONE, NO_MESSAGE };
+export { Api, apiFailure, checkName, checkBucket, plain, JS_OFF, CONSUMER_GONE, STREAM_GONE, NO_MESSAGE };
 
 // JetStream's own numbers for what this package acts on.
 comptime int32 JS_OFF = 10076;
@@ -66,4 +66,13 @@ fn Optional<NatsError> checkName(const ref string what, const ref string name) {
     }
     if (!bad) { return Optional::None; }
     return Optional::Some(value: NatsError::Usage(detail: what.concat(other: " cannot be named \"").concat(other: name).concat(other: "\": a name is not empty, and has no blanks and none of . * > / \\")));
+}
+// A bucket's name, of keys or of objects, is letters, digits, _ and - alone.
+fn bool plain(uint8 b) { return (b >= 97ui8 && b <= 122ui8) || (b >= 65ui8 && b <= 90ui8) || (b >= 48ui8 && b <= 57ui8) || b == 95ui8 || b == 45ui8; }
+
+fn Optional<NatsError> checkBucket(const ref string name) {
+    bool bad = name.length() == 0;
+    foreach (uint8 b in name) { if (!plain(b: b)) { bad = true; } }
+    if (!bad) { return Optional::None; }
+    return Optional::Some(value: NatsError::Usage(detail: "a bucket cannot be named \"".concat(other: name).concat(other: "\": a name has letters, digits, _ and - alone")));
 }

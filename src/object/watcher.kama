@@ -1,0 +1,36 @@
+import { std::time::Duration, std::time::Timestamp, nats::NatsError, nats::wire::Deadline, nats::wire::Feed, nats::wire::Fed, nats::jetstream::Delivery, ObjectInfo };
+export { ObjectWatcher, ObjectChange };
+
+type enum ObjectChange implements Sendable {
+    // An object that was put or described anew, a link, or one that was deleted (`ObjectInfo.isDeleted`).
+    Object(ObjectInfo info),
+    // Everything that was there when the watch began has been handed out; what follows is new. It comes once, and not at all
+    // with updates only.
+    UpToDate
+}
+
+// Objects as they change (`ObjectStore.watch`), in order. It goes on after the connection was lost, or a server restarted.
+type resource ObjectWatcher implements Sendable {
+    Feed feed;
+    ctor make(Feed feed) { this.feed = give feed; }
+    friend ObjectStore::watch[make];
+
+    // The next change, waiting for it: up to `timeout`, or for as long as it takes with None. Nothing in time is `Ok(None)`.
+    // An error is the end: `Closed` with the connection, `Api` when the bucket is gone.
+    public fn Result<Optional<ObjectChange>, NatsError> next(Optional<Duration> timeout) {
+        Deadline until = match (timeout) { case Some(value: d): Deadline.after(span: d); case None: Deadline.none(); };
+        while (true) {
+            Result<Fed, NatsError> got = this.feed.next(until: until);
+            Fed f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            Delivery d = match (give f) {
+                case Message(delivery: x): give x;
+                case Level: { return Result::Ok(value: Optional::Some(value: ObjectChange::UpToDate)); }
+                case Nothing: { return Result::Ok(value: Optional::None); }
+            };
+            Timestamp time = d.time();
+            // Metadata that does not read is passed over: anyone who may publish could end every watch with it.
+            Result<ObjectInfo, NatsError> read = ObjectInfo.read(data: d.data(), sequence: d.sequence(), time: Optional::Some(value: time));
+            match (give read) { case Ok(value: i): { return Result::Ok(value: Optional::Some(value: ObjectChange::Object(info: give i))); } case Err(error: e): { } };
+        }
+    }
+}

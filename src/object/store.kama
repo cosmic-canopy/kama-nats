@@ -1,0 +1,670 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::collections::Map, std::collections::OrderedMap, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error,
+         std::fs::File, std::fs::OpenMode, std::fs::remove as removeFile, std::fs::rename, std::io::IoError, std::io::Reader, std::io::writeAll, std::time::Duration, std::time::sleep, std::time::unixNow,
+         nats::NatsError, nats::Headers, nats::Nuid,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::Discard, nats::jetstream::ConsumerConfig,
+         nats::jetstream::Deliver, nats::jetstream::OrderedMessages, nats::jetstream::PublishOptions, nats::jetstream::PubAck, nats::jetstream::StoredMessage, nats::jetstream::Purge,
+         nats::wire::Fields, nats::wire::Feed, nats::wire::Upload, nats::wire::aheadFor, nats::wire::checkBucket, nats::wire::checkObject, nats::wire::nameToken, nats::wire::NO_MESSAGE,
+         CHUNK, ObjectMeta, ObjectInfo, ObjectLink, ObjectReader, ObjectWatcher, ObjectChange };
+export { ObjectStore, ObjectStoreConfig, ObjectStoreStatus };
+
+// nats::object — files and other things too large for one message, kept in a JetStream stream: put them, get them back
+// whole and checked, list them, and watch them change. (NATS's ADR-20, so every NATS client reads the same buckets.)
+//
+//     ObjectStore files = … ObjectStore.make(js: js, config: ObjectStoreConfig.make(bucket: "files")) …
+//     files.putFile(name: "report.pdf", path: "/tmp/report.pdf");
+//
+// An object is cut into chunks, a message each, and described by one message more. A bucket's name has letters, digits, _
+// and -. An object's is any text.
+
+comptime string STREAM = "OBJ_";
+comptime string SUBJECT = "$O.";
+// How often metadata is sent when no answer comes.
+comptime int32 TRIES = 3;
+// The stream has a message of this id on its way already: an earlier try.
+comptime int32 IN_PROCESS = 10158;
+// How often to begin again when somebody else changes the same object meanwhile.
+comptime int32 ROUNDS = 50;
+// How many links may lead to one another. They are made to lead to objects, and an object can become a link later.
+comptime int32 HOPS = 8;
+
+// What a bucket is made of: no limits, on disk, unless set.
+type resource ObjectStoreConfig implements Sendable, Copyable<This>(bare: give) {
+    string name;
+    StreamConfig config;
+
+    public ctor make(string bucket) {
+        this.config = StreamConfig.make(name: STREAM.concat(other: bucket));
+        this.config.addSubject(subject: SUBJECT.concat(other: bucket).concat(other: ".C.>"));
+        this.config.addSubject(subject: SUBJECT.concat(other: bucket).concat(other: ".M.>"));
+        this.config.setDiscard(policy: Discard::New);
+        this.config.setAllowRollup(on: true);
+        this.config.setAllowDirect(on: true);
+        this.name = give bucket;
+    }
+    public ctor copy(ref ObjectStoreConfig source) { this.name = copy source.name; this.config = copy source.config; }
+
+    public fn void setDescription(string text) { this.config.setDescription(text: give text); }
+    // How long an object is kept after it was put.
+    public fn void setTtl(Duration ttl) { this.config.setMaxAge(age: ttl); }
+    // The most the bucket holds; once it is full, a put is refused.
+    public fn void setMaxBytes(int64 bytes) { this.config.setMaxBytes(bytes: bytes); }
+    public fn void setStorage(Storage storage) { this.config.setStorage(storage: storage); }
+    public fn void setReplicas(int32 count) { this.config.setReplicas(count: count); }
+    public fn void setCompressed(bool on) { this.config.setCompressed(on: on); }
+    public fn void setPlacement(string cluster, const ref DynamicArray<string> tags) { this.config.setPlacement(cluster: give cluster, tags: tags); }
+    public fn void setMetadata(string name, string value) { this.config.setMetadata(name: give name, value: give value); }
+
+    public const fn const ref string bucket() { return this.name; }
+    fn Result<StreamConfig, NatsError> checked() {
+        Optional<NatsError> wrong = checkBucket(name: this.name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return Result::Ok(value: copy this.config);
+    }
+    friend ObjectStore::make[checked];
+    friend ObjectStore::makeOrUpdate[checked];
+}
+
+// What a bucket holds, and how it was made.
+type resource ObjectStoreStatus implements Sendable, Copyable<This>(bare: give) {
+    StreamInfo info;
+    ctor of(StreamInfo info) { this.info = give info; }
+    friend ObjectStore::status[of];
+    public ctor copy(ref ObjectStoreStatus source) { this.info = copy source.info; }
+    public const fn string bucket() { string n = this.info.name(); return n.substring(start: STREAM.length(), end: n.length()); }
+    public const fn string description() { return this.info.config().description(); }
+    // The bytes of everything in it, descriptions included.
+    public const fn uint64 bytes() { return this.info.state().bytes; }
+    public const fn Duration ttl() { return this.info.config().maxAge(); }
+    // Whether nothing in it can be changed any more (`ObjectStore.seal`).
+    public const fn bool isSealed() { return this.info.config().field(name: "sealed") == "true"; }
+    public const fn bool isCompressed() { return this.info.config().isCompressed(); }
+    public const fn Map<string, string> metadata() { return this.info.config().metadata(); }
+    // The stream it is.
+    public const fn const ref StreamInfo stream() { return this.info; }
+}
+
+// What became of metadata that was to take the place of what was there.
+type enum Written {
+    // It did.
+    Stored(uint64 sequence),
+    // It was, and something else has taken its place since.
+    Passed,
+    // Something else was there first.
+    Conflict,
+    // Something else is there, and whether this was before it nobody can tell: an answer was lost.
+    Overtaken,
+    // It was not stored.
+    Refused(NatsError error),
+    // It may have been, or may still be.
+    Unknown(NatsError error)
+}
+
+type resource ObjectStore implements Sendable, Copyable<This>(bare: give) {
+    JetStream js;
+    string name;
+    string stream;
+    // What the subjects of chunks and of metadata start with. They are published to as they are, in a JetStream domain too:
+    // the server lets a domain's API carry keys (`$KV.`), but no objects.
+    string chunkRoot;
+    string metaRoot;
+    // Whether the bucket lets any replica answer, and whether that is wanted.
+    bool allowed;
+    bool leaderOnly = false;
+
+    // A bucket that is there. `Api` 10059 when it is not.
+    public ctor Result<ObjectStore, NatsError> open(JetStream js, string bucket) {
+        Optional<NatsError> wrong = checkBucket(name: bucket);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<StreamInfo, NatsError> got = js.streamInfo(name: STREAM.concat(other: bucket));
+        StreamInfo info = match (give got) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: ObjectStore.over(js: give js, bucket: give bucket, allowed: info.config().allowDirect()));
+    }
+    // Make one. One of the same name and configuration is no error; one that differs is (`Api`, 10058).
+    public ctor Result<ObjectStore, NatsError> make(JetStream js, ObjectStoreConfig config) {
+        Result<StreamConfig, NatsError> checked = config.checked();
+        StreamConfig c = match (give checked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<StreamInfo, NatsError> made = js.createStream(config: c);
+        match (give made) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: ObjectStore.over(js: give js, bucket: copy config.bucket(), allowed: true));
+    }
+    // Make one, or change the one there is to this.
+    public ctor Result<ObjectStore, NatsError> makeOrUpdate(JetStream js, ObjectStoreConfig config) {
+        Result<StreamConfig, NatsError> checked = config.checked();
+        StreamConfig c = match (give checked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<StreamInfo, NatsError> made = js.createOrUpdateStream(config: c);
+        match (give made) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: ObjectStore.over(js: give js, bucket: copy config.bucket(), allowed: true));
+    }
+    ctor over(JetStream js, string bucket, bool allowed) {
+        this.stream = STREAM.concat(other: bucket);
+        string root = SUBJECT.concat(other: bucket);
+        this.chunkRoot = root.concat(other: ".C.");
+        this.metaRoot = root.concat(other: ".M.");
+        this.js = give js; this.name = give bucket; this.allowed = allowed;
+    }
+    public ctor copy(ref ObjectStore source) {
+        this.js = copy source.js; this.name = copy source.name; this.stream = copy source.stream; this.chunkRoot = copy source.chunkRoot; this.metaRoot = copy source.metaRoot;
+        this.allowed = source.allowed; this.leaderOnly = source.leaderOnly;
+    }
+    // Delete a bucket with everything in it.
+    public static fn Result<Unit, NatsError> destroy(ref JetStream js, const ref string bucket) {
+        Optional<NatsError> wrong = checkBucket(name: bucket);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return js.deleteStream(name: STREAM.concat(other: bucket));
+    }
+    // The buckets there are.
+    public static fn Result<DynamicArray<string>, NatsError> names(ref JetStream js) {
+        Result<DynamicArray<string>, NatsError> got = js.streamNames(subject: "$O.*.C.>");
+        DynamicArray<string> streams = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<string> all = DynamicArray.empty();
+        foreach (const ref string s in streams) { if (s.startsWith(prefix: STREAM)) { all.add(item: s.substring(start: STREAM.length(), end: s.length())); } }
+        return Result::Ok(value: give all);
+    }
+
+    public const fn const ref string bucket() { return this.name; }
+    // Look objects up at the stream's leader alone, so that every put acknowledged before is seen. Without it any replica
+    // answers, which is quicker, and in a cluster may be a moment behind.
+    public fn void setReadFromLeader(bool on) { this.leaderOnly = on; }
+
+    // ---- Put ----
+
+    // Store everything `from` reads, under the name in `meta`, in place of what had that name. Nobody sees it until it is
+    // whole; then everybody does, and the one before is gone. When it fails, that one is still there: `Local` when `from`
+    // failed. After a `Timeout` alone it may be stored all the same.
+    //
+    // It is not tried again by itself: a stream that chooses a new leader meanwhile ends it, and `from` cannot be read twice.
+    public fn Result<ObjectInfo, NatsError> put(const ref ObjectMeta meta, Reader from) {
+        Optional<NatsError> wrong = checkObject(name: meta.name());
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        Result<int64, NatsError> sized = this.chunkFor(meta: meta);
+        int64 size = match (give sized) { case Ok(value: n): n; case Err(error: e): { return Result::Err(error: give e); } };
+        string id = freshId();
+        Upload up = this.uploadOf(id: id, chunk: size);
+        isize most = cast<isize>(size);
+        FixedArray<uint8> chunk = FixedArray.make(size: most);
+        while (true) {
+            isize n = 0;
+            while (n < most) {
+                Result<isize, IoError> read = from.read(into: chunk.viewMut().slice(from: n, count: most - n));
+                isize some = match (read) { case Ok(value: x): x; case Err(error: e): { up.abort(); return Result::Err(error: NatsError::Local(error: e)); } };
+                if (some <= 0) { break; }
+                n = n + some;
+            }
+            if (n > 0) {
+                Result<Unit, NatsError> sent = up.send(chunk: chunk.slice(from: 0, count: n));
+                match (give sent) { case Ok(value: u): { } case Err(error: e): { up.abort(); return Result::Err(error: give e); } };
+            }
+            if (n < most) { break; }
+        }
+        return this.complete(meta: meta, id: id, chunk: size, up: up);
+    }
+    public fn Result<ObjectInfo, NatsError> putBytes(const ref string name, ConstView<uint8> data) {
+        Optional<NatsError> wrong = checkObject(name: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        ObjectMeta meta = ObjectMeta.make(name: copy name);
+        Result<int64, NatsError> sized = this.chunkFor(meta: meta);
+        int64 size = match (give sized) { case Ok(value: n): n; case Err(error: e): { return Result::Err(error: give e); } };
+        string id = freshId();
+        Upload up = this.uploadOf(id: id, chunk: size);
+        isize most = cast<isize>(size);
+        isize at = 0;
+        while (at < data.length()) {
+            isize n = data.length() - at;
+            if (n > most) { n = most; }
+            Result<Unit, NatsError> sent = up.send(chunk: data.slice(from: at, count: n));
+            match (give sent) { case Ok(value: u): { } case Err(error: e): { up.abort(); return Result::Err(error: give e); } };
+            at = at + n;
+        }
+        return this.complete(meta: meta, id: id, chunk: size, up: up);
+    }
+    public fn Result<ObjectInfo, NatsError> putText(const ref string name, const ref string text) { return this.putBytes(name: name, data: text.bytes()); }
+    // Store the file at `path`.
+    public fn Result<ObjectInfo, NatsError> putFile(const ref string name, const ref string path) {
+        Result<File, IoError> opened = File.open(path: path, mode: OpenMode::Read);
+        File file = match (give opened) { case Ok(value: f): give f; case Err(error: e): { return Result::Err(error: NatsError::Local(error: e)); } };
+        ObjectMeta meta = ObjectMeta.make(name: copy name);
+        return this.put(meta: meta, from: file);
+    }
+
+    // The size that was asked for; else the usual one, or what a server takes that takes less.
+    fn Result<int64, NatsError> chunkFor(const ref ObjectMeta meta) {
+        int64 asked = meta.chunkSize();
+        int64 most = this.js.client().serverInfo().maxPayload();
+        if (asked > 0i64) {
+            if (most > 0i64 && asked > most) { return Result::Err(error: NatsError::MaxPayload(size: asked, limit: most)); }
+            return Result::Ok(value: asked);
+        }
+        if (most > 0i64 && most < CHUNK) { return Result::Ok(value: most); }
+        return Result::Ok(value: CHUNK);
+    }
+    fn Upload uploadOf(const ref string id, int64 chunk) { return Upload.make(js: copy this.js, stream: copy this.stream, subject: this.chunkRoot.concat(other: id), chunk: chunk); }
+
+    // All chunks are sent: once the stream has them, say that they are the object.
+    fn Result<ObjectInfo, NatsError> complete(const ref ObjectMeta meta, const ref string id, int64 chunk, ref Upload up) {
+        Result<Unit, NatsError> kept = up.finish();
+        match (give kept) { case Ok(value: u): { } case Err(error: e): { up.abort(); return Result::Err(error: give e); } };
+        Fields f = meta.fields();
+        Fields o = f.inner(name: "options");
+        o.setNumber(name: "max_chunk_size", value: chunk);
+        f.setInner(name: "options", value: o);
+        f.setText(name: "bucket", value: this.name);
+        f.setText(name: "nuid", value: id);
+        f.setCount(name: "size", value: up.bytes());
+        f.setNumber(name: "chunks", value: up.chunks());
+        f.setText(name: "digest", value: up.digest());
+        string subject = this.metaRoot.concat(other: nameToken(name: meta.name()));
+        int32 round = 0;
+        while (round < ROUNDS) {
+            Result<Optional<ObjectInfo>, NatsError> looked = this.look(name: meta.name(), anyReplica: false);
+            Optional<ObjectInfo> before = match (give looked) { case Ok(value: x): give x; case Err(error: e): { up.abort(); return Result::Err(error: give e); } };
+            match (this.write(subject: subject, f: f, expected: sequenceOf(o: before))) {
+                case Stored(sequence: s): {
+                    // This object is there, whatever becomes of the chunks of the one before.
+                    this.forget(before: before);
+                    return Result::Ok(value: ObjectInfo.make(fields: give f, sequence: s, time: Optional::Some(value: unixNow())));
+                }
+                // Whoever replaced it purges its chunks.
+                case Passed: { this.forget(before: before); return Result::Ok(value: ObjectInfo.make(fields: give f, sequence: 0ui64, time: Optional::Some(value: unixNow()))); }
+                case Conflict: { }
+                case Refused(error: e): { up.abort(); return Result::Err(error: give e); }
+                // Its chunks stay: without them an object that is stored after all would be empty.
+                case Unknown(error: e): { return Result::Err(error: give e); }
+                // It was there and has been replaced, or it is as if it had been. It is not put again: whoever replaced it has
+                // purged its chunks, or is about to. Nor is anything purged here: what is there now may be the one before, which
+                // was described anew, or this one.
+                case Overtaken: { return Result::Ok(value: ObjectInfo.make(fields: give f, sequence: 0ui64, time: Optional::Some(value: unixNow()))); }
+            };
+            round = round + 1;
+        }
+        up.abort();
+        return Result::Err(error: busy(name: meta.name()));
+    }
+
+    // Publish metadata in place of what is at `expected`. The message has an id of its own, by which it is known again when an
+    // answer was lost.
+    fn Written write(const ref string subject, const ref Fields f, uint64 expected) {
+        string mark = freshId();
+        Headers rollup = Headers.empty();
+        _ = rollup.set(name: "Nats-Rollup", value: "sub");
+        PublishOptions options = PublishOptions.make();
+        _ = options.setId(id: copy mark);
+        options.setExpectedLastSubjectSequence(sequence: expected);
+        string body = f.json();
+        bool unsure = false;
+        int32 tries = 0;
+        while (true) {
+            tries = tries + 1;
+            bool again = false;
+            match (this.js.publishWith(subject: subject, headers: rollup, options: options, data: body.bytes())) {
+                case Ok(value: a): { if (!a.isDuplicate()) { return Written::Stored(sequence: a.sequence()); } again = true; }
+                case Err(error: e): {
+                    if (!certain(e: e)) {
+                        unsure = true;
+                        if (tries >= TRIES) { return Written::Unknown(error: give e); }
+                        if (e.apiCode() == IN_PROCESS) { sleep(d: Duration.fromMillis(ms: 250i64)); }
+                        continue;
+                    }
+                    if (!e.isConflict()) { if (unsure) { return Written::Unknown(error: give e); } return Written::Refused(error: give e); }
+                    if (!unsure) { return Written::Conflict; }
+                }
+            };
+            // An earlier try was stored, or may have been: what is there now tells.
+            match (this.js.getLastMessage(stream: this.stream, subject: subject)) {
+                case Ok(value: m): {
+                    bool mine = match (m.header(name: "Nats-Msg-Id")) { case Some(value: s): s == mark; case None: false; };
+                    if (mine) { return Written::Stored(sequence: m.sequence()); }
+                }
+                case Err(error: e): { if (e.apiCode() != NO_MESSAGE) { return Written::Unknown(error: give e); } }
+            };
+            if (again) { return Written::Passed; }
+            return Written::Overtaken;
+        }
+    }
+    // Of what was replaced: nobody can find its chunks any more.
+    fn void forget(const ref Optional<ObjectInfo> before) { match (before) { case Some(value: b): { if (!b.isDeleted()) { _ = this.purgeChunks(id: b.id()); } } case None: { } }; }
+    fn Result<Unit, NatsError> purgeChunks(const ref string id) {
+        Purge gone = Purge.all();
+        gone.setFilter(subject: this.chunkRoot.concat(other: id));
+        Result<uint64, NatsError> r = this.js.purgeStream(name: this.stream, what: gone);
+        return match (give r) { case Ok(value: n): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // ---- Get ----
+
+    // An object, to read chunk after chunk; None when there is none of that name. A link is followed.
+    public fn Result<Optional<ObjectReader>, NatsError> get(const ref string name) {
+        ObjectStore at = copy this;
+        string wanted = copy name;
+        int32 hops = 0;
+        int32 round = 0;
+        while (round < ROUNDS) {
+            Result<Optional<ObjectInfo>, NatsError> looked = at.info(name: wanted);
+            Optional<ObjectInfo> found = match (give looked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            ObjectInfo i = match (give found) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::None); } };
+            match (i.link()) {
+                case Some(value: l): {
+                    if (l.name().length() == 0) { return Result::Err(error: NatsError::Usage(detail: quoted(name: wanted).concat(other: " is a link to a bucket, not to an object"))); }
+                    hops = hops + 1;
+                    if (hops > HOPS) { return Result::Err(error: NatsError::Usage(detail: quoted(name: name).concat(other: " leads from link to link, and to no object"))); }
+                    if (l.bucket() != at.bucket()) {
+                        Result<ObjectStore, NatsError> opened = ObjectStore.open(js: copy this.js, bucket: copy l.bucket());
+                        ObjectStore other = match (give opened) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+                        other.setReadFromLeader(on: this.leaderOnly);
+                        at = give other;
+                    }
+                    wanted = copy l.name();
+                    continue;
+                }
+                case None: { }
+            };
+            if (i.size() == 0ui64) { return Result::Ok(value: Optional::Some(value: ObjectReader.nothing(store: give at, info: give i))); }
+            Result<OrderedMessages, NatsError> begun = at.chunksOf(info: i);
+            OrderedMessages chunks = match (give begun) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            if (chunks.pending() == 0ui64 || chunks.pending() < i.chunks()) {
+                // Put anew since it was looked up, or where it was looked up is behind; or its chunks have gone before it, by age.
+                at.setReadFromLeader(on: true);
+                if (at.hasStill(info: i)) { return Result::Err(error: NatsError::Value(detail: "the bytes of ".concat(other: quoted(name: wanted)).concat(other: " are gone: the bucket keeps them no longer"))); }
+                round = round + 1;
+                continue;
+            }
+            Result<ObjectReader, NatsError> reader = ObjectReader.over(store: give at, info: give i, chunks: give chunks);
+            return match (give reader) { case Ok(value: r): Result::Ok(value: Optional::Some(value: give r)); case Err(error: e): Result::Err(error: give e); };
+        }
+        return Result::Err(error: busy(name: name));
+    }
+    fn Result<OrderedMessages, NatsError> chunksOf(const ref ObjectInfo info) {
+        ConsumerConfig c = ConsumerConfig.ephemeral();
+        c.setFilter(subject: this.chunkRoot.concat(other: info.id()));
+        return this.js.orderedAhead(stream: this.stream, config: c, ahead: aheadFor(chunk: info.chunkSize()));
+    }
+    // Whether this version of an object is the present one. When nobody can say, it is.
+    fn bool hasStill(const ref ObjectInfo info) {
+        return match (this.look(name: info.name(), anyReplica: false)) {
+            case Ok(value: o): match (o) { case Some(value: now): now.id() == info.id() && !now.isDeleted(); case None: false; };
+            case Err(error: e): true;
+        };
+    }
+    fn Duration patience() { return this.js.timeout(); }
+    friend ObjectReader::more[hasStill, patience];
+
+    // All of an object at once.
+    public fn Result<Optional<DynamicArray<uint8>>, NatsError> getBytes(const ref string name) {
+        Result<Optional<ObjectReader>, NatsError> got = this.get(name: name);
+        Optional<ObjectReader> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        ObjectReader r = match (give found) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::None); } };
+        DynamicArray<uint8> all = DynamicArray.empty();
+        while (true) {
+            Result<Optional<DynamicArray<uint8>>, NatsError> next = r.next();
+            Optional<DynamicArray<uint8>> o = match (give next) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            DynamicArray<uint8> chunk = match (give o) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::Some(value: give all)); } };
+            all.addAll(items: chunk.view());
+        }
+    }
+    public fn Result<Optional<string>, NatsError> getText(const ref string name) {
+        Result<Optional<DynamicArray<uint8>>, NatsError> got = this.getBytes(name: name);
+        Optional<DynamicArray<uint8>> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        DynamicArray<uint8> all = match (give found) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::None); } };
+        Result<string, Utf8Error> t = decode(bytes: all.view());
+        return match (give t) { case Ok(value: s): Result::Ok(value: Optional::Some(value: give s)); case Err(error: e): Result::Err(error: NatsError::Value(detail: "the object is not text: ".concat(other: e.message()))); };
+    }
+    // Write an object to the file at `path`, in place of what is there. It takes that place at the end, whole and checked:
+    // until then it is written to a file beside it, and when it fails the one that was there is still there.
+    public fn Result<Optional<ObjectInfo>, NatsError> getFile(const ref string name, const ref string path) {
+        Result<Optional<ObjectReader>, NatsError> got = this.get(name: name);
+        Optional<ObjectReader> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        ObjectReader r = match (give found) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::None); } };
+        string part = path.concat(other: ".").concat(other: freshId()).concat(other: ".part");
+        Optional<NatsError> wrong = saveTo(part: part, r: r);
+        bool whole = match (wrong) { case Some(value: e): false; case None: true; };
+        if (whole) { match (rename(from: part, to: path)) { case Ok(value: u): { } case Err(error: e): { wrong = Optional::Some(value: NatsError::Local(error: e)); } }; }
+        match (give wrong) { case Some(value: e): { _ = removeFile(path: part); return Result::Err(error: give e); } case None: { } };
+        return Result::Ok(value: Optional::Some(value: copy r.info()));
+    }
+
+    // ---- About objects ----
+
+    // What the store has of an object, or of a link; None when there is none, or it was deleted.
+    public fn Result<Optional<ObjectInfo>, NatsError> info(const ref string name) {
+        Result<Optional<ObjectInfo>, NatsError> got = this.lastInfo(name: name);
+        Optional<ObjectInfo> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        bool there = match (o) { case Some(value: i): !i.isDeleted(); case None: false; };
+        if (!there) { return Result::Ok(value: Optional::None); }
+        return Result::Ok(value: give o);
+    }
+    // The same, with what is left of one that was deleted (`ObjectInfo.isDeleted`).
+    public fn Result<Optional<ObjectInfo>, NatsError> lastInfo(const ref string name) { return this.look(name: name, anyReplica: this.allowed && !this.leaderOnly); }
+    fn Result<Optional<ObjectInfo>, NatsError> look(const ref string name, bool anyReplica) {
+        Optional<NatsError> wrong = checkObject(name: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        string subject = this.metaRoot.concat(other: nameToken(name: name));
+        Result<StoredMessage, NatsError> got = Result::Err(error: NatsError::Timeout);
+        if (anyReplica) { got = this.js.getLastMessageDirect(stream: this.stream, subject: subject); } else { got = this.js.getLastMessage(stream: this.stream, subject: subject); }
+        StoredMessage m = match (give got) {
+            case Ok(value: x): give x;
+            case Err(error: e): { if (e.apiCode() == NO_MESSAGE) { return Result::Ok(value: Optional::None); } return Result::Err(error: give e); }
+        };
+        Result<ObjectInfo, NatsError> read = ObjectInfo.read(data: m.data(), sequence: m.sequence(), time: m.time());
+        return match (give read) { case Ok(value: i): Result::Ok(value: Optional::Some(value: give i)); case Err(error: e): Result::Err(error: give e); };
+    }
+
+    // Change an object's name, description, headers and metadata to what `meta` says: start from `ObjectInfo.meta`. Its bytes
+    // stay as they are, and so does its chunk size. None when there is no such object. A name that another object has is
+    // refused (`Usage`). A link to it does not follow it to a new name.
+    public fn Result<Optional<ObjectInfo>, NatsError> updateMeta(const ref string name, const ref ObjectMeta meta) {
+        Optional<NatsError> wrong = checkObject(name: meta.name());
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        string wanted = meta.name();
+        string subject = this.metaRoot.concat(other: nameToken(name: wanted));
+        int32 round = 0;
+        while (round < ROUNDS) {
+            Result<Optional<ObjectInfo>, NatsError> looked = this.look(name: name, anyReplica: false);
+            Optional<ObjectInfo> found = match (give looked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            ObjectInfo now = match (give found) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::None); } };
+            if (now.isDeleted()) { return Result::Ok(value: Optional::None); }
+            uint64 expected = now.seq;
+            if (wanted != name) {
+                Result<Optional<ObjectInfo>, NatsError> there = this.look(name: wanted, anyReplica: false);
+                Optional<ObjectInfo> other = match (give there) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+                bool taken = match (other) { case Some(value: o): !o.isDeleted(); case None: false; };
+                if (taken) { return Result::Err(error: NatsError::Usage(detail: "there is an object named ".concat(other: quoted(name: wanted)).concat(other: " already"))); }
+                expected = sequenceOf(o: other);
+            }
+            Fields f = now.described(meta: meta);
+            uint64 at = 0ui64;
+            bool settled = true;
+            match (this.write(subject: subject, f: f, expected: expected)) {
+                case Stored(sequence: s): { at = s; }
+                case Passed: { }
+                case Conflict: { settled = false; }
+                case Overtaken: { settled = false; }
+                case Refused(error: e): { return Result::Err(error: give e); }
+                case Unknown(error: e): { return Result::Err(error: give e); }
+            };
+            if (settled) {
+                if (wanted != name) {
+                    // What was the object under its old name, and nothing that was put there since.
+                    Purge old = Purge.all();
+                    old.setFilter(subject: this.metaRoot.concat(other: nameToken(name: name)));
+                    old.setBefore(sequence: now.seq + 1ui64);
+                    Result<uint64, NatsError> gone = this.js.purgeStream(name: this.stream, what: old);
+                    uint64 taken = match (give gone) { case Ok(value: n): n; case Err(error: e): { return Result::Err(error: give e); } };
+                    if (taken == 0ui64 && at > 0ui64) {
+                        // Somebody put, changed or deleted the object meanwhile, and the new name may lead to bytes that are gone.
+                        // It is taken back, and what is there now is renamed.
+                        Purge mine = Purge.all();
+                        mine.setFilter(subject: copy subject);
+                        mine.setBefore(sequence: at + 1ui64);
+                        Result<uint64, NatsError> back = this.js.purgeStream(name: this.stream, what: mine);
+                        match (give back) { case Ok(value: n): { } case Err(error: e): { return Result::Err(error: give e); } };
+                        round = round + 1;
+                        continue;
+                    }
+                }
+                return Result::Ok(value: Optional::Some(value: ObjectInfo.make(fields: give f, sequence: at, time: Optional::Some(value: unixNow()))));
+            }
+            round = round + 1;
+        }
+        return Result::Err(error: busy(name: name));
+    }
+
+    // Delete an object, or a link and not what it leads to: whether there was one. A marker stays, which tells watchers.
+    public fn Result<bool, NatsError> remove(const ref string name) {
+        string subject = this.metaRoot.concat(other: nameToken(name: name));
+        int32 round = 0;
+        while (round < ROUNDS) {
+            Result<Optional<ObjectInfo>, NatsError> looked = this.look(name: name, anyReplica: false);
+            Optional<ObjectInfo> found = match (give looked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            ObjectInfo now = match (give found) { case Some(value: x): give x; case None: { return Result::Ok(value: false); } };
+            bool there = !now.isDeleted();
+            bool settled = true;
+            if (there) {
+                Fields f = now.fields();
+                f.setCount(name: "size", value: 0ui64); f.setCount(name: "chunks", value: 0ui64); f.unset(name: "digest"); f.setFlag(name: "deleted", value: true);
+                match (this.write(subject: subject, f: f, expected: now.seq)) {
+                    case Conflict: { settled = false; }
+                    case Overtaken: { settled = false; }
+                    case Refused(error: e): { return Result::Err(error: give e); }
+                    case Unknown(error: e): { return Result::Err(error: give e); }
+                    case _: { }
+                };
+            }
+            if (settled) {
+                // Of one that was deleted already too: whoever did it may not have come this far.
+                Result<Unit, NatsError> gone = this.purgeChunks(id: now.id());
+                return match (give gone) { case Ok(value: u): Result::Ok(value: there); case Err(error: e): Result::Err(error: give e); };
+            }
+            round = round + 1;
+        }
+        return Result::Err(error: busy(name: name));
+    }
+
+    // ---- Links ----
+
+    // Have `name` lead to an object, of this bucket or of another: `get` then gets that one, as it is by then. It can take the
+    // place of another link, and of nothing else (`Usage`).
+    public fn Result<ObjectInfo, NatsError> addLink(const ref string name, const ref ObjectInfo target) {
+        if (target.isDeleted()) { return Result::Err(error: NatsError::Usage(detail: "a link cannot lead to an object that was deleted")); }
+        bool link = match (target.link()) { case Some(value: l): true; case None: false; };
+        if (link) { return Result::Err(error: NatsError::Usage(detail: "a link cannot lead to a link")); }
+        return this.linkTo(name: name, bucket: target.bucket(), object: target.name());
+    }
+    // Have `name` stand for a whole bucket. It cannot be got: `ObjectInfo.link` says which bucket to open.
+    public fn Result<ObjectInfo, NatsError> addBucketLink(const ref string name, const ref string bucket) {
+        Optional<NatsError> wrong = checkBucket(name: bucket);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return this.linkTo(name: name, bucket: bucket, object: "");
+    }
+    fn Result<ObjectInfo, NatsError> linkTo(const ref string name, const ref string bucket, const ref string object) {
+        Fields to = Fields.empty();
+        to.setText(name: "bucket", value: bucket);
+        if (object.length() > 0) { to.setText(name: "name", value: object); }
+        Fields options = Fields.empty();
+        options.setInner(name: "link", value: to);
+        Fields f = Fields.empty();
+        f.setText(name: "name", value: name);
+        f.setInner(name: "options", value: options);
+        f.setText(name: "bucket", value: this.name);
+        f.setText(name: "nuid", value: freshId());
+        f.setCount(name: "size", value: 0ui64);
+        f.setCount(name: "chunks", value: 0ui64);
+        int32 round = 0;
+        while (round < ROUNDS) {
+            Result<Optional<ObjectInfo>, NatsError> looked = this.look(name: name, anyReplica: false);
+            Optional<ObjectInfo> before = match (give looked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            bool taken = match (before) { case Some(value: b): !b.isDeleted() && match (b.link()) { case Some(value: l): false; case None: true; }; case None: false; };
+            if (taken) { return Result::Err(error: NatsError::Usage(detail: "there is an object named ".concat(other: quoted(name: name)).concat(other: " already"))); }
+            uint64 at = 0ui64;
+            bool settled = true;
+            match (this.write(subject: this.metaRoot.concat(other: nameToken(name: name)), f: f, expected: sequenceOf(o: before))) {
+                case Stored(sequence: s): { at = s; }
+                case Passed: { }
+                case Conflict: { settled = false; }
+                case Overtaken: { settled = false; }
+                case Refused(error: e): { return Result::Err(error: give e); }
+                case Unknown(error: e): { return Result::Err(error: give e); }
+            };
+            if (settled) { return Result::Ok(value: ObjectInfo.make(fields: give f, sequence: at, time: Optional::Some(value: unixNow()))); }
+            round = round + 1;
+        }
+        return Result::Err(error: busy(name: name));
+    }
+
+    // ---- The bucket ----
+
+    // The objects there are, links included, in the order they were last changed.
+    public fn Result<DynamicArray<ObjectInfo>, NatsError> list() {
+        Result<ObjectWatcher, NatsError> begun = this.watch(updatesOnly: false);
+        ObjectWatcher w = match (give begun) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        // One that changes meanwhile comes twice; the last word counts.
+        OrderedMap<string, ObjectInfo> seen = OrderedMap.empty();
+        bool whole = false;
+        while (!whole) {
+            Result<Optional<ObjectChange>, NatsError> got = w.next(timeout: Optional::Some(value: this.js.timeout()));
+            Optional<ObjectChange> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            ObjectChange c = match (give o) { case Some(value: x): give x; case None: { return Result::Err(error: NatsError::Timeout); } };
+            match (give c) {
+                case Object(info: i): {
+                    string n = i.name();
+                    _ = seen.remove(key: n);
+                    if (!i.isDeleted()) { seen.put(key: copy n, value: copy i); }
+                }
+                case UpToDate: { whole = true; }
+            };
+        }
+        DynamicArray<ObjectInfo> all = DynamicArray.empty();
+        foreach (string n in seen) { all.add(item: copy seen.getRef(key: n)); }
+        return Result::Ok(value: give all);
+    }
+    // Watch the objects: first what there is, deletions included, then each change as it is made; with `updatesOnly`, the
+    // changes alone. An object is told of once it is whole.
+    public fn Result<ObjectWatcher, NatsError> watch(bool updatesOnly) {
+        ConsumerConfig c = ConsumerConfig.ephemeral();
+        c.setFilter(subject: this.metaRoot.concat(other: ">"));
+        if (updatesOnly) { c.setDeliver(from: Deliver::New); } else { c.setDeliver(from: Deliver::LastPerSubject); }
+        Result<OrderedMessages, NatsError> begun = this.js.orderedWith(stream: this.stream, config: c);
+        OrderedMessages all = match (give begun) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: ObjectWatcher.make(feed: Feed.make(messages: give all, updatesOnly: updatesOnly)));
+    }
+    // Let nothing in the bucket be changed any more, for good.
+    public fn Result<Unit, NatsError> seal() {
+        Result<StreamInfo, NatsError> got = this.js.streamInfo(name: this.stream);
+        StreamInfo info = match (give got) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+        StreamConfig c = info.config();
+        c.setField(name: "sealed", json: "true");
+        Result<StreamInfo, NatsError> done = this.js.updateStream(config: c);
+        return match (give done) { case Ok(value: i): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
+    }
+    public fn Result<ObjectStoreStatus, NatsError> status() {
+        Result<StreamInfo, NatsError> got = this.js.streamInfo(name: this.stream);
+        return match (give got) { case Ok(value: i): Result::Ok(value: ObjectStoreStatus.of(info: give i)); case Err(error: e): Result::Err(error: give e); };
+    }
+}
+
+// Whether a publish that failed so has certainly stored nothing. When the connection was lost, or no answer came, it may have.
+fn bool certain(const ref NatsError e) {
+    return match (e) {
+        case Api(error: a): e.apiCode() != IN_PROCESS;
+        case Subject(detail: d): true;
+        case Usage(detail: d): true;
+        case MaxPayload(size: n, limit: l): true;
+        case PendingFull: true;
+        case NoResponders: true;
+        case _: false;
+    };
+}
+fn string freshId() { Nuid ids = Nuid.make(); return ids.next(); }
+fn string quoted(const ref string name) { return "\"".concat(other: name).concat(other: "\""); }
+fn NatsError busy(const ref string name) { return NatsError::Usage(detail: quoted(name: name).concat(other: " is changed by others again and again")); }
+// What a change is to follow: 0 when there is nothing yet.
+fn uint64 sequenceOf(const ref Optional<ObjectInfo> o) { return match (o) { case Some(value: i): i.place(); case None: 0ui64; }; }
+
+fn Optional<NatsError> saveTo(const ref string part, ref ObjectReader r) {
+    Result<File, IoError> made = File.open(path: part, mode: OpenMode::CreateNew);
+    File file = match (give made) { case Ok(value: f): give f; case Err(error: e): { return Optional::Some(value: NatsError::Local(error: e)); } };
+    while (true) {
+        Result<Optional<DynamicArray<uint8>>, NatsError> next = r.next();
+        Optional<DynamicArray<uint8>> o = match (give next) { case Ok(value: x): give x; case Err(error: e): { return Optional::Some(value: give e); } };
+        DynamicArray<uint8> chunk = match (give o) { case Some(value: x): give x; case None: { return Optional::None; } };
+        match (writeAll(w: file, bytes: chunk.view())) { case Ok(value: u): { } case Err(error: e): { return Optional::Some(value: NatsError::Local(error: e)); } };
+    }
+}

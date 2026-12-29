@@ -1,0 +1,118 @@
+import { std::collections::View, std::collections::DynamicArray, std::digest::sha256::Sha256, std::io::IoError, std::io::IoErrorKind, std::io::Reader, std::time::Duration,
+         nats::NatsError, nats::Message, nats::wire::Deadline, nats::wire::digestText, nats::wire::readDigest, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::shorter,
+         ObjectInfo, ObjectStore };
+export { ObjectReader };
+
+// How long an object's next chunk may take before that is the end. A server that dies costs the reader 10 s, or some more.
+comptime int64 PATIENCE_S = 30i64;
+
+type enum Reading { Going, Whole, Failed }
+
+// An object as it comes (`ObjectStore.get`), in the order it was put: with `next` a chunk at a time, or as a
+// `std::io::Reader`, for whatever reads one. About 8 MiB of it wait here at most.
+//
+// The end, `None`, means that it is whole and that its digest is right. The digest is that of all its bytes, so the chunks
+// before the last are handed out before it can be checked: whoever acts on them must be able to take that back. The last one
+// is handed out only when it is right.
+//
+// It goes on after the connection was lost, or a server restarted. It stays in the isolate that got it; an `ObjectStore` can
+// be sent to another, to get it there.
+type resource ObjectReader implements Reader {
+    ObjectStore store;
+    ObjectInfo about;
+    Optional<OrderedMessages> chunks;
+    Sha256 hash;
+    DynamicArray<uint8> want;
+    Reading state;
+    // What `read` has taken and not handed out yet, from `at` on; and why it failed.
+    DynamicArray<uint8> rest;
+    isize at = 0;
+    Optional<NatsError> why;
+
+    ctor make(ObjectStore store, ObjectInfo info, Optional<OrderedMessages> chunks, DynamicArray<uint8> want, Reading state) {
+        this.store = give store; this.about = give info; this.chunks = give chunks; this.hash = Sha256.make(); this.want = give want; this.state = state;
+        this.rest = DynamicArray.empty(); this.why = Optional::None;
+    }
+    // An object with no bytes.
+    ctor nothing(ObjectStore store, ObjectInfo info) { return ObjectReader.make(store: give store, info: give info, chunks: Optional::None, want: DynamicArray.empty(), state: Reading::Whole); }
+    ctor Result<ObjectReader, NatsError> over(ObjectStore store, ObjectInfo info, OrderedMessages chunks) {
+        Result<DynamicArray<uint8>, NatsError> digest = readDigest(text: info.digest());
+        DynamicArray<uint8> want = match (give digest) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: ObjectReader.make(store: give store, info: give info, chunks: Optional::Some(value: give chunks), want: give want, state: Reading::Going));
+    }
+    friend ObjectStore::get[nothing, over];
+
+    // The object, which for a link is the one it led to.
+    public const fn const ref ObjectInfo info() { return this.about; }
+
+    // The next chunk, waiting for it; None after the last. After an error there is no more: `Value` when the bytes are not
+    // those that were put, or when the object was replaced or deleted while it was read; `Timeout` when nothing came for 30 s.
+    public fn Result<Optional<DynamicArray<uint8>>, NatsError> next() {
+        if (this.at < this.rest.length()) {
+            DynamicArray<uint8> left = DynamicArray.empty();
+            left.addAll(items: this.rest.slice(from: this.at, count: this.rest.length() - this.at));
+            this.at = this.rest.length();
+            return Result::Ok(value: Optional::Some(value: give left));
+        }
+        return this.more();
+    }
+
+    fn Result<Optional<DynamicArray<uint8>>, NatsError> more() {
+        if (this.state == Reading::Whole) { return Result::Ok(value: Optional::None); }
+        if (this.state == Reading::Failed) { return Result::Err(error: NatsError::Ended); }
+        Deadline until = Deadline.after(span: Duration.fromSecs(s: PATIENCE_S));
+        while (true) {
+            Result<Optional<Delivery>, NatsError> got = Result::Ok(value: Optional::None);
+            match (this.chunks) { case Some(value: c): { got = c.next(timeout: Optional::Some(value: shorter(a: this.store.patience(), b: until.remaining()))); } case None: { } };
+            Optional<Delivery> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return this.fail(why: give e); } };
+            Delivery d = match (give o) { case Some(value: x): give x; case None: {
+                if (!this.store.hasStill(info: this.about)) { return this.fail(why: NatsError::Value(detail: "the object was replaced or deleted while it was read")); }
+                if (until.hasPassed()) { return this.fail(why: NatsError::Timeout); }
+                continue;
+            } };
+            bool last = d.pending() == 0i64;
+            Message m = give d.intoMessage();
+            DynamicArray<uint8> chunk = give m.intoData();
+            this.hash.update(bytes: chunk.view());
+            if (last) {
+                InlineArray<uint8>#(32) have = this.hash.finish();
+                isize i = 0;
+                bool same = true;
+                while (i < 32) { if (have.view()[i] != this.want[i]) { same = false; } i = i + 1; }
+                if (!same) { return this.fail(why: NatsError::Value(detail: "the object's bytes are not those that were put: their digest is ".concat(other: digestText(hash: have.view())).concat(other: ", and not ").concat(other: this.about.digest()))); }
+                this.state = Reading::Whole;
+                this.chunks = Optional::None;
+            }
+            return Result::Ok(value: Optional::Some(value: give chunk));
+        }
+    }
+    fn Result<Optional<DynamicArray<uint8>>, NatsError> fail(NatsError why) { this.state = Reading::Failed; this.chunks = Optional::None; return Result::Err(error: give why); }
+
+    // `std::io::Reader`: 0 is the end, whole and checked. An `IoError` says little; `error` has the whole of it.
+    public fn Result<isize, IoError> read(View<uint8> into) {
+        if (into.length() == 0) { return Result::Ok(value: 0); }
+        while (this.at >= this.rest.length()) {
+            Result<Optional<DynamicArray<uint8>>, NatsError> got = this.more();
+            match (give got) {
+                case Ok(value: o): {
+                    match (give o) { case Some(value: chunk): { this.rest = give chunk; this.at = 0; } case None: { return Result::Ok(value: 0); } };
+                }
+                case Err(error: e): {
+                    IoErrorKind kind = match (e) { case Value(detail: d): IoErrorKind::InvalidData; case Timeout: IoErrorKind::TimedOut; case Closed: IoErrorKind::NotConnected; case _: IoErrorKind::Other; };
+                    // `Ended`, which is all that comes after the first, is not worth keeping.
+                    bool after = match (e) { case Ended: true; case _: false; };
+                    if (after) { return Result::Err(error: IoError.make(kind: kind)); }
+                    this.why = Optional::Some(value: give e);
+                    return Result::Err(error: IoError.make(kind: kind));
+                }
+            };
+        }
+        isize n = this.rest.length() - this.at;
+        if (n > into.length()) { n = into.length(); }
+        into.slice(from: 0, count: n).copyFrom(source: this.rest.slice(from: this.at, count: n));
+        this.at = this.at + n;
+        return Result::Ok(value: n);
+    }
+    // Why `read` failed, when it did.
+    public const fn const ref Optional<NatsError> error() { return this.why; }
+}

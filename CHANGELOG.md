@@ -18,4 +18,5 @@ The first version. Needs **kama ≥ 0.9.1331**.
 - **JetStream**: publishing with acknowledgements, ids and expectations; streams, consumers and stored messages managed; pull
   consumers read in batches, one at a time or for ever; ordered reading.
 - **Key-value buckets**: put, get, create, update by revision, delete, purge, history, keys, watch, and expiry per key.
+- **Object stores**: files and streams of bytes put, got and checked against their digest; metadata, links, list, watch, seal.
 - `nats::nkeys`: nkeys made, read and used to sign.

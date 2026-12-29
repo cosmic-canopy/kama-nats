@@ -51,7 +51,7 @@ type resource ConsumerConfig implements Sendable, Copyable<This>(bare: give) {
 
     // Take its names away, for one that gets new ones as it goes.
     fn void unname() { this.f.unset(name: "name"); this.f.unset(name: "durable_name"); }
-    friend JetStream::orderedWith[unname];
+    friend JetStream::orderedAhead[unname];
 
     public fn void setName(string name) { this.f.setText(name: "name", value: name); }
     public fn void setDescription(string text) { this.f.setText(name: "description", value: text); }

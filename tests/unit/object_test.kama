@@ -1,0 +1,506 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Locked, std::digest::sha256::Sha256, std::encoding::base64::encode, std::encoding::base64::decode, std::encoding::base64::DecodeError,
+         std::io::IoError, std::io::IoErrorKind, std::io::Reader, std::collections::View, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::wire::Core, nats::wire::Fields,
+         nats::wire::nameToken, nats::wire::checkObject, nats::wire::checkId, nats::wire::digestText, nats::wire::readDigest,
+         nats::jetstream::JetStream, nats::object::ObjectStore, nats::object::ObjectMeta, nats::object::ObjectInfo, nats::object::ObjectReader,
+         objectVectors, fakeClient, infoOf, check, same, some, textOf };
+export { objectTests };
+
+// An object store against a server that is played: it keeps one bucket, "b", in memory as a stream would, and does the wrong
+// thing once, when it was told to ("arm"). What a real server does is in tests/integration.
+
+comptime string INFO = "{\"max_payload\":1000000,\"headers\":true}";
+
+type resource Shelf implements Sendable {
+    Locked<Core> core;
+    int64 muxSid = 0i64;
+    int64 pullSid = 0i64;
+    // What is to go wrong at the next chance.
+    string trouble = "";
+    // The messages: subject, header block, data, sequence.
+    DynamicArray<string> subjects;
+    DynamicArray<string> heads;
+    DynamicArray<string> bodies;
+    DynamicArray<uint64> seqs;
+    uint64 last = 0ui64;
+    DynamicArray<string> marks;
+    int32 rivals = 0;
+    bool clustered = false;
+    // How many messages the last request asked for.
+    int64 batch = 0i64;
+    // An older answer, which a replica that is behind still gives.
+    string staleBody = "";
+    // The consumer there is.
+    string filter = "";
+    uint64 from = 0ui64;
+    uint64 given = 0ui64;
+    bool over = false;
+
+    ctor make(Locked<Core> core) {
+        this.core = give core; this.subjects = DynamicArray.empty(); this.heads = DynamicArray.empty(); this.bodies = DynamicArray.empty(); this.seqs = DynamicArray.empty();
+        this.marks = DynamicArray.empty();
+    }
+    friend shelf[make];
+    friend keep[run];
+
+    fn void hand(int64 sid, string subject, string reply, Headers headers, const ref string body) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        data.addAll(items: body.bytes());
+        isize n = data.length();
+        borrow this.core.lock().value() as c { c.deliver(sid: sid, message: Message.make(subject: give subject, reply: give reply, headers: give headers, status: StatusLine.none(), data: give data, wireSize: n)); }
+    }
+    fn void answer(string to, const ref string body) { this.hand(sid: this.muxSid, subject: give to, reply: "", headers: Headers.empty(), body: body); }
+    fn void refuse(string to, int32 code, string words) { this.answer(to: give to, body: "{\"error\":{\"code\":400,\"err_code\":${code},\"description\":\"${words}\"}}"); }
+    unsafe fn void reconnect() {
+        DynamicArray<uint8> none = DynamicArray.empty();
+        borrow this.core.lock().value() as c { c.lose(taken: none.view(), written: 0, why: "cut", error: Optional::None); }
+        sleep(d: Duration.fromMillis(ms: 30i64));
+        ServerInfo info = infoOf(json: INFO);
+        borrow this.core.lock().value() as c { c.open(info: give info, place: "one:1"); }
+    }
+
+    // ---- The stream ----
+
+    fn void store(string subject, string head, string body) {
+        this.last = this.last + 1ui64;
+        this.subjects.add(item: give subject); this.heads.add(item: give head); this.bodies.add(item: give body); this.seqs.add(item: this.last);
+    }
+    // Forget what has this subject and comes before `before`; the first of it alone, when `one`.
+    fn int32 purge(const ref string subject, uint64 before, bool one) {
+        DynamicArray<string> s = DynamicArray.empty(); DynamicArray<string> h = DynamicArray.empty(); DynamicArray<string> b = DynamicArray.empty(); DynamicArray<uint64> n = DynamicArray.empty();
+        int32 gone = 0;
+        isize i = 0;
+        while (i < this.seqs.length()) {
+            if (this.subjects[i] == subject && this.seqs[i] < before && !(one && gone > 0)) { gone = gone + 1; }
+            else { s.add(item: copy this.subjects[i]); h.add(item: copy this.heads[i]); b.add(item: copy this.bodies[i]); n.add(item: this.seqs[i]); }
+            i = i + 1;
+        }
+        this.subjects = give s; this.heads = give h; this.bodies = give b; this.seqs = give n;
+        return gone;
+    }
+    fn isize lastOf(const ref string subject) {
+        isize i = this.seqs.length() - 1;
+        while (i >= 0) { if (this.subjects[i] == subject) { return i; } i = i - 1; }
+        return -1;
+    }
+    fn Fields described(const ref string subject) {
+        isize i = this.lastOf(subject: subject);
+        if (i < 0) { return Fields.empty(); }
+        return fieldsIn(s: this.bodies[i]);
+    }
+    // Another client puts an object where `subject` says.
+    fn void rival(const ref string subject, const ref string name) {
+        Fields f = this.described(subject: subject);
+        string old = f.text(name: "nuid");
+        this.rivals = this.rivals + 1;
+        int32 n = this.rivals;
+        this.store(subject: "$O.b.C.RIVAL${n}", head: "", body: "theirs");
+        this.meta(subject: subject, name: name, id: "RIVAL${n}", bytes: "theirs", chunks: 1ui64);
+        if (old.length() > 0) { _ = this.purge(subject: "$O.b.C.".concat(other: old), before: 1000000ui64, one: false); }
+    }
+    fn void meta(const ref string subject, const ref string name, const ref string id, const ref string bytes, uint64 chunks) {
+        Fields f = Fields.empty();
+        f.setText(name: "name", value: name); f.setText(name: "bucket", value: "b"); f.setText(name: "nuid", value: id);
+        f.setCount(name: "size", value: cast<uint64>(bytes.length())); f.setCount(name: "chunks", value: chunks); f.setText(name: "digest", value: digestOf(s: bytes));
+        _ = this.purge(subject: subject, before: 1000000ui64, one: false);
+        this.store(subject: copy subject, head: "NATS/1.0\r\nNats-Msg-Id: ${id}\r\n\r\n", body: f.json());
+    }
+    // Chunks that the present metadata of a name leads to, those that none does, and the names there are.
+    fn string count() {
+        DynamicArray<string> live = DynamicArray.empty();
+        int32 named = 0;
+        isize i = 0;
+        while (i < this.seqs.length()) { if (this.subjects[i].startsWith(prefix: "$O.b.M.")) { named = named + 1; live.add(item: "$O.b.C.".concat(other: fieldsIn(s: this.bodies[i]).text(name: "nuid"))); } i = i + 1; }
+        int32 own = 0;
+        int32 stray = 0;
+        i = 0;
+        while (i < this.seqs.length()) {
+            if (this.subjects[i].startsWith(prefix: "$O.b.C.")) {
+                bool found = false;
+                foreach (const ref string s in live) { if (s == this.subjects[i]) { found = true; } }
+                if (found) { own = own + 1; } else { stray = stray + 1; }
+            }
+            i = i + 1;
+        }
+        return "${named} named, ${own} of theirs, ${stray} stray";
+    }
+
+    // ---- What is asked ----
+
+    unsafe fn void run() {
+        while (!this.over) {
+            DynamicArray<uint8> out = DynamicArray.empty();
+            borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+            isize at = 0;
+            while (at < out.length()) {
+                isize end = at;
+                while (out[end] != 10ui8) { end = end + 1; }
+                string line = textOf(bytes: out.slice(from: at, count: end - at - 1));
+                at = end + 1;
+                DynamicArray<string> w = DynamicArray.empty();
+                foreach (string p in line.split(separator: " ")) { w.add(item: give p); }
+                if (w[0] == "SUB") {
+                    int64 sid = numberIn(s: w[w.length() - 1]);
+                    if (w[1].endsWith(suffix: ".*")) { this.muxSid = sid; } else { this.pullSid = sid; }
+                } else if (w[0] == "PUB" || w[0] == "HPUB") {
+                    bool headed = w[0] == "HPUB";
+                    isize size = cast<isize>(numberIn(s: w[w.length() - 1]));
+                    isize top = 0;
+                    isize least = 4;
+                    if (headed) { top = cast<isize>(numberIn(s: w[w.length() - 2])); least = 5; }
+                    string head = textOf(bytes: out.slice(from: at, count: top));
+                    string body = textOf(bytes: out.slice(from: at + top, count: size - top));
+                    at = at + size + 2;
+                    string reply = "";
+                    if (w.length() >= least) { reply = copy w[2]; }
+                    this.asked(subject: copy w[1], reply: give reply, head: give head, body: give body);
+                }
+            }
+            sleep(d: Duration.fromMillis(ms: 1i64));
+        }
+    }
+    unsafe fn void asked(string subject, string reply, string head, string body) {
+        if (subject == "stop") { this.over = true; return; }
+        if (subject == "batch") { int64 n = this.batch; this.answer(to: give reply, body: "${n}"); return; }
+        if (subject == "count") { string c = this.count(); this.answer(to: give reply, body: c); return; }
+        if (subject == "arm") { this.arm(what: give body); this.answer(to: give reply, body: ""); return; }
+        if (subject.startsWith(prefix: "$O.b.")) { this.published(subject: give subject, reply: give reply, head: give head, body: give body); return; }
+        if (subject.startsWith(prefix: "$JS.API.STREAM.INFO.")) {
+            bool any = this.trouble == "behind";
+            this.answer(to: give reply, body: "{\"config\":{\"name\":\"OBJ_b\",\"allow_direct\":${any}}}");
+            return;
+        }
+        if (subject.startsWith(prefix: "$JS.API.DIRECT.GET.OBJ_b.")) {
+            Headers h = Headers.empty();
+            string of = subject.substring(start: "$JS.API.DIRECT.GET.OBJ_b.".length(), end: subject.length());
+            _ = h.add(name: "Nats-Stream", value: "OBJ_b"); _ = h.add(name: "Nats-Subject", value: give of); _ = h.add(name: "Nats-Sequence", value: "1"); _ = h.add(name: "Nats-Time-Stamp", value: "2026-01-02T03:04:05Z");
+            string stale = copy this.staleBody;
+            this.hand(sid: this.muxSid, subject: give reply, reply: "", headers: give h, body: stale);
+            return;
+        }
+        if (subject.startsWith(prefix: "$JS.API.STREAM.MSG.GET.")) {
+            isize i = this.lastOf(subject: fieldsIn(s: body).text(name: "last_by_subj"));
+            if (i < 0) { this.answer(to: give reply, body: "{\"error\":{\"code\":404,\"err_code\":10037,\"description\":\"no message found\"}}"); return; }
+            Fields m = Fields.empty();
+            m.setText(name: "subject", value: this.subjects[i]); m.setCount(name: "seq", value: this.seqs[i]); m.setText(name: "time", value: "2026-01-02T03:04:05Z");
+            m.setText(name: "hdrs", value: encode(bytes: this.heads[i].bytes())); m.setText(name: "data", value: encode(bytes: this.bodies[i].bytes()));
+            Fields f = Fields.empty();
+            f.setInner(name: "message", value: m);
+            this.answer(to: give reply, body: f.json());
+            return;
+        }
+        if (subject.startsWith(prefix: "$JS.API.STREAM.PURGE.")) {
+            Fields f = fieldsIn(s: body);
+            uint64 before = 1000000ui64;
+            if (f.has(name: "seq")) { before = f.count(name: "seq"); }
+            int32 n = this.purge(subject: f.text(name: "filter"), before: before, one: false);
+            this.answer(to: give reply, body: "{\"success\":true,\"purged\":${n}}");
+            return;
+        }
+        if (subject.startsWith(prefix: "$JS.API.CONSUMER.CREATE.")) {
+            Fields c = fieldsIn(s: body).inner(name: "config");
+            this.filter = c.text(name: "filter_subject");
+            this.from = c.count(name: "opt_start_seq");
+            this.given = 0ui64;
+            int64 n = this.waiting();
+            this.answer(to: give reply, body: "{\"name\":\"c\",\"config\":{\"name\":\"c\"},\"num_pending\":${n},\"delivered\":{\"consumer_seq\":0,\"stream_seq\":0}}");
+            return;
+        }
+        if (subject.startsWith(prefix: "$JS.API.CONSUMER.MSG.NEXT.")) { this.batch = fieldsIn(s: body).number(name: "batch"); this.deliver(inbox: reply, most: this.batch); return; }
+    }
+    fn int64 waiting() {
+        int64 n = 0i64;
+        isize i = 0;
+        while (i < this.seqs.length()) { if (this.subjects[i] == this.filter && this.seqs[i] >= this.from) { n = n + 1i64; } i = i + 1; }
+        return n;
+    }
+    fn void deliver(const ref string inbox, int64 most) {
+        int64 left = this.waiting();
+        int64 n = 0i64;
+        isize i = 0;
+        while (i < this.seqs.length() && n < most) {
+            if (this.subjects[i] == this.filter && this.seqs[i] >= this.from) {
+                n = n + 1i64;
+                left = left - 1i64;
+                this.given = this.given + 1ui64;
+                uint64 s = this.seqs[i];
+                uint64 d = this.given;
+                string body = copy this.bodies[i];
+                bool lost = this.trouble == "lost" && n == 2i64;
+                if (this.trouble == "bent" && left == 0i64) { body = body.toUpper(); }
+                if (!lost) { this.hand(sid: this.pullSid, subject: copy inbox, reply: "$JS.ACK.OBJ_b.c.1.${s}.${d}.1700000000000000000.${left}", headers: Headers.empty(), body: body); }
+                if (this.trouble == "replaced") { this.trouble = ""; this.rival(subject: metaOf(name: "x"), name: "x"); return; }
+                this.from = s + 1ui64;
+            }
+            i = i + 1;
+        }
+        if (this.trouble == "lost" && n > 1i64) { this.trouble = ""; }
+    }
+    fn void arm(string what) {
+        string x = metaOf(name: "x");
+        if (what == "behind") { this.staleBody = copy this.bodies[this.lastOf(subject: x)]; this.rival(subject: x, name: "x"); }
+        if (what == "expired") { _ = this.purge(subject: "$O.b.C.".concat(other: this.described(subject: x).text(name: "nuid")), before: 1000000ui64, one: true); }
+        if (what == "clustered") { this.clustered = true; return; }
+        this.trouble = give what;
+    }
+    unsafe fn void published(string subject, string reply, string head, string body) {
+        bool described = subject.startsWith(prefix: "$O.b.M.");
+        if (!described) {
+            if (this.trouble == "full" && body.startsWith(prefix: "c")) { this.trouble = ""; this.refuse(to: give reply, code: 10077, words: "maximum bytes exceeded"); return; }
+            this.store(subject: give subject, head: give head, body: give body);
+            uint64 n = this.last;
+            this.answer(to: give reply, body: "{\"stream\":\"OBJ_b\",\"seq\":${n}}");
+            return;
+        }
+        if (this.trouble == "silent") { return; }
+        if (this.trouble == "rival") { this.trouble = ""; this.rival(subject: subject, name: "x"); }
+        string mark = headerIn(head: head, name: "Nats-Msg-Id");
+        bool again = false;
+        foreach (const ref string m in this.marks) { if (m == mark) { again = true; } }
+        // A stream with replicas looks at the id first, one without at the sequence.
+        if (again && this.clustered) { this.answer(to: give reply, body: "{\"stream\":\"OBJ_b\",\"seq\":1,\"duplicate\":true}"); return; }
+        string expected = headerIn(head: head, name: "Nats-Expected-Last-Subject-Sequence");
+        isize i = this.lastOf(subject: subject);
+        uint64 there = 0ui64;
+        if (i >= 0) { there = this.seqs[i]; }
+        if (expected.length() > 0 && expected != "${there}") { this.answer(to: give reply, body: "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence: ${there}\"}}"); return; }
+        if (again) { this.answer(to: give reply, body: "{\"stream\":\"OBJ_b\",\"seq\":1,\"duplicate\":true}"); return; }
+        this.marks.add(item: copy mark);
+        if (headerIn(head: head, name: "Nats-Rollup") == "sub") { _ = this.purge(subject: subject, before: 1000000ui64, one: false); }
+        this.store(subject: copy subject, head: give head, body: give body);
+        uint64 n = this.last;
+        string t = copy this.trouble;
+        this.trouble = "";
+        if (t == "unanswered") { return; }
+        if (t == "cut") { this.reconnect(); return; }
+        if (t == "overtaken") { this.rival(subject: subject, name: "x"); return; }
+        if (t == "raced") { this.rival(subject: metaOf(name: "x"), name: "x"); }
+        this.answer(to: give reply, body: "{\"stream\":\"OBJ_b\",\"seq\":${n}}");
+    }
+}
+fn void keep(Shelf kept) { kept.run(); }
+
+fn string metaOf(const ref string name) { return "$O.b.M.".concat(other: nameToken(name: name)); }
+fn Fields fieldsIn(const ref string s) { return match (Fields.parse(bytes: s.bytes())) { case Ok(value: f): give f; case Err(error: e): Fields.empty(); }; }
+fn string digestOf(const ref string s) { Sha256 h = Sha256.make(); h.update(bytes: s.bytes()); InlineArray<uint8>#(32) d = h.finish(); return digestText(hash: d.view()); }
+fn string headerIn(const ref string head, const ref string name) {
+    string start = name.concat(other: ": ");
+    foreach (string l in head.split(separator: "\r\n")) { if (l.startsWith(prefix: start)) { return l.substring(start: start.length(), end: l.length()); } }
+    return "";
+}
+fn int64 numberIn(const ref string s) { int64 n = 0i64; foreach (uint8 b in s) { if (b >= 48ui8 && b <= 57ui8) { n = n * 10i64 + cast<int64>(b - 48ui8); } } return n; }
+
+fn Client shelf(ref DynamicArray<Isolate> running) {
+    Locked<Core> core = Locked.make(value: Core.make(limit: 1000000i64, inbox: "_INBOX"));
+    ServerInfo info = infoOf(json: INFO);
+    borrow core.lock().value() as c { c.openFirst(info: give info, place: "one:1"); }
+    Client client = fakeClient(core: copy core);
+    Isolate server = spawn keep(kept: Shelf.make(core: give core));
+    running.add(item: give server);
+    return give client;
+}
+fn string tell(ref Client c, const ref string subject, const ref string text) {
+    return match (c.requestText(subject: subject, text: text, timeout: Duration.fromSecs(s: 10i64))) { case Ok(value: m): textOf(bytes: m.data()); case Err(error: e): { panic(msg: "the played server does not answer: ".concat(other: e.message())); } };
+}
+fn ObjectStore opened(ref Client c) {
+    JetStream js = JetStream.of(client: copy c);
+    _ = js.setTimeout(limit: Duration.fromMillis(ms: 400i64));
+    return match (ObjectStore.open(js: give js, bucket: "b")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
+}
+// What it hands out, a few bytes at a time, and then an end or a failure.
+type resource Dripping implements Reader {
+    string text;
+    isize at = 0;
+    bool fails;
+    ctor make(string text, bool fails) { this.text = give text; this.fails = fails; }
+    friend putAs[make];
+    friend nothing[make];
+    public fn Result<isize, IoError> read(View<uint8> into) {
+        isize n = 0;
+        while (n < 3 && n < into.length() && this.at < this.text.length()) { into[n] = this.text[this.at]; n = n + 1; this.at = this.at + 1; }
+        if (n == 0 && this.fails) { return Result::Err(error: IoError.make(kind: IoErrorKind::PermissionDenied)); }
+        return Result::Ok(value: n);
+    }
+}
+fn string putAs(ref ObjectStore s, string name, string text, bool fails) {
+    ObjectMeta meta = ObjectMeta.make(name: give name);
+    _ = meta.setChunkSize(bytes: 4);
+    Dripping from = Dripping.make(text: give text, fails: fails);
+    return match (s.put(meta: meta, from: from)) { case Ok(value: i): { uint64 n = i.size(); uint64 c = i.chunks(); := "${n} in ${c}"; } case Err(error: e): "! ".concat(other: e.message()); };
+}
+fn string gotten(ref ObjectStore s, const ref string name) {
+    return match (s.getText(name: name)) { case Ok(value: o): match (o) { case Some(value: t): copy t; case None: "-"; }; case Err(error: e): "! ".concat(other: e.message()); };
+}
+
+fn int32 objectTests() {
+    int32 failed = 0;
+    failed = failed + names();
+    failed = failed + descriptions();
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    failed = failed + puts(running: running);
+    failed = failed + gets(running: running);
+    return failed;
+}
+
+fn int32 names() {
+    int32 failed = 0;
+    DynamicArray<string> v = objectVectors();
+    isize i = 0;
+    while (i < v.length()) {
+        DynamicArray<uint8> data = match (decode(text: v[i])) { case Ok(value: x): give x; case Err(error: e): DynamicArray.empty(); };
+        Sha256 h = Sha256.make();
+        h.update(bytes: data.view());
+        InlineArray<uint8>#(32) d = h.finish();
+        failed = failed + same(got: digestText(hash: d.view()), want: copy v[i + 1], what: "nats.go's digest");
+        bool back = match (readDigest(text: v[i + 1])) { case Ok(value: x): x.length() == 32 && x[0] == d.view()[0] && x[31] == d.view()[31]; case Err(error: e): false; };
+        failed = failed + check(ok: back, what: "a digest reads back");
+        i = i + 2;
+    }
+    failed = failed + check(ok: v.length() == 4, what: "there are vectors");
+    // By Go's base64.URLEncoding.
+    failed = failed + same(got: nameToken(name: "a"), want: "YQ==", what: "a name's token has its padding");
+    failed = failed + same(got: nameToken(name: "foo?bar>baz~ü"), want: "Zm9vP2Jhcj5iYXp-w7w=", what: "and the letters of a URL");
+    failed = failed + check(ok: some::<NatsError>(o: checkObject(name: "")) && !some::<NatsError>(o: checkObject(name: " a.b>*/ü ")), what: "any text is a name, and none is not");
+    string wide = "";
+    while (wide.length() < 2048) { wide = wide.concat(other: "0123456789abcdef"); }
+    failed = failed + check(ok: !some::<NatsError>(o: checkObject(name: wide)) && some::<NatsError>(o: checkObject(name: wide.concat(other: "x"))), what: "a name is 2,048 bytes at most");
+    failed = failed + check(ok: checkId(id: "abcDEF019-_") && !checkId(id: "") && !checkId(id: "a.b") && !checkId(id: "*") && !checkId(id: ">") && !checkId(id: "a b") && !checkId(id: "a\r\nPUB"), what: "an id is one token of a subject");
+    foreach (string s in "|SHA-512=IdgP4UYMGt47rgecOqFoLrd24AXukHf5-SVzqQ5Psg8=|SHA-256=|SHA-256=IdgP|SHA-256=IdgP4UYMGt47rgecOqFoLrd24AXukHf5+SVzqQ5Psg8=".split(separator: "|")) {
+        bool bad = match (readDigest(text: s)) { case Ok(value: x): false; case Err(error: e): true; };
+        failed = failed + check(ok: bad, what: "a digest this client cannot check: ".concat(other: s));
+    }
+    bool bare = match (readDigest(text: "sha-256=IdgP4UYMGt47rgecOqFoLrd24AXukHf5-SVzqQ5Psg8")) { case Ok(value: x): true; case Err(error: e): false; };
+    failed = failed + check(ok: bare, what: "a digest without its padding");
+    return failed;
+}
+
+fn int32 descriptions() {
+    int32 failed = 0;
+    ObjectMeta m = ObjectMeta.make(name: "a \"b\"");
+    m.setDescription(text: "d");
+    Headers h = Headers.empty();
+    _ = h.add(name: "X", value: "1"); _ = h.add(name: "X", value: "2"); _ = h.add(name: "Y", value: "3");
+    m.setHeaders(headers: h);
+    m.setMetadata(name: "k", value: "v");
+    failed = failed + check(ok: failing(n: 0) && failing(n: -1) && !failing(n: 1), what: "a chunk has at least a byte");
+    failed = failed + check(ok: m.chunkSize() == 0i64 && m.name() == "a \"b\"" && m.description() == "d" && m.headers().getAll(name: "X").length() == 2 && m.metadata().length() == 1, what: "what is said of an object reads back");
+    return failed;
+}
+fn bool failing(int32 n) { ObjectMeta m = ObjectMeta.make(name: "a"); return match (m.setChunkSize(bytes: n)) { case Ok(value: u): false; case Err(error: e): true; }; }
+
+fn int32 puts(ref DynamicArray<Isolate> running) {
+    int32 failed = 0;
+    Client c = shelf(running: running);
+    ObjectStore s = opened(c: c);
+    failed = failed + same(got: putAs(s: s, name: "x", text: "aaaabbbbcc", fails: false), want: "10 in 3", what: "chunks are filled, though the reader gives less");
+    failed = failed + same(got: gotten(s: s, name: "x"), want: "aaaabbbbcc", what: "and read back");
+    failed = failed + same(got: putAs(s: s, name: "x", text: "aaaabbbb", fails: false), want: "8 in 2", what: "no empty chunk at the end");
+    failed = failed + same(got: tell(c: c, subject: "count", text: ""), want: "1 named, 2 of theirs, 0 stray", what: "what it replaced is gone");
+    failed = failed + same(got: putAs(s: s, name: "x", text: "", fails: false), want: "0 in 0", what: "an object of no bytes");
+    failed = failed + same(got: gotten(s: s, name: "x"), want: "", what: "and read back");
+    _ = putAs(s: s, name: "x", text: "old", fails: false);
+
+    failed = failed + check(ok: putAs(s: s, name: "x", text: "aaaabbbb", fails: true).startsWith(prefix: "! "), what: "a source that fails");
+    failed = failed + same(got: tell(c: c, subject: "count", text: ""), want: "1 named, 1 of theirs, 0 stray", what: "leaves nothing behind");
+    _ = tell(c: c, subject: "arm", text: "full");
+    failed = failed + check(ok: putAs(s: s, name: "x", text: "aaaabbbbccccdddd", fails: false).contains(substring: "maximum bytes exceeded"), what: "a chunk that is refused");
+    failed = failed + same(got: tell(c: c, subject: "count", text: ""), want: "1 named, 1 of theirs, 0 stray", what: "leaves nothing behind either");
+    failed = failed + same(got: gotten(s: s, name: "x"), want: "old", what: "and what was there is there");
+    // The same with more chunks than may be on their way at once, so that it is seen before the last is sent.
+    string many = "aaaabbbbcccc";
+    while (many.length() < 4000) { many = many.concat(other: "dddddddd"); }
+    _ = tell(c: c, subject: "arm", text: "full");
+    failed = failed + check(ok: putAs(s: s, name: "x", text: give many, fails: false).contains(substring: "maximum bytes exceeded"), what: "a chunk that is refused, long before the last");
+    failed = failed + same(got: tell(c: c, subject: "count", text: ""), want: "1 named, 1 of theirs, 0 stray", what: "leaves nothing behind either");
+
+    _ = tell(c: c, subject: "arm", text: "rival");
+    failed = failed + same(got: putAs(s: s, name: "x", text: "mine", fails: false), want: "4 in 1", what: "somebody else puts the same name meanwhile");
+    failed = failed + same(got: gotten(s: s, name: "x").concat(other: ", ").concat(other: tell(c: c, subject: "count", text: "")), want: "mine, 1 named, 1 of theirs, 0 stray", what: "the last one wins, and nothing is left of the other");
+
+    foreach (string t in "unanswered,cut".split(separator: ",")) {
+        _ = tell(c: c, subject: "arm", text: t);
+        failed = failed + same(got: putAs(s: s, name: "x", text: "again", fails: false), want: "5 in 2", what: "stored, and the answer is lost: ".concat(other: t));
+        failed = failed + same(got: gotten(s: s, name: "x").concat(other: ", ").concat(other: tell(c: c, subject: "count", text: "")), want: "again, 1 named, 2 of theirs, 0 stray", what: "it is there once: ".concat(other: t));
+    }
+    _ = tell(c: c, subject: "arm", text: "overtaken");
+    failed = failed + same(got: putAs(s: s, name: "x", text: "early", fails: false), want: "5 in 2", what: "stored, the answer lost, and replaced since");
+    failed = failed + same(got: gotten(s: s, name: "x"), want: "theirs", what: "it is not put in place of its successor, without its bytes");
+
+    failed = failed + same(got: tell(c: c, subject: "count", text: ""), want: "1 named, 1 of theirs, 2 stray", what: "what was there before is left, as nobody can say whether it was replaced");
+
+    _ = putAs(s: s, name: "z", text: "old", fails: false);
+    _ = tell(c: c, subject: "arm", text: "silent");
+    failed = failed + same(got: putAs(s: s, name: "z", text: "hushed", fails: false), want: "! timed out", what: "no answer at all");
+    _ = tell(c: c, subject: "arm", text: "");
+    failed = failed + same(got: tell(c: c, subject: "count", text: ""), want: "2 named, 2 of theirs, 4 stray", what: "its chunks stay, for it may be stored all the same");
+
+    // A new name for an object, which is put anew while it gets it.
+    _ = tell(c: c, subject: "arm", text: "raced");
+    ObjectMeta y = ObjectMeta.make(name: "y");
+    string renamed = match (s.updateMeta(name: "x", meta: y)) { case Ok(value: o): match (o) { case Some(value: i): i.name(); case None: "-"; }; case Err(error: e): "! ".concat(other: e.message()); };
+    failed = failed + same(got: renamed.concat(other: ", ").concat(other: gotten(s: s, name: "x")).concat(other: ", ").concat(other: gotten(s: s, name: "y")), want: "y, -, theirs", what: "the new name leads to what is there, and not to bytes that are gone");
+
+    // With replicas the answer to the second try is that it was there.
+    Client d = shelf(running: running);
+    ObjectStore r = opened(c: d);
+    _ = putAs(s: r, name: "x", text: "old", fails: false);
+    _ = tell(c: d, subject: "arm", text: "clustered");
+    _ = tell(c: d, subject: "arm", text: "unanswered");
+    failed = failed + same(got: putAs(s: r, name: "x", text: "again", fails: false).concat(other: ", ").concat(other: tell(c: d, subject: "count", text: "")), want: "5 in 2, 1 named, 2 of theirs, 0 stray", what: "stored, and the answer lost, in a cluster");
+    _ = tell(c: d, subject: "arm", text: "overtaken");
+    failed = failed + same(got: putAs(s: r, name: "x", text: "early", fails: false).concat(other: ", ").concat(other: tell(c: d, subject: "count", text: "")), want: "5 in 2, 1 named, 1 of theirs, 0 stray", what: "and replaced since: nothing is left of the one before");
+    failed = failed + same(got: gotten(s: r, name: "x"), want: "theirs", what: "its successor is there");
+    _ = d.publishText(subject: "stop", text: "");
+
+    ObjectMeta wide = ObjectMeta.make(name: "wide");
+    _ = wide.setChunkSize(bytes: 2000000);
+    Dripping none = nothing();
+    bool large = match (s.put(meta: wide, from: none)) { case Ok(value: i): false; case Err(error: e): match (e) { case MaxPayload(size: n, limit: l): true; case _: false; }; };
+    failed = failed + check(ok: large, what: "a chunk larger than the server takes");
+    _ = c.publishText(subject: "stop", text: "");
+    return failed;
+}
+fn Dripping nothing() { return Dripping.make(text: "", fails: false); }
+
+fn int32 gets(ref DynamicArray<Isolate> running) {
+    int32 failed = 0;
+    Client c = shelf(running: running);
+    ObjectStore s = opened(c: c);
+    failed = failed + same(got: gotten(s: s, name: "x"), want: "-", what: "an object that is not there");
+    // 8 MiB of chunks at most, and 500 of them.
+    _ = s.putText(name: "x", text: "large chunks");
+    failed = failed + same(got: gotten(s: s, name: "x").concat(other: ", ").concat(other: tell(c: c, subject: "batch", text: "")), want: "large chunks, 64", what: "large chunks are asked for a few at a time");
+    _ = putAs(s: s, name: "x", text: "aaaabbbbcc", fails: false);
+    failed = failed + same(got: gotten(s: s, name: "x").concat(other: ", ").concat(other: tell(c: c, subject: "batch", text: "")), want: "aaaabbbbcc, 500", what: "and small ones many at a time");
+    _ = putAs(s: s, name: "x", text: "aaaabbbbcc", fails: false);
+
+    _ = tell(c: c, subject: "arm", text: "lost");
+    failed = failed + same(got: gotten(s: s, name: "x"), want: "aaaabbbbcc", what: "a chunk that is lost on its way is asked for again");
+
+    _ = tell(c: c, subject: "arm", text: "bent");
+    ObjectReader r = match (s.get(name: "x")) { case Ok(value: o): match (give o) { case Some(value: x): give x; case None: { panic(msg: "no object"); } }; case Err(error: e): { panic(msg: e.message()); } };
+    string all = chunk(r: r).concat(other: ",").concat(other: chunk(r: r)).concat(other: ",").concat(other: chunk(r: r)).concat(other: ",").concat(other: chunk(r: r));
+    failed = failed + check(ok: all.startsWith(prefix: "aaaa,bbbb,! the object's bytes are not those that were put") && all.endsWith(suffix: ",! the subscription has ended"), what: "bytes that are not those that were put: ".concat(other: all));
+    _ = tell(c: c, subject: "arm", text: "");
+
+    _ = tell(c: c, subject: "arm", text: "replaced");
+    Instant begun = monotonicNow();
+    string got = gotten(s: s, name: "x");
+    int64 took = begun.elapsed().asMillis();
+    failed = failed + check(ok: got == "! the object was replaced or deleted while it was read" && took < 5000i64, what: "an object that is replaced while it is read: ${got} after ${took} ms");
+
+    _ = putAs(s: s, name: "x", text: "aaaabbbbcc", fails: false);
+    _ = tell(c: c, subject: "arm", text: "behind");
+    ObjectStore any = opened(c: c);
+    failed = failed + same(got: gotten(s: any, name: "x"), want: "theirs", what: "a replica that is behind, and names an object that is gone");
+    _ = tell(c: c, subject: "arm", text: "");
+
+    _ = putAs(s: s, name: "x", text: "aaaabbbbcc", fails: false);
+    _ = tell(c: c, subject: "arm", text: "expired");
+    failed = failed + check(ok: gotten(s: s, name: "x").contains(substring: "the bucket keeps them no longer"), what: "an object whose first bytes are gone by age");
+    _ = c.publishText(subject: "stop", text: "");
+    return failed;
+}
+fn string chunk(ref ObjectReader r) {
+    return match (r.next()) { case Ok(value: o): match (o) { case Some(value: x): textOf(bytes: x.view()); case None: "-"; }; case Err(error: e): "! ".concat(other: e.message()); };
+}
