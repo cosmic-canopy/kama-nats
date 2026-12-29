@@ -26,6 +26,60 @@ What CI says of the commits after it is in its runs.
 | 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
 | 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
+### The first of them: where it starts
+
+Read on 2026-12-29: ADR-42 (revision 8), nats.go v1.56.0's `jetstream/pull.go`, and `consumer.go` in nats-server. Then all four servers were
+asked, with one server and with a cluster of three.
+
+A consumer is made with `priority_groups`, a list of one name, and a `priority_policy`; every request for messages then names its
+`group`. Nothing here can say either yet, but by `ConsumerConfig.setField`, and such a consumer cannot be read. What the servers
+do:
+
+- **`overflow`: a request is served only when there is enough to do.** `min_pending` is how many messages must wait at least,
+  `min_ack_pending` how many must be unacknowledged. With both, either is enough, but 2.11 wants both. A request that was begun
+  stops when there is less again, and goes on when there is more. The ADR's `failover` is in no server.
+- **`prioritized`: whoever asks with the lower `priority` is served first**, 0 to 9, from one message to the next, and those with
+  the same in turn. From 2.12 on; 2.11 calls the policy invalid JSON (10025).
+- **`pinned_client`: one is served, and the others wait** until it is gone. The first message pins whoever it goes to, and it and
+  all that follow have the header `Nats-Pin-Id`, which the pinned one must send as `id` with each request. Without it, its request
+  waits like everyone's.
+  - *Only a new request keeps the pin.* Without one for `priority_timeout` (2 minutes unless set) the next message goes to another
+    who waits. Messages that come do not count, nor acknowledgements, nor a request that is still open.
+  - *Whoever loses the pin is not told* until there is a message: then each of its open requests ends with a 423, which says what
+    was left of it, but not on 2.11. Until then the heartbeats go on. A request with an old id gets the 423 at once when somebody
+    else is pinned.
+  - What the last one had, it can still acknowledge.
+  - *The pin does not outlive the consumer's leader.* The new one ends the open requests with 409 (Leadership Change), as always,
+    and answers the old id with 423.
+  - `CONSUMER.UNPIN.<stream>.<consumer>` with `{"group":…}` takes it away, and is content when nobody has it. 10160 is a group
+    that is not there. `priority_groups` in the consumer's report has `pinned_client_id` and `pinned_ts`, the year 1 when nobody
+    is pinned.
+- Whoever must wait gets heartbeats and in the end the 408, as when there is nothing; with `no_wait` the 404 at once.
+- A request without the group, or with another, is a 400. So is one with what belongs to another policy; but 2.11 says so *and
+  serves it all the same*. A consumer without groups takes no notice of one.
+- A name has 16 characters at most, of `A-Z a-z 0-9 - _ / =` (10162). Two groups are accepted, but have one pin between
+  them. A push consumer can have none (10178).
+- The ADR says that neither the group nor the policy can be changed later. All four servers change both; the next request with the
+  old name is a 400.
+
+**To be decided**, with what seems right now:
+
+- *Where a reader says its group and the rest.* On the `Consumer`, which is only a name so far: one made for a group, with the
+  numbers or the priority, whose `fetch`, `next` and `messages` are then the same as ever. nats.go has options for each call, and
+  all of them need the group.
+- *Who has the pin.* `messages()` its own. For `fetch` and `next` the id must outlive the `Batch`, or each call would wait behind
+  the one before: nats.go keeps it in its consumer, under a lock. A copy that goes to another isolate is another reader, and
+  should start without one.
+- *How `messages()` keeps it.* It asks when half is spent or its request ends, every 30 s at the latest, which is enough for the 2
+  minutes and not for a shorter time. So it has to know the consumer's `priority_timeout`, and ask within a third of it. It asks
+  only inside `next`: a caller who is busy with one message for longer loses the pin, and that has to be written down where they
+  see it.
+- *What a 423 does.* Today it is an error that ends `messages()`. It must drop the id, count nothing on what was open, and ask
+  again without one. Two requests may be open, so there may be two, and the second must not take away an id that came between
+  them.
+- *Whether the caller learns that it was pinned, or is no longer.* Another may already be at work while it still has messages in
+  hand, and nothing the server does prevents that. The id is in each message's headers; whether that is enough is open.
+
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
 (server 2.14): it is a protocol of its own.
