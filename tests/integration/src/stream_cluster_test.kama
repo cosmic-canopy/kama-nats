@@ -11,6 +11,21 @@ fn string memberConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
     return "jetstream: { max_mem: 64M, max_file: 256M }\ncluster { name: \"c\", listen: \"127.0.0.1:${self}\", routes: [\"nats://127.0.0.1:${a}\", \"nats://127.0.0.1:${b}\", \"nats://127.0.0.1:${c}\"] }";
 }
 
+// A cluster that has just lost a server, or had it back, may leave a call unanswered, or have no leader for it: ask again
+// for up to 30 s, as an application would. True, after a pause, when there is time for that.
+fn bool again<T>(const ref Result<T, NatsError> r, const ref Instant from) {
+    bool ok = match (r) { case Ok(value: x): true; case Err(error: e): false; };
+    if (ok || from.elapsed().asSecs() >= 30i64) { return false; }
+    sleep(d: ms(n: 200i64));
+    return true;
+}
+fn StreamInfo infoOf(ref JetStream js) {
+    Instant from = monotonicNow();
+    Result<StreamInfo, NatsError> r = js.streamInfo(name: "S");
+    while (again(r: r, from: from)) { r = js.streamInfo(name: "S"); }
+    return must(r: give r, what: "streamInfo");
+}
+
 // Every message, each acknowledged, until none has come for a while after the publisher said how many there are.
 fn void readThrough(JetStream js, Sender<uint64> done) {
     ConsumeOptions options = ConsumeOptions.make();
@@ -54,8 +69,13 @@ fn int32 streamClusterTests() {
     if (!made) { return failed; }
     ConsumerConfig cc = ConsumerConfig.durable(name: "c");
     cc.setAckWait(wait: secs(n: 5i64));
-    ConsumerInfo info = must(r: js.createConsumer(stream: "S", config: cc), what: "createConsumer");
-    OrderedMessages ordered = must(r: js.ordered(stream: "S", subject: ""), what: "ordered");
+    from = monotonicNow();
+    Result<ConsumerInfo, NatsError> durable = js.createConsumer(stream: "S", config: cc);
+    while (again(r: durable, from: from)) { durable = js.createConsumer(stream: "S", config: cc); }
+    ConsumerInfo info = must(r: give durable, what: "createConsumer");
+    Result<OrderedMessages, NatsError> begun = js.ordered(stream: "S", subject: "");
+    while (again(r: begun, from: from)) { begun = js.ordered(stream: "S", subject: ""); }
+    OrderedMessages ordered = must(r: give begun, what: "ordered");
     Channel<uint64> ch = Channel.bounded(capacity: 4096);
     Receiver<uint64> inbox = ch.receiver();
     Isolate reader = spawn readThrough(js: copy js, done: ch.sender());
@@ -71,7 +91,7 @@ fn int32 streamClusterTests() {
     while (sent < 600 && from.elapsed().asSecs() < 70i64) {
         if (sent == 200 || sent == 400) {
             // The leader dies; the one that died before comes back first.
-            string leader = must(r: js.streamInfo(name: "S"), what: "streamInfo").leader();
+            string leader = infoOf(js: js).leader();
             isize k = 0;
             while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { break; } k = k + 1; }
             failed = failed + check(ok: k < 3, what: "a stream has a leader: ${leader}");
@@ -122,16 +142,23 @@ fn int32 orphaned(ref JetStream js, ref DynamicArray<Server> servers) {
     if (!whole(js: js)) { return check(ok: false, what: "the stream has its three replicas again"); }
     ConsumerConfig fresh = ConsumerConfig.ephemeral();
     fresh.setDeliver(from: Deliver::New);
-    // Through each server until one that is not the consumer's own.
-    isize k = 0;
-    while (k < 3) {
+    // Through one server after another until it is not the consumer's own, which is any of the three each time.
+    int32 tries = 0;
+    int32 made = 0;
+    while (tries < 30) {
+        isize k = cast<isize>(tries % 3);
         Config config = configFor(url: servers[k].url());
         config.setDiscover(on: false);
         Connection conn = connectWith(config: config, what: "one server");
         JetStream mine = JetStream.of(client: conn.client());
-        DynamicArray<string> before = must(r: js.consumerNames(stream: "S"), what: "consumerNames");
-        OrderedMessages reader = must(r: mine.orderedWith(stream: "S", config: fresh), what: "ordered, new");
-        isize home = homeOf(js: js, servers: servers, before: before);
+        // Each is told from those before it, and from one that was made though nobody said so.
+        Instant began = monotonicNow();
+        fresh.setDescription(text: "try ${made}");
+        Result<OrderedMessages, NatsError> opened = mine.orderedWith(stream: "S", config: fresh);
+        while (again(r: opened, from: began)) { made = made + 1; fresh.setDescription(text: "try ${made}"); opened = mine.orderedWith(stream: "S", config: fresh); }
+        OrderedMessages reader = must(r: give opened, what: "ordered, new");
+        isize home = homeOf(js: js, servers: servers, mark: "try ${made}");
+        made = made + 1;
         if (home < 0) { return check(ok: false, what: "the ordered consumer has a server"); }
         if (home != k) {
             servers[home].kill();
@@ -145,21 +172,23 @@ fn int32 orphaned(ref JetStream js, ref DynamicArray<Server> servers) {
             int64 took = from.elapsed().asMillis();
             return check(ok: at > 0ui64 && came == at, what: "an ordered reader outlives its consumer's server: ${came} for ${at} after ${took} ms");
         }
-        k = k + 1;
+        tries = tries + 1;
     }
     return check(ok: false, what: "a consumer on another server than the client's");
 }
-// Which server has the one consumer that is not among `before`; -1 when none is found.
-fn isize homeOf(ref JetStream js, ref DynamicArray<Server> servers, const ref DynamicArray<string> before) {
-    DynamicArray<ConsumerInfo> all = must(r: js.consumers(stream: "S"), what: "consumers");
-    isize found = -1;
+// Which server has the consumer with this description; -1 when none is found.
+fn isize homeOf(ref JetStream js, ref DynamicArray<Server> servers, const ref string mark) {
+    Instant from = monotonicNow();
+    Result<DynamicArray<ConsumerInfo>, NatsError> r = js.consumers(stream: "S");
+    while (again(r: r, from: from)) { r = js.consumers(stream: "S"); }
+    DynamicArray<ConsumerInfo> all = must(r: give r, what: "consumers");
     foreach (const ref ConsumerInfo c in all) {
-        if (before.contains(item: c.name())) { continue; }
+        if (c.config().description() != mark) { continue; }
         string leader = c.leader();
         isize k = 0;
-        while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { found = k; } k = k + 1; }
+        while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { return k; } k = k + 1; }
     }
-    return found;
+    return -1;
 }
 // Wait for every replica of the stream to be there and level.
 fn bool whole(ref JetStream js) {

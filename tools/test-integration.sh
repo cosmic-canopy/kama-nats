@@ -57,7 +57,10 @@ done; done; done | xargs -P "$jobs" -L 1 sh "$ROOT/tools/test-integration.sh" --
 bad=0
 for v in $servers; do for mode in $modes; do for g in $groups; do
     r=$(cat "$out/$v-$mode-$g/result" 2>/dev/null || echo "no result")
-    [ "$r" = ok ] || { echo "FAILED: $g on $v, $mode ($r): $out/$v-$mode-$g" >&2; bad=1; }
+    [ "$r" = ok ] && continue
+    echo "FAILED: $g on $v, $mode ($r): $out/$v-$mode-$g" >&2; bad=1
+    # On GitHub, say what failed where it can be read without the log.
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$g on $v $mode ($r)::$(tail -n 20 "$out/$v-$mode-$g/output" | cut -c1-300 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')"
 done; done; done
 [ "$bad" = 0 ] || exit 1
 echo "test-integration.sh: OK"
