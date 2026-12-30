@@ -1,16 +1,16 @@
 # Roadmap
 
-Where this is, 2026-12-29: 0.2.0 is published: core NATS, JetStream, key-value buckets, object stores and services, requests with many
+Where this is, 2026-12-30: 0.2.0 is published: core NATS, JetStream, key-value buckets, object stores and services, requests with many
 answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. Done since,
 and in no version yet: readers of one consumer that take turns (priority groups). On kama v0.9.1331 (the floor and CI's pin). What each
 does is in [README.md](../README.md); this file has what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
-On macOS arm64 everything passed on that day, with the priority groups in it, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 136
+On macOS arm64 everything passed on 2026-12-29, with the priority groups in it, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 136
 live runs (seventeen groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
 
-**0.1.0 does not build on kama 0.9.1392**, which came out on the same day: what a copy constructor copies from is read-only there (its
+**0.1.0 does not build on kama 0.9.1392**, which came out on the day it was published: what a copy constructor copies from is read-only there (its
 KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. CI has
 only the floor, so it was the tests on a newer kama by hand that showed it: they belong to every release, and a CI job on kama's
 newest release would show it sooner.
@@ -24,9 +24,55 @@ not to be mixed with the next item.
 | | what | notes |
 |---|---|---|
 | 1 | A CI job on kama's newest release | allowed to fail; it would have shown what 0.1.0 met on 0.9.1392 |
-| 2 | KV buckets that mirror or source others | |
+| 2 | KV buckets that mirror or source others | until then a mirrored bucket opens, and has no keys |
 | 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
 | 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+
+### The first of them: where it starts
+
+Tried on 2026-12-30, on macOS: the commands, not a job.
+
+- **It would have shown it.** `tools/test.sh` on the tag `v0.1.0` with kama 0.9.1392 ends at its first step, `kama check`, with
+  two errors in `src/config.kama`. So that script is enough; the live tests on another kama add little. The same tag proves a
+  job that is new: it must fail there.
+- **The installer finds the newest by itself** with `KAMA_VERSION=latest`, which is also what it does when nothing is said. But
+  `ci.yml` sets `KAMA_VERSION` for all its jobs, so the new one must set its own. It asks `api.github.com` without a login,
+  where all who share a runner's address have 60 requests an hour between them: better to ask with the job's token (`gh release
+  view --repo cosmic-canopy/kama`) and hand the installer the version. `kama --version` then says which it was.
+- Neither `../kama-redis` nor `../kama-postgres` has such a job. Postgres lets one of its servers fail, with
+  `continue-on-error`.
+
+**To be decided**, with what seems right now:
+
+- *A workflow of its own, by the clock as well as on a push.* A new kama comes without a push here, and that is what happened to
+  0.1.0. In `ci.yml` a run by the clock would be in the same `concurrency` group as a push, and one would cancel the other.
+  GitHub stops the clock of a public repository after 60 days without a commit.
+- *Linux only.* It is a question to the compiler, and a macOS machine may take half an hour to come.
+- *Whether its failure is red.* In a workflow of its own it can be, and be seen, while `ci` stays green.
+
+### The second: where it starts
+
+Read on 2026-12-30: ADR-57, and nats.go v1.56.0's `jetstream/kv.go`. Then all four servers were asked, by a program that made a
+bucket A, a stream `KV_B` that mirrors it and a bucket C that sources it. All four did the same:
+
+- **A mirrored bucket opens today and seems empty, without an error.** Its messages keep the subjects of the first, `$KV.A.…`,
+  and `Bucket` looks for `$KV.B.…`: `get` has None and `keys` nothing. `put` is `NoResponders`. So `Bucket.open` must take the
+  subjects from the configuration's `mirror`, and that is worth doing before the rest.
+- *Revisions are the first's in a mirror*, so `update` can go by what was read there. In a bucket that sources they are its own.
+- **A sourced bucket works as it is**, once it is made: `get`, `keys`, `put` and a purge, which removes what C had of the key as
+  well. It is written to from both sides, and what comes last is what counts.
+- `Bucket.names` does not list a mirror, as that has no subjects of its own. nats.go asks in the same way.
+- `BucketConfig` cannot say either. For a stream there are `setMirror`, `addSource` and `setMirrorDirect`, but `StreamSource`
+  has no subject transforms, which each source needs: `$KV.A.>` to `$KV.C.>` (ADR-57), unless the caller says others.
+
+**To be decided**, with what seems right now:
+
+- *Where a put to a mirror goes.* In nats.go to the first bucket, `$KV.A.…`, through its domain's API when it is in another.
+  Then a `get` right after it may not see it, and `setReadFromLeader` does not help: that has to be written down.
+- *Not all of nats.go.* As read, not run: for a mirror in the same domain it changes only where it writes, and reads `$KV.B.…`
+  still.
+- *What a mirror cannot do*, to be tried first: `commit`, `createFor`, `watch` and `purgeDeleted` over one, and a mirror over a
+  domain or a leaf node, which is what they are for. The live tests have a server with a domain, but no leaf node yet.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
