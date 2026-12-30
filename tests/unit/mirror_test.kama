@@ -1,0 +1,269 @@
+import { std::collections::DynamicArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Locked, std::concurrent::Isolate,
+         std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::wire::Core,
+         nats::jetstream::JetStream, nats::jetstream::StreamSource, nats::jetstream::StreamConfig, nats::kv::Bucket, nats::kv::Entry, nats::kv::KeyChanges, nats::kv::mirrorOf, nats::kv::sourceOf,
+         check, same, textOf, words, fakeClient, infoOf };
+export { mirrorTests };
+
+// Buckets that mirror others, against a server that answers what it is told to: a mirror that is behind, one whose origin is out
+// of reach, and streams that say what no server should.
+
+fn int32 mirrorTests() {
+    int32 failed = 0;
+    failed = failed + sources();
+    failed = failed + opened();
+    failed = failed + wrongOnes();
+    failed = failed + behind();
+    return failed;
+}
+
+// What a source becomes.
+fn string asSource(string stream, string filter) {
+    StreamSource s = StreamSource.make(stream: give stream);
+    if (filter.length() > 0) { s.setFilter(subject: copy filter); }
+    s.setStartSequence(sequence: 7ui64);
+    return match (sourceOf(source: s, bucket: "all")) { case Ok(value: x): x.fields().json(); case Err(error: e): e.message(); };
+}
+fn string asMirror(string stream, string filter) {
+    StreamSource s = StreamSource.make(stream: give stream);
+    if (filter.length() > 0) { s.setFilter(subject: copy filter); }
+    return match (mirrorOf(source: s, bucket: "near")) { case Ok(value: x): x.fields().json(); case Err(error: e): e.message(); };
+}
+fn int32 sources() {
+    int32 failed = 0;
+    failed = failed + same(got: asSource(stream: "a", filter: ""), want: "{\"name\":\"KV_a\",\"opt_start_seq\":7,\"subject_transforms\":[{\"src\":\"$KV.a.>\",\"dest\":\"$KV.all.>\"}]}", what: "a source of a bucket");
+    failed = failed + same(got: asSource(stream: "KV_a", filter: "x.*.y.*.>"), want: "{\"name\":\"KV_a\",\"opt_start_seq\":7,\"subject_transforms\":[{\"src\":\"$KV.a.x.*.y.*.>\",\"dest\":\"$KV.all.x.{{wildcard(1)}}.y.{{wildcard(2)}}.>\"}]}", what: "a source of some keys");
+    failed = failed + same(got: asSource(stream: "a", filter: "$KV.a.one"), want: "{\"name\":\"KV_a\",\"opt_start_seq\":7,\"subject_transforms\":[{\"src\":\"$KV.a.one\",\"dest\":\"$KV.all.one\"}]}", what: "a source of one, by its subject");
+    failed = failed + check(ok: asSource(stream: "a", filter: "$KV.b.>").contains(substring: "a pattern of keys cannot be"), what: "a source with another's subjects");
+    failed = failed + check(ok: asSource(stream: "a b", filter: "").contains(substring: "cannot be named"), what: "a source of a name that cannot be");
+    failed = failed + same(got: asMirror(stream: "a", filter: ""), want: "{\"name\":\"KV_a\"}", what: "a mirror");
+    failed = failed + check(ok: asMirror(stream: "a", filter: "x.*").contains(substring: "would answer for the bucket it mirrors"), what: "a mirror of some keys beside the others");
+    StreamSource part = StreamSource.make(stream: "a");
+    part.setFilter(subject: "x.*"); part.setDomain(domain: "hub");
+    failed = failed + check(ok: match (mirrorOf(source: part, bucket: "near")) { case Ok(value: x): x.filter() == "$KV.a.x.*" && x.stream() == "KV_a"; case Err(error: e): false; }, what: "or in another domain");
+    StreamSource own = StreamSource.make(stream: "EVENTS");
+    own.addSubjectTransform(source: "e.*", destination: "$KV.all.{{wildcard(1)}}");
+    failed = failed + same(got: match (sourceOf(source: own, bucket: "all")) { case Ok(value: x): x.fields().json(); case Err(error: e): e.message(); }, want: own.fields().json(), what: "a source that renames for itself stays as it is");
+    StreamSource far = StreamSource.make(stream: "a");
+    far.setDomain(domain: "hub");
+    failed = failed + check(ok: match (sourceOf(source: far, bucket: "all")) { case Ok(value: x): x.apiPrefix() == "$JS.hub.API" && x.stream() == "KV_a"; case Err(error: e): false; }, what: "a source in another domain");
+    far = StreamSource.make(stream: "all");
+    far.setDomain(domain: "hub");
+    far.setFilter(subject: "x.*");
+    failed = failed + check(ok: match (sourceOf(source: far, bucket: "all")) { case Ok(value: x): x.subjectTransforms().length() == 0 && x.filter() == "$KV.all.x.*"; case Err(error: e): false; }, what: "one of the same name there has nothing to rename");
+    return failed;
+}
+
+// Answers each request by its subject, in the order they were given for it, and the last of them again; with nobody there for any other.
+//   503                      nobody there
+//   {…}                      JSON
+//   at <n> <subject> <text>  a stored message, as a direct answer
+type resource Telling {
+    Locked<Core> core;
+    DynamicArray<string> subjects;
+    DynamicArray<string> answers;
+    DynamicArray<bool> given;
+    Sender<string> notes;
+    int64 mux = 0i64;
+    bool over = false;
+
+    // `script` has a subject and its answer on each line, with " => " between.
+    public ctor make(Locked<Core> core, const ref string script, Sender<string> notes) {
+        this.core = give core; this.notes = give notes;
+        this.subjects = DynamicArray.empty(); this.answers = DynamicArray.empty(); this.given = DynamicArray.empty();
+        foreach (string line in script.split(separator: "\n")) {
+            DynamicArray<string> two = words(text: line, separator: " => ");
+            if (two.length() != 2) { continue; }
+            this.subjects.add(item: copy two[0]); this.answers.add(item: copy two[1]); this.given.add(item: false);
+        }
+    }
+    fn string answerTo(const ref string subject) {
+        string last = "503";
+        isize i = 0;
+        while (i < this.subjects.length()) {
+            if (this.subjects[i] == subject) { last = copy this.answers[i]; if (!this.given[i]) { this.given[i] = true; return give last; } }
+            i = i + 1;
+        }
+        return give last;
+    }
+    fn void answer(const ref string subject, const ref string to) {
+        string say = this.answerTo(subject: subject);
+        int32 code = 0;
+        Headers h = Headers.empty();
+        DynamicArray<uint8> data = DynamicArray.empty();
+        if (say == "503") { code = 503; }
+        else if (say.startsWith(prefix: "at ")) {
+            DynamicArray<string> p = words(text: say, separator: " ");
+            _ = h.set(name: "Nats-Stream", value: "S"); _ = h.set(name: "Nats-Sequence", value: copy p[1]); _ = h.set(name: "Nats-Subject", value: copy p[2]);
+            _ = h.set(name: "Nats-Time-Stamp", value: "2026-12-30T00:00:00Z");
+            data.addAll(items: p[3].bytes());
+        } else { data.addAll(items: say.bytes()); }
+        isize n = data.length();
+        borrow this.core.lock().value() as c { c.deliver(sid: this.mux, message: Message.make(subject: copy to, reply: "", headers: give h, status: StatusLine.make(code: code, text: ""), data: give data, wireSize: n)); }
+    }
+    public unsafe fn void run() {
+        while (!this.over) {
+            DynamicArray<uint8> out = DynamicArray.empty();
+            borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+            foreach (string line in textOf(bytes: out.view()).split(separator: "\r\n")) {
+                DynamicArray<string> w = words(text: line, separator: " ");
+                if (line.startsWith(prefix: "SUB ")) { string id = copy w[w.length() - 1]; this.mux = numberIn(s: id); }
+                if (line.startsWith(prefix: "PUB stop ")) { this.over = true; }
+                else if ((line.startsWith(prefix: "PUB ") || line.startsWith(prefix: "HPUB ")) && w.length() >= 4) {
+                    _ = this.notes.send(item: copy w[1]);
+                    this.answer(subject: w[1], to: w[2]);
+                }
+                if (line.startsWith(prefix: "Nats-Expected-Last-Subject-Sequence: ")) { _ = this.notes.send(item: line.substring(start: 37, end: line.length())); }
+            }
+            sleep(d: Duration.fromMillis(ms: 1i64));
+        }
+    }
+}
+fn int64 numberIn(const ref string s) { int64 n = 0i64; foreach (uint8 b in s) { if (b >= 48ui8 && b <= 57ui8) { n = n * 10i64 + cast<int64>(b - 48ui8); } } return n; }
+fn void tellAll(Locked<Core> core, string script, Sender<string> notes) { Telling t = Telling.make(core: give core, script: script, notes: give notes); t.run(); }
+
+type resource Told {
+    JetStream js;
+    Client client;
+    Receiver<string> notes;
+    Isolate server;
+    public ctor make(const ref string script) {
+        Locked<Core> core = Locked.make(value: Core.make(limit: 1000000i64, inbox: "_INBOX"));
+        ServerInfo info = infoOf(json: "{\"max_payload\":1000000,\"headers\":true}");
+        borrow core.lock().value() as c { c.openFirst(info: give info, place: "one:1"); }
+        this.client = fakeClient(core: copy core);
+        this.js = JetStream.of(client: copy this.client);
+        _ = this.js.setTimeout(limit: Duration.fromMillis(ms: 1500i64));
+        Channel<string> ch = Channel.bounded(capacity: 1000);
+        this.notes = ch.receiver();
+        Isolate i = spawn tellAll(core: give core, script: copy script, notes: ch.sender());
+        this.server = give i;
+    }
+    public fn Result<Bucket, NatsError> open(string bucket) { return Bucket.open(js: copy this.js, bucket: give bucket); }
+    // What was asked since the last time, a line each.
+    public fn string asked() {
+        string all = "";
+        while (true) { match (this.notes.tryRecv()) { case Ok(value: s): { all = all.concat(other: s).concat(other: "\n"); } case Err(error: e): { break; } }; }
+        return give all;
+    }
+    ~Told() { _ = this.client.publishText(subject: "stop", text: ""); }
+}
+
+// The report of a stream: with so many messages from the 3rd on, and what it mirrors as JSON, or "".
+fn string report(string stream, int32 messages, string mirrored) {
+    string more = "";
+    if (mirrored.length() > 0) { more = ",\"mirror\":".concat(other: mirrored); }
+    return "$JS.API.STREAM.INFO.${stream} => {\"config\":{\"name\":\"${stream}\",\"max_msgs_per_subject\":1,\"allow_direct\":true${more}},\"state\":{\"messages\":${messages},\"first_seq\":3}}\n";
+}
+fn string failure(Result<Bucket, NatsError> r) { return match (r) { case Ok(value: b): "opened"; case Err(error: e): e.message(); }; }
+fn string wrote(Result<uint64, NatsError> r) { return match (r) { case Ok(value: n): "${n}"; case Err(error: e): { if (e.isConflict()) { return "conflict"; } := e.message(); } }; }
+
+// Whom it asks to open a mirror, and where that is written.
+fn int32 opened() {
+    int32 failed = 0;
+    {
+        // What is there says whose it is.
+        Told t = Told.make(script: report(stream: "KV_b", messages: 2, mirrored: "{\"name\":\"KV_a\"}").concat(other: "$JS.API.DIRECT.GET.KV_b => at 3 $KV.a.k v\n$KV.a.k => {\"stream\":\"KV_a\",\"seq\":9}"));
+        Result<Bucket, NatsError> r = t.open(bucket: "b");
+        failed = failed + same(got: t.asked(), want: "$JS.API.STREAM.INFO.KV_b\n$JS.API.DIRECT.GET.KV_b\n", what: "a mirror opens without the bucket it mirrors");
+        match (give r) {
+            case Ok(value: b): { failed = failed + same(got: wrote(r: b.putText(key: "k", text: "x")), want: "9", what: "and is written there"); failed = failed + same(got: t.asked(), want: "$KV.a.k\n", what: "by its subject"); }
+            case Err(error: e): { failed = failed + check(ok: false, what: "a mirror opens: ".concat(other: e.message())); }
+        };
+    }
+    {
+        // An empty one, and the other out of reach.
+        Told t = Told.make(script: report(stream: "KV_b", messages: 0, mirrored: "{\"name\":\"KV_a\",\"external\":{\"api\":\"$JS.hub.API\",\"deliver\":\"\"}}").concat(other: "$JS.hub.API.$KV.a.k => {\"stream\":\"KV_a\",\"seq\":4}"));
+        Result<Bucket, NatsError> r = t.open(bucket: "b");
+        failed = failed + same(got: t.asked(), want: "$JS.API.STREAM.INFO.KV_b\n$JS.hub.API.STREAM.INFO.KV_a\n", what: "an empty mirror asks for the other");
+        match (give r) {
+            case Ok(value: b): { failed = failed + same(got: wrote(r: b.putText(key: "k", text: "x")), want: "4", what: "and opens without it, and is written there once it is back"); }
+            case Err(error: e): { failed = failed + check(ok: false, what: "an empty mirror opens: ".concat(other: e.message())); }
+        };
+    }
+    {
+        // The other's other, in the domain of the one between.
+        string script = report(stream: "KV_c", messages: 1, mirrored: "{\"name\":\"KV_b\",\"external\":{\"api\":\"$JS.hub.API\",\"deliver\":\"\"}}")
+            .concat(other: "$JS.API.DIRECT.GET.KV_c => at 3 $KV.a.k v\n$JS.hub.API.STREAM.INFO.KV_b => {\"config\":{\"name\":\"KV_b\",\"mirror\":{\"name\":\"KV_a\"}}}\n$JS.hub.API.$KV.a.k => {\"stream\":\"KV_a\",\"seq\":5}");
+        Told t = Told.make(script: script);
+        match (t.open(bucket: "c")) {
+            case Ok(value: b): { failed = failed + same(got: wrote(r: b.putText(key: "k", text: "x")), want: "5", what: "a mirror of a mirror is written to the first, where the second is"); }
+            case Err(error: e): { failed = failed + check(ok: false, what: "a mirror of a mirror opens: ".concat(other: e.message())); }
+        };
+    }
+    {
+        // The first message went after the report.
+        Told t = Told.make(script: report(stream: "KV_b", messages: 1, mirrored: "{\"name\":\"KV_a\"}").concat(other: "$JS.API.DIRECT.GET.KV_b => {}\n"));
+        failed = failed + check(ok: failure(r: t.open(bucket: "b")).contains(substring: "not a stream's message"), what: "an answer that is no message is an error");
+    }
+    return failed;
+}
+
+// What the server says of a mirror is not believed blindly.
+fn string opening(string mirrored, string more) {
+    Told t = Told.make(script: report(stream: "KV_b", messages: 1, mirrored: give mirrored).concat(other: "$JS.API.DIRECT.GET.KV_b => at 3 $KV.z.k v\n").concat(other: more));
+    return failure(r: t.open(bucket: "b"));
+}
+fn int32 wrongOnes() {
+    int32 failed = 0;
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"ORDERS\"}", more: "").contains(substring: "mirrors one that is no bucket: ORDERS"), what: "a mirror of a stream");
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"KV_a b\"}", more: "").contains(substring: "is no bucket"), what: "a mirror of a name that would break a subject");
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"KV_a\\r\\nPUB x 0\"}", more: "").contains(substring: "is no bucket"), what: "or a line");
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"KV_a\",\"external\":{\"api\":\"$JS.a b.API\"}}", more: "").contains(substring: "whitespace"), what: "a prefix that would");
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"KV_a\",\"subject_transforms\":[{\"src\":\"$KV.a.x.>\",\"dest\":\"$KV.b.y.>\"}]}", more: "").contains(substring: "renames its keys"), what: "a mirror that changes the keys");
+    failed = failed + same(got: opening(mirrored: "{\"name\":\"KV_a\"}", more: "$JS.API.STREAM.INFO.KV_a => {\"config\":{\"name\":\"KV_a\"}}"), want: "opened", what: "a bucket that kept another's subject once");
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"KV_a\"}", more: "").contains(substring: "503"), what: "one that holds others' keys, and the one between is out of reach");
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"KV_a\"}", more: "$JS.API.STREAM.INFO.KV_a => {\"config\":{\"name\":\"KV_a\",\"mirror\":{\"name\":\"KV_c\"}}}\n$JS.API.STREAM.INFO.KV_c => {\"config\":{\"name\":\"KV_c\",\"mirror\":{\"name\":\"KV_a\"}}}").contains(substring: "without an end"), what: "mirrors in a circle");
+    failed = failed + check(ok: opening(mirrored: "{\"name\":\"KV_a\"}", more: "$JS.API.STREAM.INFO.KV_a => {\"config\":{\"name\":\"KV_a\",\"mirror\":{\"name\":\"KV_z\",\"subject_transforms\":[{\"src\":\"$KV.z.>\",\"dest\":\"$KV.b.>\"}]}}}").contains(substring: "a mirror that renames"), what: "a mirror of one that renames");
+    return failed;
+}
+
+// The key was deleted at 7, which who answers for the leader has not heard: a replica, or a mirror.
+comptime string DELETED = "{\"message\":{\"subject\":\"$KV.a.k\",\"seq\":7,\"hdrs\":\"TkFUUy8xLjANCktWLU9wZXJhdGlvbjogREVMDQoNCg==\",\"time\":\"2026-12-30T00:00:00Z\"}}";
+fn int32 behind() {
+    int32 failed = 0;
+    string late = "$JS.API.STREAM.MSG.GET.KV_a => ".concat(other: DELETED).concat(other: "\n$KV.a.k => {\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence: 7\"}}\n$KV.a.k => {\"stream\":\"KV_a\",\"seq\":8}\n");
+    {
+        Told t = Told.make(script: report(stream: "KV_a", messages: 1, mirrored: "").concat(other: "$JS.API.DIRECT.GET.KV_a.$KV.a.k => at 5 $KV.a.k v\n").concat(other: late));
+        match (t.open(bucket: "a")) {
+            case Ok(value: b): {
+                _ = t.asked();
+                failed = failed + same(got: wrote(r: b.create(key: "k", value: "x".bytes())), want: "8", what: "a deleted key is made again, though a replica has its value yet");
+                failed = failed + same(got: t.asked(), want: "$KV.a.k\n0\n$JS.API.STREAM.MSG.GET.KV_a\n$KV.a.k\n7\n", what: "as the leader says");
+            }
+            case Err(error: e): { failed = failed + check(ok: false, what: "a bucket opens: ".concat(other: e.message())); }
+        };
+    }
+    {
+        // Through a mirror that has the value.
+        Told t = Told.make(script: report(stream: "KV_b", messages: 1, mirrored: "{\"name\":\"KV_a\"}").concat(other: "$JS.API.DIRECT.GET.KV_b => at 3 $KV.a.k v\n$JS.API.DIRECT.GET.KV_b.$KV.a.k => at 5 $KV.a.k v\n").concat(other: late));
+        match (t.open(bucket: "b")) {
+            case Ok(value: b): {
+                failed = failed + same(got: wrote(r: b.create(key: "k", value: "x".bytes())), want: "8", what: "and through a mirror");
+                _ = t.asked();
+                failed = failed + check(ok: match (b.get(key: "k")) { case Ok(value: o): match (o) { case Some(value: e): e.revision() == 5ui64; case None: false; }; case Err(error: e): false; }, what: "which is read as it is");
+                failed = failed + same(got: t.asked(), want: "$JS.API.DIRECT.GET.KV_b.$KV.a.k\n", what: "from itself");
+                b.setReadFromLeader(on: true);
+                failed = failed + check(ok: match (b.get(key: "k")) { case Ok(value: o): match (o) { case Some(value: e): false; case None: true; }; case Err(error: e): false; }, what: "or as the leader has it");
+                failed = failed + same(got: t.asked(), want: "$JS.API.STREAM.MSG.GET.KV_a\n", what: "from the other");
+            }
+            case Err(error: e): { failed = failed + check(ok: false, what: "a mirror opens: ".concat(other: e.message())); }
+        };
+    }
+    {
+        // Several at once: the leader is asked for the deletions here too.
+        // 10176: it takes batches.
+        string takes = "$KV.a.k => {\"error\":{\"code\":400,\"err_code\":10176,\"description\":\"no\"}}\n";
+        Told t = Told.make(script: report(stream: "KV_a", messages: 1, mirrored: "").concat(other: "$JS.API.STREAM.MSG.GET.KV_a => ").concat(other: DELETED).concat(other: "\n").concat(other: takes).concat(other: "$KV.a.k => {\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence: 7\"}}"));
+        match (t.open(bucket: "a")) {
+            case Ok(value: b): {
+                _ = t.asked();
+                KeyChanges one = KeyChanges.make();
+                one.create(key: "k", value: "x".bytes());
+                Result<DynamicArray<uint64>, NatsError> r = b.commit(changes: one);
+                failed = failed + check(ok: t.asked().contains(substring: "$JS.API.STREAM.MSG.GET.KV_a\n"), what: "a commit asks the leader");
+            }
+            case Err(error: e): { failed = failed + check(ok: false, what: "a bucket opens: ".concat(other: e.message())); }
+        };
+    }
+    return failed;
+}

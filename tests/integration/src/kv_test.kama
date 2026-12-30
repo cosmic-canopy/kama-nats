@@ -84,7 +84,7 @@ fn int32 buckets(ref JetStream js) {
     failed = failed + check(ok: match (Bucket.open(js: copy js, bucket: "not")) { case Ok(value: x): false; case Err(error: e): e.apiCode() == 0; }, what: "a stream that is no bucket");
     Bucket two = bucketOf(js: js, name: "two", history: 1);
     DynamicArray<string> names = must::<DynamicArray<string>>(r: Bucket::names(js: js), what: "names");
-    failed = failed + check(ok: names.length() == 2 && names.contains(item: "one") && names.contains(item: "two"), what: "the names of the buckets");
+    failed = failed + check(ok: names.length() == 3 && names.contains(item: "one") && names.contains(item: "two") && names.contains(item: "not"), what: "the names of the buckets, by those of the streams");
     Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "one"), what: "destroy");
     u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "two"), what: "destroy");
     u = must(r: js.deleteStream(name: "KV_not"), what: "deleteStream");

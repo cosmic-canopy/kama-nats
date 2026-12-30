@@ -329,8 +329,31 @@ at, and read again when `isConflict()` says that somebody else was first. It tak
 `setAllowAtomicPublish(on: true)`, which `makeOrUpdate` can give to one that is there. Whoever reads both keys at that moment may still see one
 as it was and the other as it is.
 
-In a replicated bucket, `get` and `getMany` may be answered by a replica that is a moment behind. `setReadFromLeader(on: true)`
+In a bucket that is replicated, or mirrored, `get` and `getMany` may be answered by a replica or a mirror that is a moment behind. `setReadFromLeader(on: true)`
 always reads what was last written; `getMany` then takes a request for each key, 64 at a time.
+
+**A bucket can mirror another**, for reading near by, or when the other is out of reach: on a leaf node, say, of a bucket in the hub.
+
+```kama
+StreamSource source = StreamSource.make(stream: "settings");     // the other bucket
+source.setDomain(domain: "hub");                                 // when it is in another JetStream domain
+BucketConfig config = BucketConfig.make(bucket: "settings");     // the mirror; it may have the same name there
+config.setMirror(source: source);
+Result<Bucket, NatsError> opened = Bucket.makeOrUpdate(js: copy js, config: give config);
+```
+
+It is read and watched like any bucket. What is put, deleted or committed through it goes to the bucket it mirrors, and comes back from
+there, so a `get` right after a `put` may have the old value; after `setReadFromLeader(on: true)`, `get`, `getRevision` and `getMany` ask that
+bucket itself. While it is out of reach, reading goes on and a put is an error. Revisions are the same in both, so `update` works as
+ever. A mirror has its own `setHistory` and `setTtl`. `Bucket.open` finds all this out by itself, for a mirror that another client made as well.
+
+**A bucket can take in others** beside what is put into it (`addSource`, for each): there, of two values of a key the last to come counts,
+and revisions are its own. `StreamSource.setFilter` takes some keys alone, by a pattern such as `app.>`; `addSubjectTransform` lets a source rename
+its keys, or bring them from a stream that is no bucket.
+
+A mirror may have a filter only when the other bucket is in another domain. In the same domain nats-server has every mirror answer for the
+bucket it mirrors, and one that lacks some keys would tell all its readers that these are not there. So `setMirror` refuses that, and
+`addSource` does it instead. Other clients make such mirrors: if a `get` finds nothing now and then where there is a value, look for one.
 
 ## Object stores
 

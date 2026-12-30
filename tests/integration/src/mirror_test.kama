@@ -1,0 +1,561 @@
+import { std::collections::DynamicArray, std::collections::sort, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::NatsError, nats::jetstream::JetStream, nats::jetstream::Storage, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::StreamSource,
+         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry, nats::kv::Operation, nats::kv::Watcher, nats::kv::Change, nats::kv::KeyChanges,
+         check, same, ms, secs, Server, connectTo, freePorts, versionAtLeast, must, JS_CONFIG };
+export { mirrorTests };
+
+// Buckets that mirror others or take from them: beside them, and on a leaf node.
+
+fn int32 mirrorTests() {
+    int32 failed = 0;
+    {
+        Server server = Server.start(config: JS_CONFIG);
+        Connection conn = connectTo(url: server.url());
+        JetStream js = JetStream.of(client: conn.client());
+        failed = failed + beside(js: js);
+        failed = failed + made(js: js);
+        failed = failed + parts(js: js);
+        failed = failed + ofMirrors(js: js);
+        failed = failed + renamed(js: js);
+        failed = failed + cleaned(js: js);
+        failed = failed + taking(js: js);
+        if (versionAtLeast(minor: 11)) { failed = failed + ageing(js: js); }
+        if (versionAtLeast(minor: 12)) { failed = failed + together(js: js); }
+    }
+    failed = failed + onLeaf();
+    return failed;
+}
+
+fn BucketConfig inMemory(string name) { BucketConfig c = BucketConfig.make(bucket: give name); c.setStorage(storage: Storage::Memory); c.setHistory(values: 5); return give c; }
+fn Bucket plain(ref JetStream js, string name) { return must(r: Bucket.make(js: copy js, config: inMemory(name: give name)), what: "a bucket"); }
+fn Bucket mirror(ref JetStream js, string name, const ref StreamSource source) {
+    BucketConfig c = inMemory(name: copy name);
+    c.setMirror(source: source);
+    return must(r: Bucket.make(js: copy js, config: give c), what: "the mirror ".concat(other: name));
+}
+// One that another client made, with less care.
+fn Bucket foreign(ref JetStream js, string name, const ref StreamSource source) {
+    StreamConfig c = StreamConfig.make(name: "KV_".concat(other: name));
+    c.setStorage(storage: Storage::Memory); c.setMaxMessagesPerSubject(count: 5i64); c.setAllowDirect(on: true); c.setMirror(source: source);
+    _ = must(r: js.createStream(config: c), what: "a stream");
+    return open(js: js, name: give name);
+}
+// How many of 100 reads of a key are not `want`: any of those who may answer does.
+fn int32 amiss(ref Bucket b, const ref string key, const ref string want) {
+    int32 n = 0;
+    int32 i = 0;
+    while (i < 100) { i = i + 1; if (got(r: b.get(key: key)) != want) { n = n + 1; } }
+    return n;
+}
+fn Bucket open(ref JetStream js, string name) { return must(r: Bucket.open(js: copy js, bucket: copy name), what: "open ".concat(other: name)); }
+// Why it cannot be made, or "made".
+fn string refused(ref JetStream js, const ref BucketConfig config) {
+    return match (Bucket.make(js: copy js, config: copy config)) { case Ok(value: b): "made"; case Err(error: e): e.message(); };
+}
+fn string got(Result<Optional<Entry>, NatsError> r) {
+    return match (give r) {
+        case Ok(value: o): match (o) {
+            case Some(value: e): { uint64 n = e.revision(); string t = must(r: e.text(), what: "text"); := "${n} ${t}"; }
+            case None: "-";
+        };
+        case Err(error: e): "! ".concat(other: e.message());
+    };
+}
+// What a key comes to be, within 10 s.
+fn string settled(ref Bucket b, const ref string key, const ref string want) {
+    Instant from = monotonicNow();
+    string now = "";
+    while (from.elapsed().asSecs() < 10i64) {
+        now = got(r: b.get(key: key));
+        if (now == want) { break; }
+        sleep(d: ms(n: 10i64));
+    }
+    return give now;
+}
+fn string sorted(Result<DynamicArray<string>, NatsError> r) {
+    DynamicArray<string> all = must(r: give r, what: "keys");
+    sort(items: all.viewMut());
+    string s = "";
+    foreach (const ref string k in all) { s = s.concat(other: k).concat(other: " "); }
+    return give s;
+}
+fn string past(ref Bucket b, const ref string key) {
+    DynamicArray<Entry> all = must(r: b.history(key: key), what: "history");
+    string s = "";
+    foreach (const ref Entry e in all) { uint64 n = e.revision(); string w = match (e.operation()) { case Put: ""; case Delete: "D"; case Purge: "P"; }; s = s.concat(other: "${n}${w} "); }
+    return give s;
+}
+fn string wrote(Result<uint64, NatsError> r) { return match (give r) { case Ok(value: n): "${n}"; case Err(error: e): { if (e.isConflict()) { return "conflict"; } := e.message(); } }; }
+fn string did(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): { if (e.isConflict()) { return "conflict"; } := e.message(); } }; }
+// The next change of a watch, as "key=3 text", or "." when it has told all there was.
+fn string change(ref Watcher w) {
+    Optional<Change> o = must(r: w.next(timeout: Optional::Some(value: secs(n: 10i64))), what: "watch");
+    Change c = match (give o) { case Some(value: x): give x; case None: { return "(none)"; } };
+    return match (give c) {
+        case Entry(entry: e): { string k = copy e.key(); uint64 n = e.revision(); string t = must(r: e.text(), what: "text"); := "${k}=${n} ${t}"; }
+        case UpToDate: ".";
+    };
+}
+
+// All a bucket does, through its mirror.
+fn int32 beside(ref JetStream js) {
+    int32 failed = 0;
+    Bucket first = plain(js: js, name: "first");
+    _ = must(r: first.putText(key: "app.a", text: "1"), what: "put");
+    _ = must(r: first.putText(key: "app.a", text: "2"), what: "put");
+    _ = must(r: first.putText(key: "b", text: "3"), what: "put");
+    Bucket near = mirror(js: js, name: "near", source: StreamSource.make(stream: "first"));
+    failed = failed + same(got: settled(b: near, key: "b", want: "3 3"), want: "3 3", what: "a mirror has what was there");
+    failed = failed + same(got: got(r: near.get(key: "app.a")), want: "2 2", what: "with its revisions");
+    failed = failed + same(got: got(r: near.getRevision(key: "app.a", revision: 1ui64)), want: "1 1", what: "and its history, by revision");
+    failed = failed + same(got: past(b: near, key: "app.a"), want: "1 2 ", what: "and by key");
+    failed = failed + same(got: sorted(r: near.keys(pattern: "")), want: "app.a b ", what: "its keys");
+    failed = failed + same(got: sorted(r: near.keys(pattern: "app.*")), want: "app.a ", what: "its keys by a pattern");
+    failed = failed + check(ok: must(r: near.entries(pattern: ""), what: "entries").length() == 2, what: "its entries");
+    failed = failed + check(ok: match (must(r: near.get(key: "b"), what: "get")) { case Some(value: e): e.bucket() == "near" && e.key() == "b"; case None: false; }, what: "an entry has the mirror's name");
+    DynamicArray<string> some = DynamicArray.empty();
+    some.add(item: "b"); some.add(item: "never"); some.add(item: "app.a");
+    if (versionAtLeast(minor: 11)) {
+        DynamicArray<Optional<Entry>> many = must(r: near.getMany(keys: some), what: "getMany");
+        failed = failed + check(ok: many.length() == 3 && got(r: Result::Ok(value: copy many[0])) == "3 3" && got(r: Result::Ok(value: copy many[1])) == "-" && got(r: Result::Ok(value: copy many[2])) == "2 2", what: "many of its keys");
+    }
+
+    // A put goes to the first, and comes back.
+    Watcher w = must(r: near.watch(pattern: "app.>"), what: "watch");
+    failed = failed + same(got: change(w: w), want: "app.a=2 2", what: "a watch begins with what is there");
+    failed = failed + same(got: change(w: w), want: ".", what: "and says that it is all");
+    failed = failed + same(got: wrote(r: near.putText(key: "app.a", text: "4")), want: "4", what: "a put into a mirror");
+    failed = failed + same(got: change(w: w), want: "app.a=4 4", what: "comes to those who watch the mirror");
+    first.setReadFromLeader(on: true);
+    failed = failed + same(got: got(r: first.get(key: "app.a")), want: "4 4", what: "and is in the first");
+    failed = failed + same(got: settled(b: near, key: "app.a", want: "4 4"), want: "4 4", what: "and in the mirror");
+    failed = failed + same(got: wrote(r: near.update(key: "app.a", value: "5".bytes(), revision: 4ui64)), want: "5", what: "a mirror's revisions are good for an update");
+    failed = failed + same(got: wrote(r: near.update(key: "app.a", value: "x".bytes(), revision: 4ui64)), want: "conflict", what: "and an old one is a conflict");
+    failed = failed + same(got: wrote(r: near.create(key: "app.a", value: "x".bytes())), want: "conflict", what: "a key that is there is not made");
+    failed = failed + same(got: did(r: near.removeAt(key: "b", revision: 1ui64)), want: "conflict", what: "nor deleted at another revision");
+    failed = failed + same(got: did(r: near.remove(key: "b")), want: "ok", what: "a key is deleted through a mirror");
+    failed = failed + same(got: settled(b: near, key: "b", want: "-"), want: "-", what: "and is gone from it");
+
+    // From the first's leader nothing is behind: no waiting here.
+    near.setReadFromLeader(on: true);
+    int32 i = 0;
+    int32 behind = 0;
+    while (i < 50) {
+        i = i + 1;
+        uint64 r = must(r: near.putText(key: "quick", text: "${i}"), what: "put");
+        if (got(r: near.get(key: "quick")) != "${r} ${i}") { behind = behind + 1; }
+        if (got(r: near.getRevision(key: "quick", revision: r)) != "${r} ${i}") { behind = behind + 1; }
+    }
+    failed = failed + check(ok: behind == 0, what: "what was put is read from the leader, ${behind} times it was not");
+    DynamicArray<Optional<Entry>> led = must(r: near.getMany(keys: some), what: "getMany");
+    failed = failed + check(ok: got(r: Result::Ok(value: copy led[0])) == "-" && got(r: Result::Ok(value: copy led[2])) == "5 5", what: "many from the leader");
+    near.setReadFromLeader(on: false);
+    // Made again after a deletion that the mirror may not have yet.
+    i = 0;
+    behind = 0;
+    while (i < 50) {
+        i = i + 1;
+        _ = must(r: near.putText(key: "made", text: "x"), what: "put");
+        _ = did(r: near.remove(key: "made"));
+        if (wrote(r: near.create(key: "made", value: "y".bytes())) == "conflict") { behind = behind + 1; }
+    }
+    failed = failed + check(ok: behind == 0, what: "a key is made again over its deletion, ${behind} times it was not");
+    failed = failed + same(got: did(r: near.purge(key: "app.a")), want: "ok", what: "a key is purged through a mirror");
+    failed = failed + same(got: settled(b: near, key: "app.a", want: "-"), want: "-", what: "and gone");
+    failed = failed + same(got: past(b: near, key: "app.a").substring(start: 3, end: 5), want: "P ", what: "with its history");
+
+    _ = must(r: first.putText(key: "last", text: "z"), what: "put");
+    Optional<Entry> last = must(r: first.get(key: "last"), what: "get");
+    string z = got(r: Result::Ok(value: give last));
+    failed = failed + same(got: settled(b: near, key: "last", want: z), want: copy z, what: "the last put");
+    first.setReadFromLeader(on: false);
+    int32 bad = amiss(b: first, key: "last", want: z);
+    failed = failed + check(ok: bad == 0, what: "the first is read as before, with a mirror that answers for it: ${bad} of 100 were not");
+    Bucket again = open(js: js, name: "near");
+    failed = failed + check(ok: got(r: again.get(key: "quick")).contains(substring: " "), what: "a mirror that is opened has its keys");
+    failed = failed + same(got: sorted(r: Bucket::names(js: js)), want: "first near ", what: "mirrors are among the buckets");
+    _ = did(r: Bucket::destroy(js: js, bucket: "near"));
+    _ = did(r: Bucket::destroy(js: js, bucket: "first"));
+    return failed;
+}
+
+// What can be made, and what cannot.
+fn int32 made(ref JetStream js) {
+    int32 failed = 0;
+    Bucket first = plain(js: js, name: "first");
+    _ = must(r: first.putText(key: "k", text: "v"), what: "put");
+    BucketConfig c = inMemory(name: "near");
+    // By the stream's name.
+    c.setMirror(source: StreamSource.make(stream: "KV_first"));
+    if (versionAtLeast(minor: 11)) { c.setMarkerTtl(ttl: secs(n: 60i64)); }
+    Bucket near = must(r: Bucket.make(js: copy js, config: copy c), what: "a mirror");
+    near = must(r: Bucket.make(js: copy js, config: copy c), what: "the same again");
+    c.setDescription(text: "a copy");
+    failed = failed + check(ok: match (Bucket.make(js: copy js, config: copy c)) { case Ok(value: b): false; case Err(error: e): e.apiCode() == 10058; }, what: "another of its name");
+    near = must(r: Bucket.makeOrUpdate(js: copy js, config: copy c), what: "a mirror changed");
+    failed = failed + same(got: settled(b: near, key: "k", want: "1 v"), want: "1 v", what: "it still mirrors");
+    StreamInfo i = copy must(r: near.status(), what: "status").stream();
+    failed = failed + check(ok: match (i.mirror()) { case Some(value: m): m.name() == "KV_first" && match (m.error()) { case Some(value: e): false; case None: true; }; case None: false; }, what: "how it is doing");
+    failed = failed + check(ok: match (i.config().mirror()) { case Some(value: m): m.stream() == "KV_first" && m.filter() == "" && m.apiPrefix() == "" && m.subjectTransforms().length() == 0; case None: false; }, what: "what it mirrors");
+    failed = failed + check(ok: i.config().subjects().length() == 0 && i.config().sources().length() == 0, what: "it has no subjects");
+    failed = failed + check(ok: i.config().allowDirect() && i.config().field(name: "mirror_direct") == "true", what: "it answers for the other too");
+
+    c.addSource(source: StreamSource.make(stream: "first"));
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "not both"), what: "a mirror takes from no other");
+    c = inMemory(name: "x");
+    c.setMirror(source: StreamSource.make(stream: "first"));
+    c.setAllowAtomicPublish(on: true);
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "the bucket it mirrors that must allow"), what: "a mirror is not committed to");
+    c = inMemory(name: "x");
+    c.setMirror(source: StreamSource.make(stream: "a.b"));
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "cannot be named"), what: "a mirror of a name that cannot be");
+    StreamSource keyed = StreamSource.make(stream: "first");
+    keyed.setFilter(subject: "a b");
+    c.setMirror(source: keyed);
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "a pattern of keys"), what: "a filter that is no pattern of keys");
+    keyed.setFilter(subject: "$KV.other.>");
+    c.setMirror(source: keyed);
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "a pattern of keys"), what: "a filter of another bucket's subjects");
+    StreamSource moved = StreamSource.make(stream: "first");
+    moved.addSubjectTransform(source: "$KV.first.a.>", destination: "$KV.x.b.>");
+    c.setMirror(source: moved);
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "renames its keys"), what: "a mirror that changes its keys");
+
+    // One of a bucket that is not there says so in its status, and opens.
+    c = inMemory(name: "early");
+    c.setMirror(source: StreamSource.make(stream: "later"));
+    Bucket early = must(r: Bucket.make(js: copy js, config: copy c), what: "a mirror of none");
+    int32 why = 0;
+    Instant from = monotonicNow();
+    while (why == 0 && from.elapsed().asSecs() < 10i64) {
+        StreamInfo now = copy must(r: early.status(), what: "status").stream();
+        why = match (now.mirror()) { case Some(value: m): match (m.error()) { case Some(value: e): e.apiCode(); case None: 0; }; case None: 0; };
+        sleep(d: ms(n: 20i64));
+    }
+    failed = failed + check(ok: why == 10059, what: "why a mirror does not get on, got ${why}");
+    early = open(js: js, name: "early");
+    failed = failed + same(got: got(r: early.get(key: "k")), want: "-", what: "it has nothing");
+    failed = failed + check(ok: wrote(r: early.putText(key: "k", text: "x")) != "1", what: "and nobody takes a put");
+    Bucket later = plain(js: js, name: "later");
+    failed = failed + same(got: refused(js: js, config: c), want: "made", what: "it is the same once the other is there");
+    _ = did(r: Bucket::destroy(js: js, bucket: "later"));
+
+    // Streams by the name of a bucket.
+    StreamConfig odd = StreamConfig.make(name: "OTHER");
+    odd.addSubject(subject: "other.>"); odd.setStorage(storage: Storage::Memory);
+    _ = must(r: js.createStream(config: odd), what: "a stream");
+    StreamConfig copyOf = StreamConfig.make(name: "KV_odd");
+    copyOf.setStorage(storage: Storage::Memory); copyOf.setMaxMessagesPerSubject(count: 1i64);
+    copyOf.setMirror(source: StreamSource.make(stream: "OTHER"));
+    _ = must(r: js.createStream(config: copyOf), what: "a stream");
+    failed = failed + check(ok: match (Bucket.open(js: copy js, bucket: "odd")) { case Ok(value: b): false; case Err(error: e): e.message().contains(substring: "mirrors one that is no bucket"); }, what: "a mirror of a stream that is no bucket");
+    _ = did(r: js.deleteStream(name: "OTHER"));
+    foreach (string n in "odd early near first".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+// A mirror of some keys. It cannot be made beside the others, but may be there.
+fn int32 parts(ref JetStream js) {
+    int32 failed = 0;
+    Bucket first = plain(js: js, name: "first");
+    _ = must(r: first.putText(key: "skip", text: "1"), what: "put");
+    _ = must(r: first.putText(key: "app.eu.port", text: "2"), what: "put");
+    _ = must(r: first.putText(key: "app.eu.host", text: "3"), what: "put");
+    _ = must(r: first.putText(key: "app.us.port", text: "4"), what: "put");
+    StreamSource some = StreamSource.make(stream: "KV_first");
+    some.setFilter(subject: "app.*.port");
+    BucketConfig c = inMemory(name: "ports");
+    c.setMirror(source: some);
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "would answer for the bucket it mirrors"), what: "a mirror that would say of the other keys that they are not there");
+    some.setFilter(subject: "$KV.first.app.*.port");
+    Bucket ports = foreign(js: js, name: "ports", source: some);
+    failed = failed + same(got: settled(b: ports, key: "app.us.port", want: "4 4"), want: "4 4", what: "a mirror of some keys has them");
+    failed = failed + same(got: sorted(r: ports.keys(pattern: "")), want: "app.eu.port app.us.port ", what: "and no others");
+    failed = failed + same(got: got(r: ports.getRevision(key: "app.eu.port", revision: 2ui64)), want: "2 2", what: "at their revisions");
+    failed = failed + same(got: wrote(r: ports.update(key: "app.eu.port", value: "5".bytes(), revision: 2ui64)), want: "5", what: "which are good for an update");
+    failed = failed + same(got: settled(b: ports, key: "app.eu.port", want: "5 5"), want: "5 5", what: "that comes back");
+    ports = open(js: js, name: "ports");
+    failed = failed + same(got: got(r: ports.get(key: "app.us.port")), want: "4 4", what: "and is found when it is opened");
+    foreach (string n in "ports first".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+// A mirror of a mirror has the keys of the first.
+fn int32 ofMirrors(ref JetStream js) {
+    int32 failed = 0;
+    Bucket first = plain(js: js, name: "first");
+    Bucket second = mirror(js: js, name: "second", source: StreamSource.make(stream: "first"));
+    // Both are empty now.
+    Bucket third = mirror(js: js, name: "third", source: StreamSource.make(stream: "second"));
+    failed = failed + same(got: wrote(r: third.putText(key: "k", text: "1")), want: "1", what: "a put goes all the way");
+    failed = failed + same(got: settled(b: third, key: "k", want: "1 1"), want: "1 1", what: "and comes back");
+    third = open(js: js, name: "third");
+    failed = failed + same(got: got(r: third.get(key: "k")), want: "1 1", what: "and is there when it is opened");
+    failed = failed + same(got: wrote(r: third.update(key: "k", value: "2".bytes(), revision: 1ui64)), want: "2", what: "it is written to then as well");
+    _ = did(r: Bucket::destroy(js: js, bucket: "second"));
+    failed = failed + check(ok: match (Bucket.open(js: copy js, bucket: "third")) { case Ok(value: b): false; case Err(error: e): e.apiCode() == 10059; }, what: "without the one between, nobody knows where to write");
+    foreach (string n in "third first".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+// A mirror that keeps the keys under its own name. It cannot be made here either.
+fn int32 renamed(ref JetStream js) {
+    int32 failed = 0;
+    Bucket first = plain(js: js, name: "first");
+    _ = must(r: first.putText(key: "k", text: "1"), what: "put");
+    StreamSource all = StreamSource.make(stream: "KV_first");
+    all.addSubjectTransform(source: "$KV.first.>", destination: "$KV.own.>");
+    BucketConfig c = inMemory(name: "own");
+    c.setMirror(source: all);
+    failed = failed + check(ok: refused(js: js, config: c).contains(substring: "would answer for the bucket it mirrors"), what: "a mirror that has the keys by other names");
+    Bucket own = foreign(js: js, name: "own", source: all);
+    failed = failed + same(got: settled(b: own, key: "k", want: "1 1"), want: "1 1", what: "a mirror under its own name");
+    failed = failed + same(got: wrote(r: own.putText(key: "k", text: "2")), want: "2", what: "is written to as any");
+    failed = failed + same(got: settled(b: own, key: "k", want: "2 2"), want: "2 2", what: "and read");
+    failed = failed + same(got: sorted(r: own.keys(pattern: "")), want: "k ", what: "and has keys");
+    own.setReadFromLeader(on: true);
+    failed = failed + same(got: got(r: own.get(key: "k")), want: "2 2", what: "from the leader too, where they have another name");
+    failed = failed + same(got: got(r: own.getRevision(key: "k", revision: 1ui64)), want: "1 1", what: "by revision as well");
+    foreach (string n in "own first".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+// What deleted keys leave is taken from the mirror alone.
+fn int32 cleaned(ref JetStream js) {
+    int32 failed = 0;
+    Bucket first = plain(js: js, name: "first");
+    Bucket near = mirror(js: js, name: "near", source: StreamSource.make(stream: "first"));
+    _ = must(r: first.putText(key: "k", text: "1"), what: "put");
+    _ = did(r: first.remove(key: "k"));
+    _ = must(r: first.putText(key: "l", text: "3"), what: "put");
+    failed = failed + same(got: settled(b: near, key: "l", want: "3 3"), want: "3 3", what: "all has come");
+    failed = failed + same(got: past(b: near, key: "k"), want: "1 2D ", what: "a deletion and what was before");
+    failed = failed + same(got: did(r: near.purgeDeleted(age: ms(n: 0i64))), want: "ok", what: "purgeDeleted");
+    failed = failed + same(got: past(b: near, key: "k"), want: "", what: "it is gone from the mirror");
+    failed = failed + same(got: past(b: first, key: "k"), want: "1 2D ", what: "and not from the first");
+    failed = failed + same(got: got(r: near.get(key: "l")), want: "3 3", what: "what has a value stays");
+    failed = failed + same(got: wrote(r: near.putText(key: "k", text: "4")), want: "4", what: "and it goes on");
+    failed = failed + same(got: settled(b: near, key: "k", want: "4 4"), want: "4 4", what: "to mirror");
+    foreach (string n in "near first".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+// A bucket that takes from others.
+fn int32 taking(ref JetStream js) {
+    int32 failed = 0;
+    Bucket eu = plain(js: js, name: "eu");
+    Bucket us = plain(js: js, name: "us");
+    _ = must(r: eu.putText(key: "eu.port", text: "1"), what: "put");
+    _ = must(r: us.putText(key: "us.a.port", text: "2"), what: "put");
+    _ = must(r: us.putText(key: "us.a.host", text: "3"), what: "put");
+    _ = must(r: us.putText(key: "one", text: "4"), what: "put");
+    _ = must(r: us.putText(key: "two", text: "5"), what: "put");
+    StreamConfig events = StreamConfig.make(name: "EVENTS");
+    events.addSubject(subject: "events.*.last"); events.setStorage(storage: Storage::Memory);
+    _ = must(r: js.createStream(config: events), what: "a stream");
+    _ = must(r: js.publishText(subject: "events.door.last", text: "open"), what: "publish");
+
+    BucketConfig c = inMemory(name: "all");
+    c.addSource(source: StreamSource.make(stream: "eu"));
+    StreamSource ports = StreamSource.make(stream: "KV_us");
+    ports.setFilter(subject: "us.*.port");
+    c.addSource(source: ports);
+    StreamSource one = StreamSource.make(stream: "us");
+    one.setFilter(subject: "one");
+    c.addSource(source: one);
+    StreamSource doors = StreamSource.make(stream: "EVENTS");
+    doors.addSubjectTransform(source: "events.*.last", destination: "$KV.all.event.{{wildcard(1)}}");
+    c.addSource(source: doors);
+    Bucket all = must(r: Bucket.make(js: copy js, config: copy c), what: "a bucket that takes from others");
+    all = must(r: Bucket.make(js: copy js, config: copy c), what: "the same again");
+    Instant from = monotonicNow();
+    string keys = "";
+    while (from.elapsed().asSecs() < 10i64) { keys = sorted(r: all.keys(pattern: "")); if (keys == "eu.port event.door one us.a.port ") { break; } sleep(d: ms(n: 20i64)); }
+    failed = failed + same(got: give keys, want: "eu.port event.door one us.a.port ", what: "keys of several, under its own name");
+    failed = failed + check(ok: must(r: all.status(), what: "status").stream().sources().length() == 4, what: "each source reports");
+    failed = failed + check(ok: must(r: all.status(), what: "status").stream().config().sources()[1].subjectTransforms()[0].source() == "$KV.us.us.*.port", what: "and says what it takes");
+
+    // Its own puts and theirs, and the last counts. Its revisions are its own.
+    failed = failed + same(got: wrote(r: all.putText(key: "eu.port", text: "mine")), want: "5", what: "it is written to itself");
+    failed = failed + same(got: got(r: all.get(key: "eu.port")), want: "5 mine", what: "and has that");
+    failed = failed + same(got: got(r: eu.get(key: "eu.port")), want: "1 1", what: "which the other has not");
+    _ = must(r: eu.putText(key: "eu.port", text: "theirs"), what: "put");
+    failed = failed + same(got: settled(b: all, key: "eu.port", want: "6 theirs"), want: "6 theirs", what: "what comes last counts");
+    _ = did(r: us.purge(key: "us.a.port"));
+    failed = failed + same(got: settled(b: all, key: "us.a.port", want: "-"), want: "-", what: "a deletion comes too");
+    all = open(js: js, name: "all");
+    failed = failed + check(ok: got(r: all.get(key: "event.door")).endsWith(suffix: " open"), what: "it is opened as any, and has what another stream says");
+    // A mirror of it.
+    Bucket copied = mirror(js: js, name: "copied", source: StreamSource.make(stream: "all"));
+    failed = failed + same(got: settled(b: copied, key: "eu.port", want: "6 theirs"), want: "6 theirs", what: "it is mirrored as any");
+    _ = did(r: js.deleteStream(name: "EVENTS"));
+    foreach (string n in "copied all us eu".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+// Values that go by age, and the markers they leave.
+fn int32 ageing(ref JetStream js) {
+    int32 failed = 0;
+    BucketConfig c = inMemory(name: "first");
+    c.setHistory(values: 1);
+    c.setMarkerTtl(ttl: secs(n: 2i64));
+    Bucket first = must(r: Bucket.make(js: copy js, config: give c), what: "a bucket");
+    c = inMemory(name: "near");
+    c.setHistory(values: 1);
+    c.setMarkerTtl(ttl: secs(n: 2i64));
+    c.setMirror(source: StreamSource.make(stream: "first"));
+    Bucket near = must(r: Bucket.make(js: copy js, config: give c), what: "a mirror");
+    failed = failed + same(got: wrote(r: near.createFor(key: "lock", value: "me".bytes(), ttl: secs(n: 1i64))), want: "1", what: "a lock is taken through a mirror");
+    failed = failed + same(got: settled(b: near, key: "lock", want: "1 me"), want: "1 me", what: "and seen there");
+    failed = failed + same(got: settled(b: near, key: "lock", want: "-"), want: "-", what: "and goes there too");
+    Instant from = monotonicNow();
+    uint64 left = 1ui64;
+    while (left > 0ui64 && from.elapsed().asSecs() < 15i64) { sleep(d: ms(n: 100i64)); left = must(r: near.status(), what: "status").values(); }
+    failed = failed + check(ok: left == 0ui64, what: "and its marker after it");
+    failed = failed + check(ok: match (near.create(key: "lock", value: "you".bytes())) { case Ok(value: r): true; case Err(error: e): false; }, what: "then it is free");
+    foreach (string n in "near first".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+fn bool agreed(Result<DynamicArray<uint64>, NatsError> r) { return match (r) { case Ok(value: all): all.length() == 2; case Err(error: e): false; }; }
+
+// Several keys at once, through a mirror.
+fn int32 together(ref JetStream js) {
+    int32 failed = 0;
+    BucketConfig c = inMemory(name: "first");
+    c.setAllowAtomicPublish(on: true);
+    Bucket first = must(r: Bucket.make(js: copy js, config: give c), what: "a bucket");
+    Bucket near = mirror(js: js, name: "near", source: StreamSource.make(stream: "first"));
+    int32 i = 0;
+    int32 wrong = 0;
+    // Each time over deletions that the mirror may not have yet.
+    while (i < 20) {
+        KeyChanges both = KeyChanges.make();
+        both.create(key: "a", value: "1".bytes());
+        both.create(key: "b", value: "2".bytes());
+        bool ok = agreed(r: near.commit(changes: both));
+        KeyChanges neither = KeyChanges.make();
+        neither.remove(key: "a"); neither.remove(key: "b");
+        ok = agreed(r: near.commit(changes: neither)) && ok;
+        if (!ok) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    failed = failed + check(ok: wrong == 0, what: "commits through a mirror, ${wrong} of 20 failed");
+    KeyChanges last = KeyChanges.make();
+    last.putText(key: "a", text: "x"); last.putText(key: "b", text: "y");
+    _ = must(r: near.commit(changes: last), what: "commit");
+    failed = failed + same(got: settled(b: near, key: "b", want: "82 y"), want: "82 y", what: "they come back");
+    failed = failed + same(got: got(r: near.get(key: "a")), want: "81 x", what: "both");
+    foreach (string n in "near first".split(separator: " ")) { _ = did(r: Bucket::destroy(js: js, bucket: n)); }
+    return failed;
+}
+
+// What mirrors are for: a hub, and a leaf node that goes on reading without it.
+fn int32 onLeaf() {
+    int32 failed = 0;
+    DynamicArray<uint16> ports = freePorts(count: 1);
+    uint16 p = ports[0];
+    Server hub = Server.start(config: "jetstream: { max_mem: 64M, max_file: 64M, domain: hub }\nleafnodes { listen: \"127.0.0.1:${p}\" }");
+    Server leaf = Server.start(config: "jetstream: { max_mem: 64M, max_file: 64M, domain: leaf }\nleafnodes { reconnect: 1, remotes: [ { url: \"nats-leaf://127.0.0.1:${p}\" } ] }");
+    Connection far = connectTo(url: hub.url());
+    Connection conn = connectTo(url: leaf.url());
+    JetStream hubs = JetStream.of(client: far.client());
+    JetStream js = JetStream.of(client: conn.client());
+    JetStream over = must(r: JetStream.inDomain(client: conn.client(), domain: "hub"), what: "inDomain");
+    Instant from = monotonicNow();
+    while (from.elapsed().asSecs() < 10i64) { bool up = match (over.accountInfo()) { case Ok(value: i): true; case Err(error: e): false; }; if (up) { break; } sleep(d: ms(n: 20i64)); }
+
+    // On disk, as the hub is killed.
+    BucketConfig c = BucketConfig.make(bucket: "settings");
+    if (versionAtLeast(minor: 12)) { c.setAllowAtomicPublish(on: true); }
+    Bucket first = must(r: Bucket.make(js: copy hubs, config: give c), what: "the hub's bucket");
+    _ = must(r: first.putText(key: "k", text: "1"), what: "put");
+    // Of the same name, in its own domain.
+    StreamSource source = StreamSource.make(stream: "settings");
+    source.setDomain(domain: "hub");
+    c = BucketConfig.make(bucket: "settings");
+    c.setMirror(source: source);
+    Bucket near = must(r: Bucket.make(js: copy js, config: give c), what: "the leaf's mirror");
+    failed = failed + same(got: settled(b: near, key: "k", want: "1 1"), want: "1 1", what: "the hub's keys on the leaf");
+    StreamConfig kept = must(r: near.status(), what: "status").stream().config();
+    failed = failed + check(ok: kept.allowDirect() && kept.field(name: "mirror_direct") != "true", what: "it answers for itself alone");
+    failed = failed + same(got: wrote(r: near.putText(key: "k", text: "2")), want: "2", what: "a put on the leaf goes to the hub");
+    failed = failed + same(got: got(r: first.get(key: "k")), want: "2 2", what: "where it is");
+    failed = failed + same(got: settled(b: near, key: "k", want: "2 2"), want: "2 2", what: "and comes back");
+    near.setReadFromLeader(on: true);
+    failed = failed + same(got: wrote(r: near.putText(key: "k", text: "3")), want: "3", what: "again");
+    failed = failed + same(got: got(r: near.get(key: "k")), want: "3 3", what: "read from the hub at once");
+    if (versionAtLeast(minor: 12)) {
+        KeyChanges two = KeyChanges.make();
+        two.update(key: "k", value: "4".bytes(), revision: 3ui64); two.create(key: "l", value: "5".bytes());
+        failed = failed + check(ok: match (near.commit(changes: two)) { case Ok(value: r): r.length() == 2 && r[1] == 5ui64; case Err(error: e): false; }, what: "a commit on the leaf");
+    } else {
+        _ = must(r: near.putText(key: "k", text: "4"), what: "put"); _ = must(r: near.putText(key: "l", text: "5"), what: "put");
+    }
+    near = open(js: js, name: "settings");
+    failed = failed + same(got: settled(b: near, key: "l", want: "5 5"), want: "5 5", what: "and all of it is here");
+
+    // A bucket of the leaf that takes from one of the same name in the hub.
+    _ = must(r: Bucket.make(js: copy hubs, config: BucketConfig.make(bucket: "shared")), what: "the hub's bucket");
+    Bucket there = must(r: Bucket.open(js: copy over, bucket: "shared"), what: "open in a domain");
+    _ = must(r: there.putText(key: "app.k", text: "hub"), what: "put");
+    _ = must(r: there.putText(key: "k", text: "no"), what: "put");
+    source = StreamSource.make(stream: "shared");
+    source.setDomain(domain: "hub"); source.setFilter(subject: "app.*");
+    c = BucketConfig.make(bucket: "shared");
+    c.addSource(source: source);
+    Bucket mine = must(r: Bucket.make(js: copy js, config: give c), what: "a bucket that takes from the hub");
+    failed = failed + same(got: settled(b: mine, key: "app.k", want: "1 hub"), want: "1 hub", what: "the hub's keys in a bucket of the leaf");
+    failed = failed + same(got: wrote(r: mine.putText(key: "app.k", text: "leaf")), want: "2", what: "which is written to itself");
+    failed = failed + same(got: got(r: there.get(key: "app.k")), want: "1 hub", what: "and not the hub");
+    failed = failed + same(got: sorted(r: mine.keys(pattern: "")), want: "app.k ", what: "with those keys alone");
+    // A mirror of the hub's under another name, and of one of its keys: neither answers for the leaf's own of that name, nor for the hub's.
+    source = StreamSource.make(stream: "shared");
+    source.setDomain(domain: "hub");
+    Bucket whole = mirror(js: js, name: "whole", source: source);
+    source.setFilter(subject: "app.*");
+    Bucket part = mirror(js: js, name: "part", source: source);
+    failed = failed + same(got: settled(b: whole, key: "k", want: "2 no"), want: "2 no", what: "a mirror by another name");
+    failed = failed + same(got: settled(b: part, key: "app.k", want: "1 hub"), want: "1 hub", what: "a mirror of some of the hub's keys");
+    failed = failed + same(got: sorted(r: part.keys(pattern: "")), want: "app.k ", what: "and of no others");
+    // They begin to answer once they have caught up, if they do.
+    sleep(d: ms(n: 1500i64));
+    int32 bad = amiss(b: mine, key: "app.k", want: "2 leaf");
+    failed = failed + check(ok: bad == 0, what: "the leaf's own bucket is read as before: ${bad} of 100 were not");
+    bad = amiss(b: there, key: "k", want: "2 no");
+    failed = failed + check(ok: bad == 0, what: "and the hub's: ${bad} of 100 were not");
+    failed = failed + same(got: wrote(r: part.update(key: "app.k", value: "new".bytes(), revision: 1ui64)), want: "3", what: "a mirror of some keys is written to");
+    failed = failed + same(got: settled(b: part, key: "app.k", want: "3 new"), want: "3 new", what: "and has it");
+
+    // From the hub by way of the leaf's domain, as whoever administers it would.
+    JetStream leafs = must(r: JetStream.inDomain(client: far.client(), domain: "leaf"), what: "inDomain");
+    Bucket seen = open(js: leafs, name: "settings");
+    failed = failed + same(got: got(r: seen.get(key: "l")), want: "5 5", what: "a mirror in another domain");
+    failed = failed + same(got: wrote(r: seen.putText(key: "m", text: "6")), want: "6", what: "and what it is put");
+    failed = failed + same(got: settled(b: near, key: "m", want: "6 6"), want: "6 6", what: "comes to the leaf");
+
+    hub.kill();
+    failed = failed + same(got: got(r: near.get(key: "k")), want: "4 4", what: "without the hub a key is read");
+    failed = failed + same(got: sorted(r: near.keys(pattern: "")), want: "k l m ", what: "and all are listed");
+    Bucket alone = open(js: js, name: "settings");
+    failed = failed + same(got: got(r: alone.get(key: "l")), want: "5 5", what: "and the mirror opens");
+    Watcher w = must(r: alone.watch(pattern: "k"), what: "watch");
+    failed = failed + same(got: change(w: w), want: "k=4 4", what: "and is watched");
+    failed = failed + same(got: change(w: w), want: ".", what: "to the end");
+    alone.setReadFromLeader(on: true);
+    failed = failed + check(ok: match (alone.get(key: "k")) { case Ok(value: o): false; case Err(error: e): true; }, what: "the leader is out of reach, and that is an error");
+    string lost = wrote(r: near.putText(key: "k", text: "lost"));
+    failed = failed + check(ok: lost == NatsError::NoResponders.message() || lost == NatsError::Timeout.message(), what: "and so is a put: ".concat(other: lost));
+
+    hub.launch();
+    // The leaf comes back by itself, and then the mirror.
+    string put = "";
+    from = monotonicNow();
+    while (from.elapsed().asSecs() < 30i64) { put = wrote(r: near.putText(key: "n", text: "back")); if (put.length() < 4) { break; } sleep(d: ms(n: 100i64)); }
+    failed = failed + check(ok: put.length() < 4, what: "with the hub, puts go on: ".concat(other: put));
+    from = monotonicNow();
+    string back = "";
+    while (from.elapsed().asSecs() < 60i64) { back = got(r: near.get(key: "n")); if (back == "${put} back") { break; } sleep(d: ms(n: 100i64)); }
+    failed = failed + same(got: give back, want: "${put} back", what: "and come back");
+    return failed;
+}

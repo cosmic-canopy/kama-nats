@@ -1,0 +1,172 @@
+import { std::collections::DynamicArray, nats::NatsError, nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::StreamState,
+         nats::jetstream::StreamSource, nats::jetstream::SubjectTransform, nats::jetstream::StoredMessage, nats::wire::Fields, nats::wire::checkBucket, nats::wire::NO_MESSAGE, checkKeys };
+export { Origin, originOf, mirrorOf, sourceOf, rootOf, STREAM };
+
+// Buckets that are copies of others (ADR-57). A mirror keeps the subjects of the bucket it mirrors, so its keys are not under its
+// own name; and nothing can be put into it, only into that bucket, which may be in another JetStream domain. A bucket that
+// takes from others has every key under its own name, as each source renames what it brings.
+
+comptime string STREAM = "KV_";
+comptime string SUBJECT = "$KV.";
+comptime isize MOST_STEPS = 16;
+
+// What the subjects of a bucket's keys begin with, by its stream.
+fn string rootOf(const ref string stream) { return SUBJECT.concat(other: stream.substring(start: STREAM.length(), end: stream.length())).concat(other: "."); }
+
+// Where the keys of a bucket are read, and where they are written. The two differ for a mirror alone.
+type resource Origin implements Sendable, Copyable<This>(bare: give) {
+    JetStream js;
+    string name;
+    string there;
+    string here;
+    public ctor make(JetStream js, string stream, string root, string readRoot) { this.js = give js; this.name = give stream; this.there = give root; this.here = give readRoot; }
+    public ctor copy(ref Origin source) { this.js = copy source.js; this.name = copy source.name; this.there = copy source.there; this.here = copy source.here; }
+    // The stream that takes the puts, the JetStream it is in, and what its subjects begin with.
+    public fn JetStream jetStream() { return copy this.js; }
+    public const fn const ref string stream() { return this.name; }
+    public const fn const ref string root() { return this.there; }
+    // What the subjects in the bucket's own stream begin with.
+    public const fn const ref string readRoot() { return this.here; }
+}
+
+// Where the bucket is written whose stream this is. For a mirror its first message says what it holds, or, while it is empty, the
+// bucket that it mirrors, when that can be asked. A mirror of a mirror holds the keys of the first.
+fn Result<Origin, NatsError> originOf(ref JetStream js, const ref StreamInfo info) {
+    string own = info.name();
+    string ownRoot = rootOf(stream: own);
+    JetStream home = copy js;
+    Optional<StreamSource> next = info.config().mirror();
+    bool mirrors = match (next) { case Some(value: m): true; case None: false; };
+    if (!mirrors) { return Result::Ok(value: Origin.make(js: give home, stream: give own, root: copy ownRoot, readRoot: copy ownRoot)); }
+
+    string stream = "";
+    string root = "";
+    string first = "";
+    isize steps = 0;
+    while (true) {
+        StreamSource m = match (give next) { case Some(value: x): give x; case None: { break; } };
+        steps = steps + 1;
+        if (steps > MOST_STEPS) { return Result::Err(error: NatsError::Usage(detail: "the stream ".concat(other: own).concat(other: " is a mirror of mirrors without an end"))); }
+        stream = m.stream();
+        Optional<NatsError> wrong = checkStream(name: stream);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: NatsError::Usage(detail: "the stream ".concat(other: own).concat(other: " mirrors one that is no bucket: ").concat(other: stream))); } case None: { } };
+        root = rootOf(stream: stream);
+        // Without a prefix it is beside the one that mirrors it.
+        if (m.apiPrefix().length() > 0) {
+            Result<JetStream, NatsError> far = JetStream.withPrefix(client: js.client(), prefix: m.apiPrefix());
+            home = match (give far) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+            _ = home.setTimeout(limit: js.timeout());
+        }
+        Result<bool, NatsError> names = renames(source: m, root: root, ownRoot: ownRoot);
+        bool renamed = match (give names) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: give e); } };
+        if (renamed) {
+            if (steps == 1) { return Result::Ok(value: Origin.make(js: give home, stream: give stream, root: give root, readRoot: give ownRoot)); }
+            return Result::Err(error: NatsError::Usage(detail: "the stream ".concat(other: own).concat(other: " mirrors a mirror that renames its keys")));
+        }
+
+        if (steps == 1) {
+            Result<string, NatsError> read = firstSubject(js: js, info: info);
+            first = match (give read) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        if (first.startsWith(prefix: root)) { break; }
+        Result<StreamInfo, NatsError> asked = home.streamInfo(name: stream);
+        match (give asked) {
+            case Ok(value: i): { next = i.config().mirror(); }
+            // An empty mirror opens without the other, as it will be read without it.
+            case Err(error: e): { if (first.length() > 0) { return Result::Err(error: give e); } NatsError unheard = give e; break; }
+        };
+    }
+    return Result::Ok(value: Origin.make(js: give home, stream: give stream, root: copy root, readRoot: copy root));
+}
+
+// The subject of a stream's first message; "" when it has none.
+fn Result<string, NatsError> firstSubject(ref JetStream js, const ref StreamInfo info) {
+    StreamState s = info.state();
+    if (s.messages == 0ui64) { return Result::Ok(value: ""); }
+    string name = info.name();
+    Result<StoredMessage, NatsError> got = Result::Err(error: NatsError::Timeout);
+    if (info.config().allowDirect()) { got = js.getMessageDirect(stream: name, sequence: s.firstSequence); } else { got = js.getMessage(stream: name, sequence: s.firstSequence); }
+    return match (give got) {
+        case Ok(value: m): Result::Ok(value: copy m.subject());
+        // It went meanwhile.
+        case Err(error: e): { if (e.apiCode() == NO_MESSAGE) { return Result::Ok(value: ""); } := Result::Err(error: give e); }
+    };
+}
+
+// Whether a mirror keeps the keys under its own name. That is the one way to rename them which says where a key comes from.
+fn Result<bool, NatsError> renames(const ref StreamSource source, const ref string root, const ref string ownRoot) {
+    DynamicArray<SubjectTransform> all = source.subjectTransforms();
+    if (all.length() == 0) { return Result::Ok(value: false); }
+    if (all.length() == 1 && all[0].source() == root.concat(other: ">") && all[0].destination() == ownRoot.concat(other: ">")) { return Result::Ok(value: true); }
+    return Result::Err(error: NatsError::Usage(detail: "a mirror of the stream ".concat(other: source.stream()).concat(other: " renames its keys, so what is put would not come back: a bucket with a source can do that")));
+}
+
+fn Optional<NatsError> checkStream(const ref string name) {
+    if (!name.startsWith(prefix: STREAM)) { return Optional::Some(value: NatsError::Usage(detail: "the stream ".concat(other: name).concat(other: " is not a bucket"))); }
+    return checkBucket(name: name.substring(start: STREAM.length(), end: name.length()));
+}
+
+// ---- To make one ----
+
+// The bucket it names, by its stream; it may have been named by the bucket. With which keys, as subjects.
+fn Result<StreamSource, NatsError> named(const ref StreamSource source) {
+    Fields f = source.fields();
+    string stream = source.stream();
+    if (!stream.startsWith(prefix: STREAM)) { stream = STREAM.concat(other: stream); }
+    Optional<NatsError> wrong = checkStream(name: stream);
+    match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+    f.setText(name: "name", value: stream);
+    string keys = source.filter();
+    if (keys.length() > 0) {
+        // No key begins with a dollar.
+        string root = rootOf(stream: stream);
+        if (keys.startsWith(prefix: root)) { keys = keys.substring(start: root.length(), end: keys.length()); }
+        wrong = checkKeys(pattern: keys);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        f.setText(name: "filter_subject", value: root.concat(other: keys));
+    }
+    return Result::Ok(value: StreamSource.of(fields: give f));
+}
+// The source as a stream is to mirror it.
+fn Result<StreamSource, NatsError> mirrorOf(const ref StreamSource source, const ref string bucket) {
+    Result<StreamSource, NatsError> made = named(source: source);
+    StreamSource s = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    Result<bool, NatsError> asked = renames(source: s, root: rootOf(stream: s.stream()), ownRoot: rootOf(stream: STREAM.concat(other: bucket)));
+    bool renamed = match (give asked) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: give e); } };
+    // In one domain the server has every mirror answer direct requests for the other bucket too, whatever is configured, and one that
+    // has some keys alone, or has them by other names, then says of the rest that they are not there.
+    if (s.apiPrefix().length() == 0 && (renamed || s.filter().length() > 0)) {
+        return Result::Err(error: NatsError::Usage(detail: "a mirror of some keys, or under other names, would answer for the bucket it mirrors as well, and wrongly: take the keys in with addSource, or mirror them in another domain"));
+    }
+    return Result::Ok(value: give s);
+}
+// The source as a stream is to take from it: under this bucket's name, unless it says itself how to rename. The server wants the
+// keys said by the renaming then, and not by a filter as well.
+fn Result<StreamSource, NatsError> sourceOf(const ref StreamSource source, const ref string bucket) {
+    if (source.subjectTransforms().length() > 0) { return Result::Ok(value: copy source); }
+    Result<StreamSource, NatsError> made = named(source: source);
+    StreamSource s = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    string root = rootOf(stream: s.stream());
+    string ownRoot = rootOf(stream: STREAM.concat(other: bucket));
+    // One of the same name, in another domain, has nothing to rename; nats.go makes such a bucket without it too, and to the server
+    // the two would not be the same.
+    if (root == ownRoot) { return Result::Ok(value: give s); }
+    string from = s.filter();
+    if (from.length() == 0) { from = root.concat(other: ">"); }
+    string to = ownRoot.concat(other: numbered(pattern: from.substring(start: root.length(), end: from.length())));
+    Fields f = s.fields();
+    f.unset(name: "filter_subject");
+    StreamSource all = StreamSource.of(fields: give f);
+    all.addSubjectTransform(source: give from, destination: give to);
+    return Result::Ok(value: give all);
+}
+// A pattern as the destination of a renaming: each * says which it is.
+fn string numbered(const ref string pattern) {
+    string all = "";
+    int32 n = 0;
+    foreach (string token in pattern.split(separator: ".")) {
+        if (all.length() > 0) { all = all.concat(other: "."); }
+        if (token == "*") { n = n + 1; all = all.concat(other: "{{wildcard(${n})}}"); } else { all = all.concat(other: token); }
+    }
+    return give all;
+}

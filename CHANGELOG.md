@@ -13,10 +13,23 @@ All notable changes to this package are recorded here. The format follows
 - `Messages.isPinned`, `Delivery.pinId`, `JetStream.unpinConsumer`, `ConsumerInfo.pinnedId` and `pinnedSince`, and an example,
   `standby_worker`.
 - `Consumer.fetchWith` with `FetchOptions`: messages, bytes, time and group of a fetch in one.
+- **Buckets that mirror others or take from them**, in this JetStream domain or another: `BucketConfig.setMirror` and `addSource`. What is put
+  into a mirror goes to the bucket it mirrors. A mirror of some keys alone is refused in the domain of the other bucket, as nats-server would have it
+  answer for that one, and say that the rest are not there.
+- `StreamSource.addSubjectTransform`, and what a source says: `stream`, `filter`, `subjectTransforms`, `apiPrefix`, `deliverPrefix`; `StreamConfig.mirror`
+  and `sources`; `SourceInfo.error`, why a mirror or a source does not get on.
 
 ### Changed
 - `ConsumeOptions` is a resource and no longer a value, as it has the group's name: `b = a` moves it, and `copy a` copies it. `messagesWith` takes it by
   `const ref`, so calls stay as they are, but for `options: give o`, which becomes `options: o`.
+- `Bucket.names` lists mirrors too. It goes by the names of the streams, `KV_…`, as nats.go will after its v1.56.0, so a stream of such a name that is no
+  bucket is listed as well.
+- `Bucket.create`, and `commit` with a `create` in it, look a deleted key up at the bucket's leader, whatever `setReadFromLeader` says.
+
+### Fixed
+- **A bucket that mirrors another opened and seemed empty**, without an error, and nothing could be put into it. One that cannot be read
+  rightly, as it changes the keys or mirrors what is no bucket, is an error of `Bucket.open` now.
+- `Bucket.create` of a deleted key could fail as if the key had a value, when a replica or a mirror that was behind answered for the bucket.
 
 ## [0.2.0] - 2026-12-29
 

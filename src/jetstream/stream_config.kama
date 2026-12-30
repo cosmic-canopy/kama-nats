@@ -1,5 +1,5 @@
-import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::wire::Fields };
-export { StreamConfig, Retention, Storage, Discard, StreamSource, StreamInfo, StreamState, ReplicaInfo, SourceInfo };
+import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::NatsError, nats::wire::Fields, nats::wire::apiFailure };
+export { StreamConfig, Retention, Storage, Discard, StreamSource, SubjectTransform, StreamInfo, StreamState, ReplicaInfo, SourceInfo };
 
 // nats::jetstream — what a stream is made of, and what a server reports of one.
 //
@@ -76,7 +76,9 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
     public fn void setDenyPurge(bool on) { this.f.setFlag(name: "deny_purge", value: on); }
     // Let a message replace all before it (the header Nats-Rollup).
     public fn void setAllowRollup(bool on) { this.f.setFlag(name: "allow_rollup_hdrs", value: on); }
-    // Let any replica answer `getMessage`, not only the leader; and a mirror answer for what it mirrors.
+    // Let any replica answer `getMessageDirect`, not only the leader; and a mirror answer for the stream it mirrors. The server turns that
+    // on by itself when it can see that stream, and that one allows direct requests. A mirror of some subjects alone (`StreamSource.setFilter`)
+    // then says of the others that they have no message.
     public fn void setAllowDirect(bool on) { this.f.setFlag(name: "allow_direct", value: on); }
     public fn void setMirrorDirect(bool on) { this.f.setFlag(name: "mirror_direct", value: on); }
     // Let a message have a life of its own (PublishOptions.setTtl). From nats-server 2.11.
@@ -89,7 +91,7 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
     public fn void setCompressed(bool on) { string s = "none"; if (on) { s = "s2"; } this.f.setText(name: "compression", value: s); }
     // The sequence its first message gets, instead of 1.
     public fn void setFirstSequence(uint64 sequence) { this.f.setCount(name: "first_seq", value: sequence); }
-    // Keep a copy of another stream, and take nothing else.
+    // Keep a copy of another stream, and take nothing else. It keeps the subjects and the sequences of the other.
     public fn void setMirror(const ref StreamSource source) { Fields s = source.fields(); this.f.setInner(name: "mirror", value: s); }
     // Take in what another stream keeps, beside this one's own subjects.
     public fn void addSource(const ref StreamSource source) { Fields s = source.fields(); this.f.addInner(name: "sources", value: s); }
@@ -152,6 +154,18 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
     public const fn bool allowAtomicPublish() { return this.f.flag(name: "allow_atomic"); }
     public const fn bool isCompressed() { return this.f.text(name: "compression") == "s2"; }
     public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
+    // The stream it mirrors, and those it takes messages from.
+    public const fn Optional<StreamSource> mirror() {
+        Fields m = this.f.inner(name: "mirror");
+        if (m.text(name: "name").length() == 0) { return Optional::None; }
+        return Optional::Some(value: StreamSource.of(fields: give m));
+    }
+    public const fn DynamicArray<StreamSource> sources() {
+        DynamicArray<StreamSource> all = DynamicArray.empty();
+        DynamicArray<Fields> list = this.f.inners(name: "sources");
+        foreach (const ref Fields s in list) { all.add(item: StreamSource.of(fields: copy s)); }
+        return give all;
+    }
     // A field as JSON; "null" when it has none.
     public const fn string field(const ref string name) { return this.f.raw(name: name); }
     // The whole configuration, as the server's JSON.
@@ -162,6 +176,7 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
 type resource StreamSource implements Sendable, Copyable<This>(bare: give) {
     Fields f;
     public ctor make(string stream) { this.f = Fields.empty(); this.f.setText(name: "name", value: stream); }
+    public ctor of(Fields fields) { this.f = give fields; }
     public ctor copy(ref StreamSource source) { this.f = copy source.f; }
     // Only what was published to subjects matching this.
     public fn void setFilter(string subject) { this.f.setText(name: "filter_subject", value: subject); }
@@ -176,7 +191,38 @@ type resource StreamSource implements Sendable, Copyable<This>(bare: give) {
         e.setText(name: "api", value: apiPrefix); e.setText(name: "deliver", value: deliverPrefix);
         this.f.setInner(name: "external", value: e);
     }
+    // Take only what was published to subjects matching `source`, and keep it as if it had come to `destination`, where
+    // {{wildcard(1)}} stands for what the first * matched, and a last > for the rest. There may be several; with them there is no
+    // `setFilter`.
+    public fn void addSubjectTransform(string source, string destination) {
+        Fields t = Fields.empty();
+        t.setText(name: "src", value: source); t.setText(name: "dest", value: destination);
+        this.f.addInner(name: "subject_transforms", value: t);
+    }
+
+    public const fn string stream() { return this.f.text(name: "name"); }
+    // "" when it takes everything.
+    public const fn string filter() { return this.f.text(name: "filter_subject"); }
+    public const fn DynamicArray<SubjectTransform> subjectTransforms() {
+        DynamicArray<SubjectTransform> all = DynamicArray.empty();
+        DynamicArray<Fields> list = this.f.inners(name: "subject_transforms");
+        foreach (const ref Fields t in list) { all.add(item: SubjectTransform.of(source: t.text(name: "src"), destination: t.text(name: "dest"))); }
+        return give all;
+    }
+    // What the API of the other domain or account begins with; "" for a stream beside this one.
+    public const fn string apiPrefix() { return this.f.inner(name: "external").text(name: "api"); }
+    public const fn string deliverPrefix() { return this.f.inner(name: "external").text(name: "deliver"); }
     public const fn Fields fields() { return copy this.f; }
+}
+
+// How a mirror or a source renames what it takes.
+type resource SubjectTransform implements Sendable, Copyable<This>(bare: give) {
+    string from;
+    string to;
+    public ctor of(string source, string destination) { this.from = give source; this.to = give destination; }
+    public ctor copy(ref SubjectTransform source) { this.from = copy source.from; this.to = copy source.to; }
+    public const fn const ref string source() { return this.from; }
+    public const fn const ref string destination() { return this.to; }
 }
 
 // What a stream holds.
@@ -219,6 +265,8 @@ type resource SourceInfo implements Sendable, Copyable<This>(bare: give) {
     public const fn uint64 lag() { return this.f.count(name: "lag"); }
     // Since it was last heard of; negative when it never was.
     public const fn Duration lastSeen() { return this.f.duration(name: "active"); }
+    // Why it does not get on: `Api` 10059 when there is no such stream. The server goes on trying.
+    public const fn Optional<NatsError> error() { return apiFailure(answer: this.f); }
 }
 
 type resource StreamInfo implements Sendable, Copyable<This>(bare: give) {

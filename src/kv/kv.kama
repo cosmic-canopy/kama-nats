@@ -1,10 +1,10 @@
 import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Map, std::collections::OrderedMap, std::collections::Set, std::encoding::utf8::decode, std::encoding::utf8::Utf8Error,
          std::time::Duration, std::time::Timestamp, std::time::unixNow, nats::NatsError, nats::Headers, nats::Message,
-         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::Discard,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::StreamSource, nats::jetstream::Storage, nats::jetstream::Discard,
          nats::jetstream::ConsumerConfig, nats::jetstream::Deliver, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PublishOptions,
          nats::jetstream::PubAck, nats::jetstream::StoredMessage, nats::jetstream::StoredMessages, nats::jetstream::AsOf, nats::jetstream::Purge, nats::jetstream::PublishBatch, nats::jetstream::BatchAck, nats::wire::Deadline, nats::wire::Feed, nats::wire::Fed, nats::wire::checkBucket, nats::wire::plain,
-         KeyChanges, markHeaders, changeOptions };
-export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOptions, Change, checkKey };
+         KeyChanges, markHeaders, changeOptions, Origin, originOf, mirrorOf, sourceOf, rootOf, STREAM };
+export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOptions, Change, checkKey, checkKeys };
 
 // nats::kv — keys and values, kept in a JetStream stream: read and write them, change one only if nobody else has, look
 // at what a key was before, and watch keys change. (NATS's ADR-8, so every NATS client reads the same buckets.)
@@ -15,8 +15,6 @@ export { Bucket, BucketConfig, BucketStatus, Entry, Operation, Watcher, WatchOpt
 // A bucket's name has letters, digits, _ and -. A key has those and / = . too, where the dots make tokens as in a
 // subject: `app.*` and `app.>` are patterns to watch.
 
-comptime string STREAM = "KV_";
-comptime string SUBJECT = "$KV.";
 comptime int64 MOST_HISTORY = 64i64;
 // How many subjects the server looks up for one request.
 comptime isize MOST_SUBJECTS = 1024;
@@ -26,10 +24,14 @@ type resource BucketConfig implements Sendable, Copyable<This>(bare: give) {
     string name;
     StreamConfig config;
     int64 depth = 1i64;
+    Optional<Duration> markers = Optional::None;
+    bool atomic = false;
+    Optional<StreamSource> copied = Optional::None;
+    DynamicArray<StreamSource> taken;
 
     public ctor make(string bucket) {
+        this.taken = DynamicArray.empty();
         this.config = StreamConfig.make(name: STREAM.concat(other: bucket));
-        this.config.addSubject(subject: SUBJECT.concat(other: bucket).concat(other: ".>"));
         this.config.setMaxMessagesPerSubject(count: 1i64);
         this.config.setDiscard(policy: Discard::New);
         this.config.setAllowRollup(on: true);
@@ -38,8 +40,22 @@ type resource BucketConfig implements Sendable, Copyable<This>(bare: give) {
         this.config.setDuplicateWindow(window: Duration.fromSecs(s: 120i64));
         this.name = give bucket;
     }
-    public ctor copy(ref BucketConfig source) { this.name = copy source.name; this.config = copy source.config; this.depth = source.depth; }
+    public ctor copy(ref BucketConfig source) { this.name = copy source.name; this.config = copy source.config; this.depth = source.depth; this.markers = source.markers; this.atomic = source.atomic; this.copied = copy source.copied; this.taken = copy source.taken; }
 
+    // Make it a mirror: a copy of another bucket, which the server keeps up to date, for reading near by or when the other is out
+    // of reach. The source is named by its bucket, or by its stream. It may be in another domain (`StreamSource.setDomain`), and only
+    // then give some of its keys alone, by a pattern of them (`setFilter`): beside the other, such a mirror would answer for it, and say
+    // that the rest are not there. `addSource` is for that.
+    //
+    // What is put into a mirror goes to the bucket it mirrors, and comes back from there: see `Bucket`. Which that is cannot be
+    // changed later. The mirror has limits of its own: it keeps as many values of a key as `setHistory` says here, and those
+    // for as long as `setTtl` says here. A value that went by age there goes here too if that bucket leaves markers (`setMarkerTtl`).
+    public fn void setMirror(const ref StreamSource source) { this.copied = Optional::Some(value: copy source); }
+    // Take in what another bucket has, now and later, beside what is put into this one: of two values for a key the last to come
+    // counts. The source is named as for `setMirror`, there may be several, and each may give some of its keys alone. A source that renames for itself
+    // (`StreamSource.addSubjectTransform`, to subjects that begin with `$KV.` and this bucket's name) is taken as it is, and may be any
+    // stream, named by its whole name.
+    public fn void addSource(const ref StreamSource source) { this.taken.add(item: copy source); }
     public fn void setDescription(string text) { this.config.setDescription(text: give text); }
     // How many values of each key are kept, the present one included: 1 to 64.
     public fn void setHistory(int32 values) { this.depth = cast<int64>(values); this.config.setMaxMessagesPerSubject(count: this.depth); }
@@ -52,11 +68,12 @@ type resource BucketConfig implements Sendable, Copyable<This>(bare: give) {
         this.config.setDuplicateWindow(window: window);
     }
     // Let a value have a life of its own (`Bucket.createFor`), and tell watchers of one that went by age, with a marker that
-    // is kept this long. From nats-server 2.11.
-    public fn void setMarkerTtl(Duration ttl) { this.config.setAllowMessageTtl(on: true); this.config.setMarkerTtl(ttl: ttl); }
+    // is kept this long. A mirror has the markers of the bucket it mirrors, and with this it lets them go in time. From nats-server
+    // 2.11.
+    public fn void setMarkerTtl(Duration ttl) { this.config.setAllowMessageTtl(on: true); this.markers = Optional::Some(value: ttl); }
     // Let several keys be changed together (`Bucket.commit`). A bucket that is there is changed to it by `Bucket.makeOrUpdate`. From
     // nats-server 2.12.
-    public fn void setAllowAtomicPublish(bool on) { this.config.setAllowAtomicPublish(on: on); }
+    public fn void setAllowAtomicPublish(bool on) { this.atomic = on; this.config.setAllowAtomicPublish(on: on); }
     public fn void setStorage(Storage storage) { this.config.setStorage(storage: storage); }
     public fn void setReplicas(int32 count) { this.config.setReplicas(count: count); }
     public fn void setMaxValueSize(int32 bytes) { this.config.setMaxMessageSize(bytes: bytes); }
@@ -71,7 +88,30 @@ type resource BucketConfig implements Sendable, Copyable<This>(bare: give) {
         Optional<NatsError> wrong = checkBucket(name: this.name);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
         if (this.depth < 1i64 || this.depth > MOST_HISTORY) { return Result::Err(error: NatsError::Usage(detail: "a bucket keeps from 1 to 64 values of a key")); }
-        return Result::Ok(value: copy this.config);
+        StreamConfig c = copy this.config;
+        match (this.copied) {
+            case Some(value: s): {
+                if (this.taken.length() > 0) { return Result::Err(error: NatsError::Usage(detail: "a bucket mirrors another, or takes from others: not both")); }
+                // nats-server 2.11 would take it without a word, and later ones refuse it.
+                if (this.atomic) { return Result::Err(error: NatsError::Usage(detail: "a mirror is not changed itself: it is the bucket it mirrors that must allow several changes at once")); }
+                Result<StreamSource, NatsError> made = mirrorOf(source: s, bucket: this.name);
+                StreamSource whole = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+                c.setMirror(source: whole);
+                // It may answer for the bucket it mirrors. From another domain nobody asks it to, but it would answer for a bucket of
+                // that name in this one, with what it has from there.
+                if (whole.apiPrefix().length() == 0) { c.setMirrorDirect(on: true); }
+            }
+            case None: {
+                c.addSubject(subject: rootOf(stream: c.name()).concat(other: ">"));
+                match (this.markers) { case Some(value: t): { c.setMarkerTtl(ttl: t); } case None: { } };
+                foreach (const ref StreamSource s in this.taken) {
+                    Result<StreamSource, NatsError> made = sourceOf(source: s, bucket: this.name);
+                    StreamSource whole = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+                    c.addSource(source: whole);
+                }
+            }
+        };
+        return Result::Ok(value: give c);
     }
     friend Bucket::make[checked];
     friend Bucket::makeOrUpdate[checked];
@@ -136,16 +176,25 @@ type resource BucketStatus implements Sendable, Copyable<This>(bare: give) {
     public const fn const ref StreamInfo stream() { return this.info; }
 }
 
+// A bucket's keys. One that mirrors another (`BucketConfig.setMirror`) is read here and written there: what is put, deleted or
+// committed goes to the bucket it mirrors, and what is read is what has come back, so a `get` right after a `put` may have the old
+// value (`setReadFromLeader`). While that bucket is out of reach, reading goes on and a put is an error, `NoResponders` or
+// `Timeout`. Revisions are the same in both.
 type resource Bucket implements Sendable, Copyable<This>(bare: give) {
     JetStream js;
     string name;
     string stream;
-    // What a key's subject starts with; and what it starts with to write, which goes through another domain's API.
+    // What a key's subject starts with here.
     string root;
+    // Where it is written: here, or in the bucket that this one mirrors. There a key's subject starts with `homeRoot`; and with `writeRoot`
+    // when it is published, which goes through the API of another domain.
+    JetStream home;
+    string homeStream;
+    string homeRoot;
     string writeRoot;
-    bool direct;
-    // Whether the bucket lets any replica answer.
+    // Whether the bucket lets any replica answer, and whether only the leader may.
     bool allowed;
+    bool leader;
 
     // A bucket that is there. `Api` 10059 when it is not.
     public ctor Result<Bucket, NatsError> open(JetStream js, string bucket) {
@@ -154,32 +203,40 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         Result<StreamInfo, NatsError> got = js.streamInfo(name: STREAM.concat(other: bucket));
         StreamInfo info = match (give got) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
         if (info.config().maxMessagesPerSubject() < 1i64) { return Result::Err(error: NatsError::Usage(detail: "the stream KV_".concat(other: bucket).concat(other: " is not a bucket"))); }
-        return Result::Ok(value: Bucket.over(js: give js, bucket: give bucket, direct: info.config().allowDirect()));
+        return Bucket.of(js: give js, bucket: give bucket, info: info);
     }
     // Make one. One of the same name and configuration is no error; one that differs is (`Api`, 10058).
     public ctor Result<Bucket, NatsError> make(JetStream js, BucketConfig config) {
         Result<StreamConfig, NatsError> checked = config.checked();
         StreamConfig c = match (give checked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         Result<StreamInfo, NatsError> made = js.createStream(config: c);
-        match (give made) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
-        return Result::Ok(value: Bucket.over(js: give js, bucket: copy config.bucket(), direct: true));
+        StreamInfo info = match (give made) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+        return Bucket.of(js: give js, bucket: copy config.bucket(), info: info);
     }
     // Make one, or change the one there is to this.
     public ctor Result<Bucket, NatsError> makeOrUpdate(JetStream js, BucketConfig config) {
         Result<StreamConfig, NatsError> checked = config.checked();
         StreamConfig c = match (give checked) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         Result<StreamInfo, NatsError> made = js.createOrUpdateStream(config: c);
-        match (give made) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
-        return Result::Ok(value: Bucket.over(js: give js, bucket: copy config.bucket(), direct: true));
+        StreamInfo info = match (give made) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+        return Bucket.of(js: give js, bucket: copy config.bucket(), info: info);
     }
-    ctor over(JetStream js, string bucket, bool direct) {
+    ctor Result<Bucket, NatsError> of(JetStream js, string bucket, const ref StreamInfo info) {
+        Result<Origin, NatsError> found = originOf(js: js, info: info);
+        Origin origin = match (give found) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Bucket.over(js: give js, bucket: give bucket, origin: origin, direct: info.config().allowDirect()));
+    }
+    ctor over(JetStream js, string bucket, ref Origin origin, bool direct) {
         this.stream = STREAM.concat(other: bucket);
-        this.root = SUBJECT.concat(other: bucket).concat(other: ".");
-        this.writeRoot = js.writePrefix().concat(other: this.root);
-        this.js = give js; this.name = give bucket; this.direct = direct; this.allowed = direct;
+        this.root = copy origin.readRoot();
+        this.home = origin.jetStream(); this.homeStream = copy origin.stream(); this.homeRoot = copy origin.root();
+        this.writeRoot = this.home.writePrefix().concat(other: this.homeRoot);
+        this.js = give js; this.name = give bucket; this.allowed = direct; this.leader = false;
     }
     public ctor copy(ref Bucket source) {
-        this.js = copy source.js; this.name = copy source.name; this.stream = copy source.stream; this.root = copy source.root; this.writeRoot = copy source.writeRoot; this.direct = source.direct; this.allowed = source.allowed;
+        this.js = copy source.js; this.name = copy source.name; this.stream = copy source.stream; this.root = copy source.root;
+        this.home = copy source.home; this.homeStream = copy source.homeStream; this.homeRoot = copy source.homeRoot; this.writeRoot = copy source.writeRoot;
+        this.allowed = source.allowed; this.leader = source.leader;
     }
     // Delete a bucket with everything in it.
     public static fn Result<Unit, NatsError> destroy(ref JetStream js, const ref string bucket) {
@@ -187,9 +244,10 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
         return js.deleteStream(name: STREAM.concat(other: bucket));
     }
-    // The buckets there are.
+    // The buckets there are, mirrors too: the streams whose names begin with `KV_`, as other clients have it.
     public static fn Result<DynamicArray<string>, NatsError> names(ref JetStream js) {
-        Result<DynamicArray<string>, NatsError> got = js.streamNames(subject: "$KV.*.>");
+        // A mirror has no subjects to ask for.
+        Result<DynamicArray<string>, NatsError> got = js.streamNames(subject: "");
         DynamicArray<string> streams = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         DynamicArray<string> all = DynamicArray.empty();
         foreach (const ref string s in streams) { if (s.startsWith(prefix: STREAM)) { all.add(item: s.substring(start: STREAM.length(), end: s.length())); } }
@@ -198,9 +256,12 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
 
     public const fn const ref string bucket() { return this.name; }
     // Read from the stream's leader alone, so that every put acknowledged before is seen. Without it any replica answers,
-    // which is quicker, and in a cluster may be a moment behind. A bucket that does not allow that is always read from its
-    // leader.
-    public fn void setReadFromLeader(bool on) { this.direct = !on && this.allowed; }
+    // which is quicker, and in a cluster may be a moment behind; so may a mirror of the bucket, which answers for it too. A bucket
+    // that does not allow that is always read from its leader.
+    //
+    // For a mirror it is the leader of the bucket it mirrors, wherever that is: `get`, `getRevision` and `getMany` ask there then. The
+    // others read the mirror always.
+    public fn void setReadFromLeader(bool on) { this.leader = on; }
 
     // ---- One key ----
 
@@ -217,8 +278,11 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         Optional<NatsError> wrong = checkKey(key: key);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
         Result<StoredMessage, NatsError> got = Result::Err(error: NatsError::Timeout);
-        if (this.direct) { got = this.js.getMessageDirect(stream: this.stream, sequence: revision); } else { got = this.js.getMessage(stream: this.stream, sequence: revision); }
-        Result<Optional<Entry>, NatsError> read = this.entryOf(got: give got);
+        string under = copy this.root;
+        if (this.leader) { under = copy this.homeRoot; got = this.home.getMessage(stream: this.homeStream, sequence: revision); }
+        else if (this.allowed) { got = this.js.getMessageDirect(stream: this.stream, sequence: revision); }
+        else { got = this.js.getMessage(stream: this.stream, sequence: revision); }
+        Result<Optional<Entry>, NatsError> read = this.entryOf(got: give got, root: under);
         Optional<Entry> o = match (give read) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         bool same = match (o) { case Some(value: e): e.key() == key; case None: false; };
         if (!same) { return Result::Ok(value: Optional::None); }
@@ -227,11 +291,16 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
     fn Result<Optional<Entry>, NatsError> latest(const ref string key) {
         Optional<NatsError> wrong = checkKey(key: key);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        if (this.leader) { return this.latestAtHome(key: key); }
         string subject = this.root.concat(other: key);
-        if (this.direct) { return this.entryOf(got: this.js.getLastMessageDirect(stream: this.stream, subject: subject)); }
-        return this.entryOf(got: this.js.getLastMessage(stream: this.stream, subject: subject));
+        if (this.allowed) { return this.entryOf(got: this.js.getLastMessageDirect(stream: this.stream, subject: subject), root: this.root); }
+        return this.entryOf(got: this.js.getLastMessage(stream: this.stream, subject: subject), root: this.root);
     }
-    fn Result<Optional<Entry>, NatsError> entryOf(Result<StoredMessage, NatsError> got) {
+    // As the leader has it to whom the puts go.
+    fn Result<Optional<Entry>, NatsError> latestAtHome(const ref string key) {
+        return this.entryOf(got: this.home.getLastMessage(stream: this.homeStream, subject: this.homeRoot.concat(other: key)), root: this.homeRoot);
+    }
+    const fn Result<Optional<Entry>, NatsError> entryOf(Result<StoredMessage, NatsError> got, const ref string root) {
         StoredMessage m = match (give got) {
             case Ok(value: x): give x;
             case Err(error: e): {
@@ -241,11 +310,11 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
             }
         };
         string subject = copy m.subject();
-        if (!subject.startsWith(prefix: this.root)) { return Result::Ok(value: Optional::None); }
+        if (!subject.startsWith(prefix: root)) { return Result::Ok(value: Optional::None); }
         uint64 revision = m.sequence();
         Optional<Timestamp> time = m.time();
         Operation what = operationOf(h: m.headers());
-        return Result::Ok(value: Optional::Some(value: Entry.make(bucket: copy this.name, key: subject.substring(start: this.root.length(), end: subject.length()), value: give m.intoData(), revision: revision, time: time, operation: what)));
+        return Result::Ok(value: Optional::Some(value: Entry.make(bucket: copy this.name, key: subject.substring(start: root.length(), end: subject.length()), value: give m.intoData(), revision: revision, time: time, operation: what)));
     }
 
     // Give a key a value, whatever it had. The answer is its revision.
@@ -260,7 +329,7 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         return this.createAs(key: key, value: value, options: asIs);
     }
     // The same for a value that goes away by itself after `ttl`, of whole seconds: a lock, a session. The bucket must be made
-    // for it (`BucketConfig.setMarkerTtl`).
+    // for it (`BucketConfig.setMarkerTtl`); if it keeps more than one value of a key, the server lets none go before its marker would.
     public fn Result<uint64, NatsError> createFor(const ref string key, ConstView<uint8> value, Duration ttl) {
         Result<PublishOptions, NatsError> made = changeOptions(at: Optional::None, ttl: Optional::Some(value: ttl));
         PublishOptions brief = match (give made) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
@@ -272,8 +341,9 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         Result<uint64, NatsError> made = this.write(key: key, value: value, options: first);
         bool taken = match (made) { case Ok(value: r): false; case Err(error: e): e.isConflict(); };
         if (!taken) { return give made; }
-        // A deleted key has a marker, and may be made again after it.
-        Result<Optional<Entry>, NatsError> got = this.latest(key: key);
+        // A deleted key has a marker, and may be made again after it. The leader has it for certain: a replica or a mirror may still have
+        // the value from before, and then the key would seem taken.
+        Result<Optional<Entry>, NatsError> got = this.latestAtHome(key: key);
         Optional<Entry> last = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         uint64 marker = match (last) { case Some(value: e): e.operation() == Operation::Put ? 0ui64 : e.revision(); case None: 0ui64; };
         if (marker == 0ui64) { return give made; }
@@ -332,7 +402,7 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         bool taken = match (done) { case Ok(value: r): false; case Err(error: e): e.isConflict(); };
         if (!taken || fresh.length() == 0) { return give done; }
         // Deleted keys have markers, and may be made again after them. One that has a value may not.
-        Result<DynamicArray<Optional<Entry>>, NatsError> got = this.lastOf(keys: fresh);
+        Result<DynamicArray<Optional<Entry>>, NatsError> got = this.lastOf(keys: fresh, atHome: true);
         DynamicArray<Optional<Entry>> last = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         foreach (const ref Optional<Entry> o in last) {
             match (o) { case Some(value: e): { if (e.operation() == Operation::Put) { return give done; } markers.put(key: copy e.key(), value: e.revision()); } case None: { } };
@@ -358,7 +428,7 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
     // After `setReadFromLeader(on: true)`, and for a bucket that does not allow another, it takes a request for each key,
     // with 64 of them on their way at a time.
     public fn Result<DynamicArray<Optional<Entry>>, NatsError> getMany(const ref DynamicArray<string> keys) {
-        Result<DynamicArray<Optional<Entry>>, NatsError> got = this.lastOf(keys: keys);
+        Result<DynamicArray<Optional<Entry>>, NatsError> got = this.lastOf(keys: keys, atHome: this.leader);
         DynamicArray<Optional<Entry>> all = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         isize i = 0;
         while (i < all.length()) {
@@ -368,23 +438,26 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         }
         return Result::Ok(value: give all);
     }
-    // The last of each key, a deletion included.
-    fn Result<DynamicArray<Optional<Entry>>, NatsError> lastOf(const ref DynamicArray<string> keys) {
+    // The last of each key, a deletion included; from the leader to whom the puts go, or from here.
+    fn Result<DynamicArray<Optional<Entry>>, NatsError> lastOf(const ref DynamicArray<string> keys, bool atHome) {
+        string under = copy this.root;
+        if (atHome) { under = copy this.homeRoot; }
         DynamicArray<Optional<Entry>> all = DynamicArray.empty();
         Map<string, isize> places = Map.empty();
         DynamicArray<string> subjects = DynamicArray.empty();
         foreach (const ref string k in keys) {
             Optional<NatsError> wrong = checkKey(key: k);
             match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
-            if (!places.contains(key: k)) { places.put(key: copy k, value: all.length()); subjects.add(item: this.root.concat(other: k)); }
+            if (!places.contains(key: k)) { places.put(key: copy k, value: all.length()); subjects.add(item: under.concat(other: k)); }
             all.add(item: Optional::None);
         }
-        if (!this.direct) {
-            Result<DynamicArray<StoredMessage>, NatsError> got = this.js.lastOfEach(stream: this.stream, subjects: subjects);
+        if (atHome || !this.allowed) {
+            Result<DynamicArray<StoredMessage>, NatsError> got = Result::Err(error: NatsError::Timeout);
+            if (atHome) { got = this.home.lastOfEach(stream: this.homeStream, subjects: subjects); } else { got = this.js.lastOfEach(stream: this.stream, subjects: subjects); }
             DynamicArray<StoredMessage> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
             while (true) {
                 Optional<StoredMessage> one = found.pop();
-                match (give one) { case Some(value: m): { this.place(message: give m, places: places, into: all); } case None: { break; } };
+                match (give one) { case Some(value: m): { this.place(message: give m, root: under, places: places, into: all); } case None: { break; } };
             }
         } else {
             // A request may not be too large for the server, however long the keys are.
@@ -405,7 +478,7 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
                     Result<Optional<StoredMessage>, NatsError> got = messages.next();
                     Optional<StoredMessage> one = match (give got) { case Ok(value: o): give o; case Err(error: e): { return Result::Err(error: give e); } };
                     // One that changes meanwhile comes twice; the last word counts.
-                    match (give one) { case Some(value: m): { this.place(message: give m, places: places, into: all); } case None: { break; } };
+                    match (give one) { case Some(value: m): { this.place(message: give m, root: under, places: places, into: all); } case None: { break; } };
                 }
             }
         }
@@ -418,9 +491,9 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         }
         return Result::Ok(value: give all);
     }
-    fn void place(StoredMessage message, const ref Map<string, isize> places, ref DynamicArray<Optional<Entry>> into) {
+    fn void place(StoredMessage message, const ref string root, const ref Map<string, isize> places, ref DynamicArray<Optional<Entry>> into) {
         // It fails only for an error, which this is not.
-        Result<Optional<Entry>, NatsError> read = this.entryOf(got: Result::Ok(value: give message));
+        Result<Optional<Entry>, NatsError> read = this.entryOf(got: Result::Ok(value: give message), root: root);
         Optional<Entry> entry = match (give read) { case Ok(value: o): give o; case Err(error: e): Optional::None; };
         match (give entry) {
             case Some(value: e): {
@@ -513,7 +586,7 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
     }
 
     // Take away what deleted keys leave behind: their history, and their markers too once they are older than `age`. A
-    // younger one is kept, for watchers that are away to find it.
+    // younger one is kept, for watchers that are away to find it. A mirror is cleaned by itself, and the bucket it mirrors is not.
     public fn Result<Unit, NatsError> purgeDeleted(Duration age) {
         WatchOptions options = WatchOptions.make();
         options.setHeadersOnly(on: true);

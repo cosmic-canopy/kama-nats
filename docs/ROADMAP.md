@@ -2,13 +2,14 @@
 
 Where this is, 2026-12-30: 0.2.0 is published: core NATS, JetStream, key-value buckets, object stores and services, requests with many
 answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. Done since,
-and in no version yet: readers of one consumer that take turns (priority groups). On kama v0.9.1331 (the floor and CI's pin). What each
+and in no version yet: readers of one consumer that take turns (priority groups), and buckets that mirror others or take from them. On kama v0.9.1331 (the floor and CI's pin). What each
 does is in [README.md](../README.md); this file has what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
-On macOS arm64 everything passed on 2026-12-29, with the priority groups in it, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 136
-live runs (seventeen groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
+On macOS arm64 everything passed on 2026-12-30, with mirrored buckets in it, on kama 0.9.1331: the unit tests, all 144 live runs (eighteen
+groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples. On 0.9.1392 the unit tests did, and the
+live groups `mirror` and `kv`; the rest passed there the day before.
 
 **0.1.0 does not build on kama 0.9.1392**, which came out on the day it was published: what a copy constructor copies from is read-only there (its
 KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. `ci` has
@@ -22,40 +23,20 @@ not to be mixed with the next item.
 ## Next, in the order agreed on 2026-12-30
 
 This package was held against the sources of the seven official clients that day (Go, Rust, JavaScript, Java, .NET, Python, C), by reading
-and searching them, not by running them. All they have in common is here, but for what the first, second and fourth line say. What it lacks
+and searching them, not by running them. All they have in common is here, but for what the first and third line say, and mirrored buckets, which have been
+done since. What it lacks
 beside that is a past: nobody has measured how fast it is, or run it for days.
 
 | | what | notes |
 |---|---|---|
-| 1 | KV buckets that mirror or source others | until then a mirrored bucket opens, and has no keys: wrong, and without a word |
-| 2 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone; here it takes `setField` and a header, untried. Servers chosen while it runs (Go, Rust, Python) belong with the first |
-| 3 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
-| 4 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
-| 5 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+| 1 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone; here it takes `setField` and a header, untried. Servers chosen while it runs (Go, Rust, Python) belong with the first |
+| 2 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
+| 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
+| 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
-### The first of them: where it starts
-
-Read on 2026-12-30: ADR-57, and nats.go v1.56.0's `jetstream/kv.go`. Then all four servers were asked, by a program that made a
-bucket A, a stream `KV_B` that mirrors it and a bucket C that sources it. All four did the same:
-
-- **A mirrored bucket opens today and seems empty, without an error.** Its messages keep the subjects of the first, `$KV.A.…`,
-  and `Bucket` looks for `$KV.B.…`: `get` has None and `keys` nothing. `put` is `NoResponders`. So `Bucket.open` must take the
-  subjects from the configuration's `mirror`, and that is worth doing before the rest.
-- *Revisions are the first's in a mirror*, so `update` can go by what was read there. In a bucket that sources they are its own.
-- **A sourced bucket works as it is**, once it is made: `get`, `keys`, `put` and a purge, which removes what C had of the key as
-  well. It is written to from both sides, and what comes last is what counts.
-- `Bucket.names` does not list a mirror, as that has no subjects of its own. nats.go asks in the same way.
-- `BucketConfig` cannot say either. For a stream there are `setMirror`, `addSource` and `setMirrorDirect`, but `StreamSource`
-  has no subject transforms, which each source needs: `$KV.A.>` to `$KV.C.>` (ADR-57), unless the caller says others.
-
-**To be decided**, with what seems right now:
-
-- *Where a put to a mirror goes.* In nats.go to the first bucket, `$KV.A.…`, through its domain's API when it is in another.
-  Then a `get` right after it may not see it, and `setReadFromLeader` does not help: that has to be written down.
-- *Not all of nats.go.* As read, not run: for a mirror in the same domain it changes only where it writes, and reads `$KV.B.…`
-  still.
-- *What a mirror cannot do*, to be tried first: `commit`, `createFor`, `watch` and `purgeDeleted` over one, and a mirror over a
-  domain or a leaf node, which is what they are for. The live tests have a server with a domain, but no leaf node yet.
+**Known to be wrong, and small:** an object store whose stream mirrors another's without renaming opens and seems empty, as mirrored buckets
+did: tried on 2.15.4, with an object of 2 messages in the mirror and none in `list`. One that renames (`$O.near.>` to `$O.far.>`) is read. No
+ADR says what a mirrored store is; to refuse it with a word is the least.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
@@ -219,6 +200,44 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   the last one's place gives the others.
 - **`entries` reads through an ordered consumer**, as `keys` does, not in batches: a pattern may match more than 1,024 keys, and nobody
   can know before.
+- **A mirror is read by the subjects of the bucket it mirrors, and written there** (ADR-57 says how one is made, not how it is
+  read). nats.go writes there too, but in the same domain looks for the keys under the mirror's own name, where there are none: the `nats` CLI
+  0.5.2 does not find a key in the mirror it made itself, and this package does. A mirror that renames all its keys to its own name
+  (`$KV.first.>` to `$KV.near.>`) is read here too, as somebody may have made one for such a client. No other renaming is taken in a mirror:
+  a put would come back as another key, or not at all.
+- **A mirror of some keys is refused beside the bucket it mirrors, and so is one that renames.** With `mirror_direct` a mirror answers
+  direct requests for the other bucket, and says of a key it has not got that there is none. On all four servers, with 20 keys in the
+  mirror and 20 not, about a quarter of the plain `get`s of the *first* bucket found nothing, and half of them when the mirror renamed: for good,
+  for every client, and without an error. The server turns `mirror_direct` on by itself when it sees that the other allows direct requests, and
+  `false` does not help. `addSource` gives the same keys and harms nobody.
+- **A mirror of another domain's bucket has `mirror_direct` off**, against ADR-57, which has it on always. Nobody asks it from the other domain,
+  but in its own it answers for a bucket of the other's name, if there is one: about half the `get`s of that had the other domain's
+  values. Off, the server leaves it off, and all was right. So there a mirror may have a filter. nats.go sets it, so to the server a mirror over
+  domains made by one client differs from the other's.
+- **What a mirror holds is seen from its first message**, one more request to the mirror and none to the bucket it mirrors, as it
+  must open while that is out of reach. Only when the message is not of that bucket is the bucket asked: it may be a mirror itself, and the
+  keys, and the puts, are then the first one's. An empty mirror asks too, and opens without an answer; a user who may not ask there waits
+  the call's timeout for that.
+- **After `setReadFromLeader` a mirror asks the leader of the bucket it mirrors.** The mirror's own leader may be behind, and would not
+  keep the promise. `keys`, `entries`, `history` and watches read the mirror always.
+- **`create` over a deleted key looks at the leader**, and for a mirror at the other bucket's. nats.go asks whoever answers direct requests,
+  and in a trial some 150 to 170 of 200 such requests for a mirrored bucket were answered by its mirrors: one that is behind has the value yet,
+  and a key that is free would seem taken.
+- **How far a mirror is behind**, on loopback, 2.11.17 and 2.15.4: 0.3 to 0.8 ms after a put, 3 ms at the most of 360. Enough for a `get` right after a
+  `put` to miss it.
+- **A source's filter becomes its renaming**, since the server refuses both together (10144), each * as `{{wildcard(n)}}`, for it refuses a
+  * in the new name too (10146). nats.go sends both. A source of the same name in another domain renames nothing, as in nats.go. A filter may be
+  a pattern of keys, or of subjects: no key begins with a dollar.
+- **`names` lists every stream `KV_…`**, as nats.go does on its main branch, later than v1.56.0: a mirror has no subjects to be found by.
+- **What four servers were seen to do with mirrors**, 2.11 to 2.15, the same but where it says so:
+  - A mirror has the sequences of the other, with a filter too. A key's purge is followed, being a message; a purge of the stream is not, so
+    `purgeDeleted` cleans the mirror alone. What is purged from the mirror stays away, and the mirror goes on.
+  - It may not have subjects (10034), sources (10031), a marker TTL (10052) or `allow_atomic` (10198; 2.11 takes that without a word, so it
+    is refused here). It may have `allow_msg_ttl`, and needs it to let markers go.
+  - A value that goes by age comes to mirrors and sources as the marker the bucket leaves. If it leaves none, they keep the value.
+  - What it mirrors cannot be changed (10055). From 2.12 on it can stop mirroring and take subjects of its own; that is for `updateStream`.
+  - A mirror of a stream that is not there is made, and says so in its report (`SourceInfo.error`).
+  - Not only for mirrors: in a bucket with a history and markers, a TTL shorter than the markers' is raised to theirs.
 
 ### Object stores
 
@@ -277,11 +296,13 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   nkey vectors are OpenSSL's. The driver runs against a server that is played on loopback, slow or odd as no real one is
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
   worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
-- `tools/test-integration.sh`: seventeen groups against four server versions, debug and release. They kill and restart
+- `tools/test-integration.sh`: eighteen groups against four server versions, debug and release. They kill and restart
   servers under load, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
   freeze it under those who publish batches and then read back what was kept, and let credentials expire and be renewed.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
   metadata, and the streams' configurations compared. They are the same.
+- Once, by hand, on 2026-12-30, with the same CLI on 2.15.4: buckets that mirror and source one another, made by either client and used by the
+  other. The server takes the configurations of the two for the same.
 - Once, by hand, on 2026-12-29, with the same CLI: `nats micro list`, `ping`, `info`, `request` and `stats` against a service of this
   package, and `Discovery` against the CLI's own demo service.
 - `tools/check-readme.sh` and `tools/check-examples.sh`: every program a reader may copy.
