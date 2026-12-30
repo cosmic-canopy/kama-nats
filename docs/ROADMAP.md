@@ -19,13 +19,19 @@ each push ([How it is tested](#how-it-is-tested)).
 sources that `tools/test.sh` compiles, and KNA-5 fixed ([KAMA_GAPS.md](../KAMA_GAPS.md)). To move the unit tests is a change of its own, and
 not to be mixed with the next item.
 
-## Next, in the order their use suggests
+## Next, in the order agreed on 2026-12-30
+
+This package was held against the sources of the seven official clients that day (Go, Rust, JavaScript, Java, .NET, Python, C), by reading
+and searching them, not by running them. All they have in common is here, but for what the first, second and fourth line say. What it lacks
+beside that is a past: nobody has measured how fast it is, or run it for days.
 
 | | what | notes |
 |---|---|---|
-| 1 | KV buckets that mirror or source others | until then a mirrored bucket opens, and has no keys |
-| 2 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
-| 3 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+| 1 | KV buckets that mirror or source others | until then a mirrored bucket opens, and has no keys: wrong, and without a word |
+| 2 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone; here it takes `setField` and a header, untried. Servers chosen while it runs (Go, Rust, Python) belong with the first |
+| 3 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
+| 4 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
+| 5 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 ### The first of them: where it starts
 
