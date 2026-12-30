@@ -43,6 +43,10 @@ tools/test-integration.sh [group…]       # live; --server V and --mode debug|r
 tools/check-readme.sh; tools/check-examples.sh
 ```
 
+- `newest` in GitHub's Actions is `tools/test.sh` on kama's newest release with the newest dependencies, on a push and by hand, for `main` and for the
+  last release's tag; `ci` has what is pinned. `main` red: something is to be changed here, or it is kama's and goes in KAMA_GAPS.md. Only
+  `last release` red: a version is due. What it tested is in its annotation. Nothing here runs by the clock, and nothing is to: the
+  owner does not want it.
 - The whole live matrix is 136 runs, and takes about 140 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
 - CI runs the README's programs and the examples on every server, and the two scripts take 2.15.4 unless told: after a change to either,
@@ -70,7 +74,8 @@ As the siblings do it. A version is permanent, so pushing, tagging and publishin
 1. One commit on `main` sets the version, in `kama.json` and in `src/wire/opener.kama`, and gives the CHANGELOG's `[Unreleased]`
    its number and date. In a clean clone, `tools/test.sh` passes on the floor and on kama's newest build: the registry checks a
    package with that one. `kama publish kama.json --dry-run` lists no notes and no tools.
-2. CI is green on that commit. A push while it runs cancels it. A macOS job may wait half an hour for a machine; one that was
+2. `ci` is green on that commit, and so is `main` in `newest`; its `last release` may be red, as this release is the cure. A push while
+   they run cancels them. A macOS job may wait half an hour for a machine; one that was
    cancelled for want of a machine is run again, not looked into.
 3. An annotated tag `vX.Y.Z` on it, with the message `@kama/nats X.Y.Z`, is pushed.
 4. The owner has the registry publish it: `./ops publish ../kama-nats/kama.json` in `../kama-registry`.

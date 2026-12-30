@@ -11,9 +11,9 @@ On macOS arm64 everything passed on 2026-12-29, with the priority groups in it, 
 live runs (seventeen groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
 
 **0.1.0 does not build on kama 0.9.1392**, which came out on the day it was published: what a copy constructor copies from is read-only there (its
-KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. CI has
-only the floor, so it was the tests on a newer kama by hand that showed it: they belong to every release, and a CI job on kama's
-newest release would show it sooner.
+KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. `ci` has
+only the floor, so it was the tests on a newer kama by hand that showed it. Since 2026-12-30 a workflow of its own, `newest`, asks at
+each push ([How it is tested](#how-it-is-tested)).
 
 **The floor stays at 0.9.1331 until something needs more.** What 0.9.1392 has to offer: `kama test`, which can do without the copy of the
 sources that `tools/test.sh` compiles, and KNA-5 fixed ([KAMA_GAPS.md](../KAMA_GAPS.md)). To move the unit tests is a change of its own, and
@@ -23,34 +23,11 @@ not to be mixed with the next item.
 
 | | what | notes |
 |---|---|---|
-| 1 | A CI job on kama's newest release | allowed to fail; it would have shown what 0.1.0 met on 0.9.1392 |
-| 2 | KV buckets that mirror or source others | until then a mirrored bucket opens, and has no keys |
-| 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
-| 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+| 1 | KV buckets that mirror or source others | until then a mirrored bucket opens, and has no keys |
+| 2 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
+| 3 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 ### The first of them: where it starts
-
-Tried on 2026-12-30, on macOS: the commands, not a job.
-
-- **It would have shown it.** `tools/test.sh` on the tag `v0.1.0` with kama 0.9.1392 ends at its first step, `kama check`, with
-  two errors in `src/config.kama`. So that script is enough; the live tests on another kama add little. The same tag proves a
-  job that is new: it must fail there.
-- **The installer finds the newest by itself** with `KAMA_VERSION=latest`, which is also what it does when nothing is said. But
-  `ci.yml` sets `KAMA_VERSION` for all its jobs, so the new one must set its own. It asks `api.github.com` without a login,
-  where all who share a runner's address have 60 requests an hour between them: better to ask with the job's token (`gh release
-  view --repo cosmic-canopy/kama`) and hand the installer the version. `kama --version` then says which it was.
-- Neither `../kama-redis` nor `../kama-postgres` has such a job. Postgres lets one of its servers fail, with
-  `continue-on-error`.
-
-**To be decided**, with what seems right now:
-
-- *A workflow of its own, by the clock as well as on a push.* A new kama comes without a push here, and that is what happened to
-  0.1.0. In `ci.yml` a run by the clock would be in the same `concurrency` group as a push, and one would cancel the other.
-  GitHub stops the clock of a public repository after 60 days without a commit.
-- *Linux only.* It is a question to the compiler, and a macOS machine may take half an hour to come.
-- *Whether its failure is red.* In a workflow of its own it can be, and be seen, while `ci` stays green.
-
-### The second: where it starts
 
 Read on 2026-12-30: ADR-57, and nats.go v1.56.0's `jetstream/kv.go`. Then all four servers were asked, by a program that made a
 bucket A, a stream `KV_B` that mirrors it and a bucket C that sources it. All four did the same:
@@ -302,3 +279,12 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
 - Once, by hand, on 2026-12-29, with the same CLI: `nats micro list`, `ping`, `info`, `request` and `stats` against a service of this
   package, and `Discovery` against the CLI's own demo service.
 - `tools/check-readme.sh` and `tools/check-examples.sh`: every program a reader may copy.
+- **`ci` pins the compiler and the dependencies; `newest` has the newest of both**, as somebody who starts today gets them. `ci` is red
+  only by a commit, and `newest` by what others release. It runs `tools/test.sh`, on a push and by hand, for `main` and for the last
+  release's tag:
+  - *The tag too*, since it was what is published that broke. A job for `main` alone is green again as soon as `main` is mended,
+    while what people install still does not build. `last release` red and `main` green means that a version is due.
+  - *Not by the clock*, which the owner does not want: a new kama is seen at the next push, or when somebody starts it.
+  - *A workflow of its own, and its failure is red.* A job that may fail without consequence is soon not looked at, and `ci` is green beside it.
+  - *Linux only, and no live tests*: it is a question to the compiler, and `kama check` alone would have answered it for 0.1.0.
+  - Tried on macOS before it was a job, with its own steps and 0.9.1392: `v0.1.0` fails with its two errors, `v0.2.0` and `main` pass.

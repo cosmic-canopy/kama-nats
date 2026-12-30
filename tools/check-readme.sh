@@ -7,7 +7,7 @@
 #   tools/check-readme.sh [--server VERSION]
 #
 # `kama` is $KAMA or the PATH's. The programs are built under out/readme/, inside the repository, because a path
-# dependency is relative to its manifest.
+# dependency is relative to its manifest. What this package itself depends on is what kama.lock pins.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 KAMA=${KAMA:-kama}
@@ -40,6 +40,7 @@ one() {
   "entry": "src/main.kama", "dependencies": { "@kama/nats": { "path": "../../.." } },
   "modules": { ".": { "visibility": "internal" } } }
 EOF
+    cp "$ROOT/kama.lock" "$1/kama.lock"
     if "$KAMA" pkg install "$1/kama.json" && "$KAMA" build "$1/kama.json" --debug -o "$1/run" && perl -e 'alarm 60; exec @ARGV' "$1/run"; then echo ok >"$1/result"; fi >"$1/output" 2>&1
 }
 for ex in "$work"/ex*; do one "$ex" & done

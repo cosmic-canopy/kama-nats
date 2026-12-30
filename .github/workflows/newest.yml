@@ -1,0 +1,64 @@
+# The unit tests on kama's newest release, with the newest dependencies that kama.json's ranges allow: what somebody gets who
+# starts today. ci.yml pins both, so it cannot tell. 0.1.0 stopped building on the day it was published, by a new kama.
+#
+#   - main: red when this repository needs a change.
+#   - last release: the newest version's tag, with its own tools/test.sh. Red while main is green: a version is due.
+#
+# On a push to main and by hand; nothing here runs by the clock. A workflow of its own, so that its red leaves `ci` green.
+# Linux only: it is a question to the compiler. Not on a pull request, whose author can do nothing about a new kama.
+
+name: newest
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: ${{ matrix.source }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [main, last release]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # with the tags
+
+      - name: Go to the last release
+        if: matrix.source == 'last release'
+        run: git checkout --detach "$(git describe --tags --abbrev=0 --match 'v*')"
+
+      # The installer finds the newest by itself, but asks without a login, where all who share the runner's address have 60
+      # requests an hour between them.
+      - name: Install kama's newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh release view --repo cosmic-canopy/kama --json tagName --jq .tagName)
+          curl -fsSL https://kama-lang.org/install.sh | KAMA_VERSION=$version sh
+          echo "$HOME/.kama/bin" >> "$GITHUB_PATH"
+
+      - name: Take the newest dependencies
+        run: |
+          kama pkg update kama.json
+          git --no-pager diff kama.lock
+
+      # As an annotation, since a log needs a login.
+      - name: Say what is tested
+        run: |
+          deps=$(sed -n 's/^ *"\(@kama\/[^"]*\)": .* "version": "\([^"]*\)".*/, \1 \2/p' kama.lock | tr -d '\n')
+          echo "::notice title=tested::$(git describe --tags --always) on $(kama --version)$deps"
+
+      - name: Unit tests
+        run: tools/test.sh

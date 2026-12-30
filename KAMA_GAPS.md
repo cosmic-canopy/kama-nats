@@ -71,6 +71,23 @@ nothing in the message points at the list.
 
 **Fixed in 0.9.1392**: this program builds there. The workaround stays while the floor is 0.9.1331.
 
+### KNA-6 · LOW · Called by its name from the PATH, kama does not find its std
+
+`a.kama`, with an unpacked release's `bin` put on the PATH by hand (macOS):
+
+```kama
+import { std::collections::DynamicArray };
+fn uint8 main() { DynamicArray<int32> xs = DynamicArray.empty(); return cast<uint8>(xs.length()); }
+```
+
+> `kama check a.kama`: cannot resolve module 'std::collections' (imported by …/a.kama) … which this compiler reads at lib
+
+`/full/path/to/bin/kama check a.kama` is OK, and so is the name when the installer put it there: the selector in `~/.kama/bin` calls the
+compiler by its path. The folder of the std seems to be taken from `argv[0]`, which is a bare `kama` here, though `selfExePath` in the driver
+knows better. The same on 0.9.1331 and 0.9.1392 (2026-12-30).
+
+**Workaround:** install it with the installer, or give the scripts in `tools/` the whole path in `KAMA`.
+
 ### KNA-2 · LOW · `T` is not inferred from a static call's result
 
 ```kama
