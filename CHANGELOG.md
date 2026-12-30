@@ -6,6 +6,11 @@ All notable changes to this package are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+**On kama 0.9.1392 and later this version is needed: 0.1.0 does not build there.** A range of `^0.1.0` does not take it, so change it to
+`^0.2.0`. Still needs **kama ≥ 0.9.1331**.
+
 ### Added
 - **Requests with many answers**: `Client.requestMany`, until a time is over, and `requestManyWith`, also until a silence or a number
   of answers.
@@ -17,9 +22,9 @@ All notable changes to this package are recorded here. The format follows
 - **Keys changed together or not at all**: `Bucket.commit` with `KeyChanges`, for a bucket with `BucketConfig.setAllowAtomicPublish`.
 
 ### Changed
-- `Credentials.fork` and `Dialer.fork` are `const fn`s, and so is `KeyPair.duplicate`, so the package builds on kama's next
-  release, which reads a copy constructor's source as read-only (kama KR-677). A provider or a dialer of a program's own
-  declares its `fork` `const fn` too. 0.1.0 does not build on a kama that has it.
+- `Credentials.fork` and `Dialer.fork` are `const fn`s, and so is `KeyPair.duplicate`, so the package builds on kama
+  0.9.1392, which reads a copy constructor's source as read-only (kama KR-677). **Breaking**: a provider or a dialer of a program's
+  own declares its `fork` `const fn` too.
 
 ## [0.1.0] - 2026-12-29
 

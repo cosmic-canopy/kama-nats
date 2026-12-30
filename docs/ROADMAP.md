@@ -1,18 +1,23 @@
 # Roadmap
 
-Where this is, 2026-12-29: 0.1.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, on kama
-v0.9.1331 (the floor and CI's pin). On `main` since, and in no release yet: requests with many answers, stored messages and keys
-read many at a time, and messages and changes to keys that are kept together or not at all. What each does is in
-[README.md](../README.md); this file has what comes next, and why things are as they are.
+Where this is, 2026-12-29: 0.2.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, and since 0.1.0
+requests with many answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or
+not at all. On kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has what comes next,
+and why things are as they are.
 
-The registry has 0.1.0, made from the tag `v0.1.0`: <https://registry.kama-lang.org/@kama/nats/index.json>.
+What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
-On macOS arm64 everything passed on that day: the unit tests, all 120 live runs (fifteen groups, nats-server 2.11, 2.12, 2.14
-and 2.15, debug and release), the README's programs and the examples.
+On macOS arm64 everything passed on that day, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 120 live runs (fifteen groups,
+nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
 
-**The next kama will not build 0.1.0**: what a copy constructor copies from is read-only there (its KR-677), and `Config`'s calls `fork` on
-the credentials and on the dialer, which was not a `const fn`. On `main` it is, and the unit tests pass on the floor and on kama's
-`dev` branch (`0.9.1390+g68ad78c1`). So the next version of this package should be out before kama's is.
+**0.1.0 does not build on kama 0.9.1392**, which came out on the same day: what a copy constructor copies from is read-only there (its
+KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. CI has
+only the floor, so it was the tests on a newer kama by hand that showed it: they belong to every release, and a CI job on kama's
+newest release would show it sooner.
+
+**The floor stays at 0.9.1331 until something needs more.** What 0.9.1392 has to offer: `kama test`, which can do without the copy of the
+sources that `tools/test.sh` compiles, and KNA-5 fixed ([KAMA_GAPS.md](../KAMA_GAPS.md)). To move the unit tests is a change of its own, and
+not to be mixed with the next item.
 
 ## Next, in the order their use suggests
 
