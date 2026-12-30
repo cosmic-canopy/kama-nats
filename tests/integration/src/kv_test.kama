@@ -181,10 +181,11 @@ fn int32 watching(ref JetStream js) {
     failed = failed + check(ok: keys.length() == 3 && keys.contains(item: "a.1") && keys.contains(item: "b.1") && keys.contains(item: "c"), what: "the keys that have a value");
     keys = must(r: b.keys(pattern: "a.>"), what: "keys");
     failed = failed + check(ok: keys.length() == 1 && keys[0] == "a.1", what: "the keys of a pattern");
-    // The bucket goes away under a watch.
+    // The bucket goes away under a watch. A request that crosses that is never answered, about once in 200 times, and then the watch
+    // notices by the heartbeats it misses, after 10 s.
     u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "w"), what: "destroy");
     int32 code = 0;
-    while (code == 0) { code = match (all.next(timeout: Optional::Some(value: secs(n: 10i64)))) { case Ok(value: o): match (o) { case Some(value: c): 0; case None: -1; }; case Err(error: e): e.apiCode(); }; }
+    while (code == 0) { code = match (all.next(timeout: Optional::Some(value: secs(n: 30i64)))) { case Ok(value: o): match (o) { case Some(value: c): 0; case None: -1; }; case Err(error: e): e.apiCode(); }; }
     failed = failed + check(ok: code == 10059, what: "a watch of a bucket destroyed: ${code}");
     return failed;
 }

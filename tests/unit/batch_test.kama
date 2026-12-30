@@ -140,9 +140,14 @@ type resource Player {
     int32 lastAsked = 0;
     int32 fullAt = 0;
     public fn void setFull(int32 at) { this.fullAt = at; }
-    // Held answers go out when nothing more has come, all at once.
+    // Held answers go out when nothing more has come, all at once. One quiet round says little: on a busy machine whoever publishes may
+    // be held up for longer than that.
+    int32 quiet = 0;
     fn void release(isize came) {
-        if (this.heldTo.length() == 0 || came > 0) { return; }
+        if (this.heldTo.length() == 0 || came > 0) { this.quiet = 0; return; }
+        this.quiet = this.quiet + 1;
+        if (this.hold > 0 && this.quiet < 50) { return; }
+        this.quiet = 0;
         if (this.hold > 0) { isize n = this.heldTo.length(); _ = this.notes.send(item: "held ${n}"); }
         sleep(d: ms(n: 50i64));
         isize i = 0;
@@ -329,6 +334,7 @@ fn int32 window() {
     {
         Scene s = Scene.make(script: "yes ok", hold: 1, full: 0);
         JetStream js = s.jetStream();
+        _ = js.setTimeout(limit: ms(n: 20000i64));
         PublishBatch b = batchOf(count: 700);
         string got = outcome(js: js, batch: b);
         int64 most = 0i64;
@@ -338,6 +344,7 @@ fn int32 window() {
     {
         Scene s = Scene.make(script: "yes ok", hold: 1, full: 0);
         JetStream js = s.jetStream();
+        _ = js.setTimeout(limit: ms(n: 20000i64));
         DynamicArray<uint8> large = DynamicArray.empty();
         while (large.length() < 2000000) { large.add(item: 120ui8); }
         PublishBatch b = PublishBatch.make();
