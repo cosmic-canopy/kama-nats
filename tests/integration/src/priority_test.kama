@@ -1,0 +1,352 @@
+import { std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, std::time::Timestamp,
+         nats::Connection, nats::Client, nats::Config, nats::Headers, nats::NatsError,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo,
+         nats::jetstream::PriorityPolicy, nats::jetstream::Turn, nats::jetstream::Consumer, nats::jetstream::ConsumeOptions, nats::jetstream::FetchOptions,
+         nats::jetstream::Batch, nats::jetstream::Messages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PublishOptions,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, freePorts, versionAtLeast, must, again, memberConfig, JS_CONFIG };
+export { priorityTests, priorityClusterTests };
+
+// Readers of one consumer that take turns: some when there is much to do, some before others, and one while the others stand by.
+
+// A stream and its one consumer, "c", with a priority group "g".
+fn void prepare(ref JetStream js, const ref string stream, PriorityPolicy policy, Duration pin) {
+    StreamConfig s = StreamConfig.make(name: copy stream);
+    s.addSubject(subject: copy stream);
+    s.setStorage(storage: Storage::Memory);
+    StreamInfo made = must(r: js.createStream(config: s), what: "createStream");
+    ConsumerConfig c = ConsumerConfig.durable(name: "c");
+    c.setPriorityGroup(name: "g", policy: policy);
+    if (pin.asNanos() > 0i64) { c.setPinTimeout(time: pin); }
+    ConsumerInfo info = must(r: js.createConsumer(stream: stream, config: c), what: "createConsumer");
+}
+fn void put(ref JetStream js, const ref string stream, int32 count) {
+    int32 i = 0;
+    while (i < count) { PubAck a = must(r: js.publishText(subject: stream, text: "x"), what: "publish"); i = i + 1; }
+}
+fn Messages reader(ref JetStream js, const ref string stream, int64 most) {
+    ConsumeOptions o = ConsumeOptions.make();
+    _ = o.setMaxMessages(count: most);
+    Unit u = must(r: o.setGroup(name: "g", turn: Turn::Pinned), what: "setGroup");
+    return must(r: js.consumer(stream: stream, name: "c").messagesWith(options: o), what: "messagesWith");
+}
+// A message's place in the stream, once it is acknowledged; "-" for none in time, or the error.
+fn string taken(Result<Optional<Delivery>, NatsError> r) {
+    Result<Optional<Delivery>, NatsError> got = give r;
+    Optional<Delivery> o = match (give got) { case Ok(value: x): give x; case Err(error: e): { return "! ".concat(other: e.message()); } };
+    Delivery d = match (give o) { case Some(value: x): give x; case None: { return "-"; } };
+    Unit u = must(r: d.ack(), what: "ack");
+    uint64 s = d.sequence();
+    return "${s}";
+}
+fn string next(ref Messages all, int64 wait) { return taken(r: all.next(timeout: Optional::Some(value: ms(n: wait)))); }
+fn string idOf(ref Messages all, int64 wait) {
+    Optional<Delivery> o = must(r: all.next(timeout: Optional::Some(value: ms(n: wait))), what: "next");
+    Delivery d = match (give o) { case Some(value: x): give x; case None: { return ""; } };
+    Unit u = must(r: d.ack(), what: "ack");
+    return d.pinId();
+}
+fn int64 since(const ref ConsumerInfo info) { Optional<Timestamp> t = info.pinnedSince(); return match (t) { case Some(value: x): x.asUnixSecs(); case None: 0i64; }; }
+fn Batch asking(ref JetStream js, const ref string stream, int64 count, int64 wait, Turn turn) {
+    FetchOptions o = FetchOptions.make(messages: count, wait: ms(n: wait));
+    Unit u = must(r: o.setGroup(name: "g", turn: turn), what: "setGroup");
+    return must(r: js.consumer(stream: stream, name: "c").fetchWith(options: o), what: "fetchWith");
+}
+fn string whole(ref Batch batch) {
+    string s = "";
+    while (true) { string one = taken(r: batch.next()); s = s.concat(other: one); if (one == "-" || one.startsWith(prefix: "!")) { return give s; } s = s.concat(other: ","); }
+}
+
+fn int32 priorityTests() {
+    Server server = Server.start(config: JS_CONFIG);
+    Connection conn = connectTo(url: server.url());
+    JetStream js = JetStream.of(client: conn.client());
+    int32 failed = overflowing(js: js);
+    failed = failed + prioritized(js: js);
+    failed = failed + mismatched(js: js);
+    failed = failed + pinning(js: js);
+    failed = failed + handingOver(js: js);
+    failed = failed + keeping(js: js);
+    return failed + deserted(js: js);
+}
+
+fn int32 overflowing(ref JetStream js) {
+    prepare(js: js, stream: "O", policy: PriorityPolicy::Overflow, pin: Duration.zero());
+    put(js: js, stream: "O", count: 3);
+    Batch far = asking(js: js, stream: "O", count: 10i64, wait: 300i64, turn: Turn::Overflow(minPending: 5i64, minAckPending: 0i64));
+    int32 failed = same(got: whole(batch: far), want: "-", what: "a reader for five waiting messages has nothing of three");
+    put(js: js, stream: "O", count: 3);
+    far = asking(js: js, stream: "O", count: 10i64, wait: 300i64, turn: Turn::Overflow(minPending: 5i64, minAckPending: 0i64));
+    failed = failed + same(got: whole(batch: far), want: "1,2,-", what: "and of six what is more than four");
+    Batch near = asking(js: js, stream: "O", count: 2i64, wait: 2000i64, turn: Turn::Overflow(minPending: 0i64, minAckPending: 0i64));
+    failed = failed + same(got: whole(batch: near), want: "3,4,-", what: "a reader without a condition has the others");
+    // Two wait. One that is taken and not acknowledged is enough for the second condition; from 2.12 on either will do.
+    Batch busy = asking(js: js, stream: "O", count: 1i64, wait: 2000i64, turn: Turn::Overflow(minPending: 0i64, minAckPending: 0i64));
+    Optional<Delivery> held = must(r: busy.next(), what: "next");
+    far = asking(js: js, stream: "O", count: 1i64, wait: 300i64, turn: Turn::Overflow(minPending: 5i64, minAckPending: 1i64));
+    string want = "6,-";
+    if (!versionAtLeast(minor: 12)) { want = "-"; }
+    failed = failed + same(got: whole(batch: far), want: give want, what: "either condition is enough, but on 2.11 it takes both");
+    // One that reads on, when the work piles up.
+    ConsumeOptions o = ConsumeOptions.make();
+    Unit u = must(r: o.setGroup(name: "g", turn: Turn::Overflow(minPending: 4i64, minAckPending: 0i64)), what: "setGroup");
+    Messages on = must(r: js.consumer(stream: "O", name: "c").messagesWith(options: o), what: "messagesWith");
+    failed = failed + same(got: next(all: on, wait: 200i64), want: "-", what: "a reader that waits for much to do");
+    put(js: js, stream: "O", count: 5);
+    string got = next(all: on, wait: 2000i64);
+    failed = failed + check(ok: got == "6" || got == "7", what: "has some when there is: ${got}");
+    failed = failed + check(ok: !on.isPinned(), what: "and is not pinned");
+    // A consumer with a group is not read without one.
+    string without = taken(r: js.consumer(stream: "O", name: "c").next(timeout: secs(n: 2i64)));
+    return failed + check(ok: without.contains(substring: "Priority Group"), what: "no group, no messages: ${without}");
+}
+
+fn int32 prioritized(ref JetStream js) {
+    if (!versionAtLeast(minor: 12)) {
+        StreamConfig s = StreamConfig.make(name: "R");
+        StreamInfo made = must(r: js.createStream(config: s), what: "createStream");
+        ConsumerConfig c = ConsumerConfig.durable(name: "c");
+        c.setPriorityGroup(name: "g", policy: PriorityPolicy::Prioritized);
+        int32 code = match (js.createConsumer(stream: "R", config: c)) { case Ok(value: i): 0; case Err(error: e): e.apiCode(); };
+        return check(ok: code == 10025, what: "nats-server 2.11 knows no priorities: ${code}");
+    }
+    prepare(js: js, stream: "R", policy: PriorityPolicy::Prioritized, pin: Duration.zero());
+    // Whoever is second asks first.
+    Batch second = asking(js: js, stream: "R", count: 5i64, wait: 1000i64, turn: Turn::Prioritized(priority: 1));
+    sleep(d: ms(n: 100i64));
+    Batch first = asking(js: js, stream: "R", count: 2i64, wait: 1000i64, turn: Turn::Prioritized(priority: 0));
+    sleep(d: ms(n: 100i64));
+    put(js: js, stream: "R", count: 4);
+    int32 failed = same(got: whole(batch: first), want: "1,2,-", what: "the first in priority is served first");
+    return failed + same(got: whole(batch: second), want: "3,4,-", what: "and then the second");
+}
+
+// Why reading cannot begin; "begun" when it can.
+fn string refusal(ref JetStream js, const ref string stream, const ref string group, Turn turn) {
+    ConsumeOptions o = ConsumeOptions.make();
+    Unit u = must(r: o.setGroup(name: copy group, turn: turn), what: "setGroup");
+    return match (js.consumer(stream: stream, name: "c").messagesWith(options: o)) { case Ok(value: m): "begun"; case Err(error: e): e.message(); };
+}
+fn int32 mismatched(ref JetStream js) {
+    int32 failed = same(got: refusal(js: js, stream: "O", group: "g", turn: Turn::Pinned), want: "the consumer \"c\" has the priority group \"g\" with the policy overflow, and cannot be read as pinned_client in \"g\"", what: "another policy");
+    failed = failed + check(ok: refusal(js: js, stream: "O", group: "other", turn: Turn::Overflow(minPending: 0i64, minAckPending: 0i64)).contains(substring: "in \"other\""), what: "another group");
+    ConsumerInfo plain = must(r: js.createConsumer(stream: "R", config: ConsumerConfig.durable(name: "plain")), what: "createConsumer");
+    ConsumeOptions o = ConsumeOptions.make();
+    Unit u = must(r: o.setGroup(name: "g", turn: Turn::Pinned), what: "setGroup");
+    string why = match (js.consumer(stream: "R", name: "plain").messagesWith(options: o)) { case Ok(value: m): "begun"; case Err(error: e): e.message(); };
+    failed = failed + check(ok: why.contains(substring: "has no priority group"), what: "a consumer that pins nobody: ${why}");
+    int32 code = match (js.consumer(stream: "R", name: "nobody").messagesWith(options: o)) { case Ok(value: m): 0; case Err(error: e): e.apiCode(); };
+    failed = failed + check(ok: code == 10014, what: "no consumer: ${code}");
+    code = match (js.unpinConsumer(stream: "O", name: "nobody", group: "g")) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    return failed + check(ok: code == 10014, what: "nobody to unpin at no consumer: ${code}");
+}
+
+// One is served while it reads; then the other, once the pin has run out.
+fn int32 pinning(ref JetStream js) {
+    prepare(js: js, stream: "P", policy: PriorityPolicy::PinnedClient, pin: secs(n: 3i64));
+    ConsumerInfo info = must(r: js.consumerInfo(stream: "P", name: "c"), what: "consumerInfo");
+    int32 failed = check(ok: info.pinnedId() == "" && since(info: info) == 0i64 && info.config().pinTimeout().asSecs() == 3i64, what: "nobody is pinned yet");
+    Messages a = reader(js: js, stream: "P", most: 10i64);
+    sleep(d: ms(n: 100i64));
+    Messages b = reader(js: js, stream: "P", most: 10i64);
+    // It was forwarded, with the header it had where it came from.
+    Headers old = Headers.empty();
+    _ = old.add(name: "Nats-Pin-Id", value: "elsewhere");
+    PubAck forwarded = must(r: js.publishWith(subject: "P", headers: old, options: PublishOptions.make(), data: "x".bytes()), what: "publishWith");
+    string id = idOf(all: a, wait: 2000i64);
+    failed = failed + check(ok: id.length() > 0 && a.isPinned() && !b.isPinned(), what: "the first of two is pinned: ${id}");
+    info = must(r: js.consumerInfo(stream: "P", name: "c"), what: "consumerInfo");
+    failed = failed + check(ok: info.pinnedId() == id && since(info: info) > 1700000000i64, what: "the consumer says who, and since when");
+    put(js: js, stream: "P", count: 20);
+    string got = "";
+    int32 i = 0;
+    while (i < 20) { got = next(all: a, wait: 2000i64); i = i + 1; }
+    failed = failed + check(ok: got == "21", what: "it has every message: ${got}");
+    failed = failed + same(got: next(all: b, wait: 200i64), want: "-", what: "and the other has none");
+    // It dies without a word.
+    a.stop();
+    Instant from = monotonicNow();
+    put(js: js, stream: "P", count: 1);
+    got = next(all: b, wait: 8000i64);
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: got == "22" && took > 500i64 && took < 5000i64, what: "the other takes over when the pin has run out: ${got} after ${took} ms");
+    return failed + check(ok: b.isPinned(), what: "and is pinned then");
+}
+
+// Whoever ends in order hands over, and nobody waits.
+fn int32 handingOver(ref JetStream js) {
+    prepare(js: js, stream: "H", policy: PriorityPolicy::PinnedClient, pin: Duration.zero());
+    Messages a = reader(js: js, stream: "H", most: 10i64);
+    put(js: js, stream: "H", count: 8);
+    string first = idOf(all: a, wait: 2000i64);
+    Messages b = reader(js: js, stream: "H", most: 10i64);
+    sleep(d: ms(n: 100i64));
+    a.stop();
+    // What it had is still its to do.
+    string got = "";
+    while (!got.endsWith(suffix: "ended")) { got = got.concat(other: next(all: a, wait: 1000i64)).concat(other: ","); if (got.endsWith(suffix: "ended,")) { break; } }
+    int32 failed = same(got: give got, want: "2,3,4,5,6,7,8,! the subscription has ended,", what: "a reader that stops has what came");
+    failed = failed + check(ok: a.isPinned(), what: "and is pinned until it says otherwise");
+    Unit u = must(r: js.unpinConsumer(stream: "H", name: "c", group: "g"), what: "unpinConsumer");
+    Instant from = monotonicNow();
+    put(js: js, stream: "H", count: 1);
+    got = next(all: b, wait: 5000i64);
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: got == "9" && took < 1000i64, what: "the next is served at once, though a pin lasts 2 minutes: ${got} after ${took} ms");
+    // One that is unpinned and pinned again was not alone in between.
+    put(js: js, stream: "H", count: 1);
+    string before = idOf(all: b, wait: 2000i64);
+    u = must(r: js.unpinConsumer(stream: "H", name: "c", group: "g"), what: "unpinConsumer");
+    put(js: js, stream: "H", count: 1);
+    string after = idOf(all: b, wait: 5000i64);
+    failed = failed + check(ok: before.length() > 0 && after.length() > 0 && before != after && before != first && b.isPinned(), what: "a pin that was lost and had again is another: ${before} ${after}");
+    int32 code = match (js.unpinConsumer(stream: "H", name: "c", group: "other")) { case Ok(value: x): 0; case Err(error: e): e.apiCode(); };
+    return failed + check(ok: code == 10160, what: "no such group: ${code}");
+}
+
+// A reader with much on hand, which takes three times as long over it as a pin lasts, keeps the pin all the same.
+fn int32 keeping(ref JetStream js) {
+    prepare(js: js, stream: "K", policy: PriorityPolicy::PinnedClient, pin: ms(n: 1500i64));
+    put(js: js, stream: "K", count: 200);
+    Messages a = reader(js: js, stream: "K", most: 100i64);
+    string id = idOf(all: a, wait: 2000i64);
+    Messages b = reader(js: js, stream: "K", most: 100i64);
+    Instant from = monotonicNow();
+    int32 wrong = 0;
+    int32 count = 0;
+    while (from.elapsed().asMillis() < 4500i64) {
+        string now = idOf(all: a, wait: 1000i64);
+        if (now != id) { wrong = wrong + 1; }
+        count = count + 1;
+        sleep(d: ms(n: 100i64));
+    }
+    // More than half is left of what it asked for at first, so it had no other reason to ask.
+    int32 failed = check(ok: count < 50 && wrong == 0 && a.isPinned(), what: "a slow reader keeps its pin: ${wrong} of ${count} came with another");
+    return failed + same(got: next(all: b, wait: 100i64), want: "-", what: "and the other stands by");
+}
+
+// What nats-server does, all four of them: a reader that is gone can still be pinned, for its request is not. Whoever comes then
+// waits until the pin runs out, or somebody ends it.
+fn int32 deserted(ref JetStream js) {
+    prepare(js: js, stream: "D", policy: PriorityPolicy::PinnedClient, pin: Duration.zero());
+    { Messages gone = reader(js: js, stream: "D", most: 10i64); sleep(d: ms(n: 100i64)); }
+    put(js: js, stream: "D", count: 1);
+    sleep(d: ms(n: 200i64));
+    Messages b = reader(js: js, stream: "D", most: 10i64);
+    string got = next(all: b, wait: 500i64);
+    // Should a server do better one day, so much the better.
+    if (got == "1") { return 0; }
+    Unit u = must(r: js.unpinConsumer(stream: "D", name: "c", group: "g"), what: "unpinConsumer");
+    // On 2.11 that wakes nobody: what waits is given at the next request, or with the next message.
+    if (!versionAtLeast(minor: 12)) { put(js: js, stream: "D", count: 1); }
+    return same(got: next(all: b, wait: 5000i64), want: "1", what: "a pin that nobody has is ended");
+}
+
+// ---- In a cluster ----
+
+type value Seen implements Sendable { public int32 who; public uint64 at; public ctor make(int32 who, uint64 at) { this.who = who; this.at = at; } }
+
+fn void readOn(JetStream js, int32 who, Sender<Seen> seen, Receiver<bool> stop) {
+    ConsumeOptions o = ConsumeOptions.make();
+    _ = o.setGroup(name: "g", turn: Turn::Pinned);
+    Instant from = monotonicNow();
+    Consumer c = js.consumer(stream: "S", name: "c");
+    Result<Messages, NatsError> begun = c.messagesWith(options: o);
+    while (again(r: begun, from: from)) { begun = c.messagesWith(options: o); }
+    Messages mine = must(r: give begun, what: "messagesWith");
+    while (true) {
+        bool over = match (stop.tryRecv()) { case Ok(value: x): true; case Err(error: e): false; };
+        if (over) { return; }
+        Optional<Delivery> came = must(r: mine.next(timeout: Optional::Some(value: ms(n: 200i64))), what: "a pinned reader");
+        match (give came) { case Some(value: d): { _ = d.ack(); _ = seen.send(item: Seen.make(who: who, at: d.sequence())); } case None: { } };
+    }
+}
+
+// The leader is killed under two readers, twice: every message is read, and never by both in turn while a leader lasts.
+fn int32 priorityClusterTests() {
+    DynamicArray<uint16> ports = freePorts(count: 6);
+    DynamicArray<Server> servers = DynamicArray.empty();
+    isize i = 0;
+    while (i < 3) { Server s = Server.startAt(port: ports[i + 3], config: memberConfig(self: ports[i], a: ports[0], b: ports[1], c: ports[2])); servers.add(item: give s); i = i + 1; }
+    string urls = servers[0].address().concat(other: ",").concat(other: servers[1].address()).concat(other: ",").concat(other: servers[2].address());
+    Config config = configFor(url: urls);
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 200i64));
+    Connection conn = connectWith(config: config, what: "priority cluster");
+    JetStream js = JetStream.of(client: conn.client());
+    _ = js.setTimeout(limit: secs(n: 2i64));
+    StreamConfig sc = StreamConfig.make(name: "S");
+    sc.addSubject(subject: "s");
+    sc.setReplicas(count: 3);
+    Instant from = monotonicNow();
+    Result<StreamInfo, NatsError> made = js.createStream(config: sc);
+    while (again(r: made, from: from)) { made = js.createStream(config: sc); }
+    StreamInfo info = must(r: give made, what: "a stream of three replicas");
+    ConsumerConfig cc = ConsumerConfig.durable(name: "c");
+    cc.setAckWait(wait: secs(n: 3i64));
+    cc.setPriorityGroup(name: "g", policy: PriorityPolicy::PinnedClient);
+    cc.setPinTimeout(time: secs(n: 3i64));
+    from = monotonicNow();
+    Result<ConsumerInfo, NatsError> durable = js.createConsumer(stream: "S", config: cc);
+    while (again(r: durable, from: from)) { durable = js.createConsumer(stream: "S", config: cc); }
+    ConsumerInfo report = must(r: give durable, what: "createConsumer");
+
+    Channel<Seen> ch = Channel.bounded(capacity: 4096);
+    Receiver<Seen> inbox = ch.receiver();
+    DynamicArray<Sender<bool>> stops = DynamicArray.empty();
+    DynamicArray<Isolate> readers = DynamicArray.empty();
+    int32 w = 0;
+    while (w < 2) {
+        Channel<bool> stop = Channel.bounded(capacity: 1);
+        stops.add(item: stop.sender());
+        Isolate one = spawn readOn(js: copy js, who: w, seen: ch.sender(), stop: stop.receiver());
+        readers.add(item: give one);
+        w = w + 1;
+    }
+    DynamicArray<bool> had = DynamicArray.empty();
+    int32 failed = 0;
+    int32 sent = 0;
+    uint64 last = 0ui64;
+    while (sent < 300) {
+        if (sent == 100 || sent == 200) {
+            isize k = leaderOf(js: js, servers: servers);
+            failed = failed + check(ok: k >= 0, what: "the consumer has a leader");
+            if (k >= 0) { servers[k].kill(); sleep(d: ms(n: 300i64)); servers[k].launch(); }
+        }
+        from = monotonicNow();
+        Result<PubAck, NatsError> r = js.publishText(subject: "s", text: "x");
+        while (again(r: r, from: from)) { r = js.publishText(subject: "s", text: "x"); }
+        last = must(r: give r, what: "publish").sequence();
+        sent = sent + 1;
+    }
+    while (cast<uint64>(had.length()) <= last) { had.add(item: false); }
+    uint64 left = last;
+    int32 changes = 0;
+    int32 before = -1;
+    from = monotonicNow();
+    while (left > 0ui64 && from.elapsed().asSecs() < 40i64) {
+        Seen s = match (inbox.recvTimeout(timeout: secs(n: 1i64))) { case Ok(value: x): x; case Err(error: e): { continue; } };
+        if (before >= 0 && s.who != before) { changes = changes + 1; }
+        before = s.who;
+        isize at = cast<isize>(s.at);
+        if (!had[at]) { had[at] = true; left = left - 1ui64; }
+    }
+    foreach (ref Sender<bool> s in stops) { _ = s.send(item: true); }
+    readers.clear();
+    failed = failed + check(ok: left == 0ui64, what: "every message is read through two changes of leader: ${left} of ${last} missing");
+    // A new leader pins whoever asks first, and until then each may have what the old one gave.
+    failed = failed + check(ok: changes <= 12, what: "and the readers do not share them: ${changes} changes");
+    conn.close();
+    return failed;
+}
+// Which server leads the consumer; -1 when none does for 30 s.
+fn isize leaderOf(ref JetStream js, ref DynamicArray<Server> servers) {
+    Instant from = monotonicNow();
+    // While one is chosen, a report may come that names none.
+    while (from.elapsed().asSecs() < 30i64) {
+        string leader = match (js.consumerInfo(stream: "S", name: "c")) { case Ok(value: i): i.leader(); case Err(error: e): ""; };
+        isize k = 0;
+        while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { return k; } k = k + 1; }
+        sleep(d: ms(n: 100i64));
+    }
+    return -1;
+}

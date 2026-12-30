@@ -6,6 +6,18 @@ All notable changes to this package are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Readers that take turns** (priority groups, from nats-server 2.11): `ConsumerConfig.setPriorityGroup` and `setPinTimeout`, and for each reader
+  `ConsumeOptions.setGroup` or `FetchOptions.setGroup` with a `Turn`. One reader is served while others stand by (`Turn::Pinned`), some only when
+  there is enough to do (`Turn::Overflow`), or some before others (`Turn::Prioritized`, from 2.12).
+- `Messages.isPinned`, `Delivery.pinId`, `JetStream.unpinConsumer`, `ConsumerInfo.pinnedId` and `pinnedSince`, and an example,
+  `standby_worker`.
+- `Consumer.fetchWith` with `FetchOptions`: messages, bytes, time and group of a fetch in one.
+
+### Changed
+- `ConsumeOptions` is a resource and no longer a value, as it has the group's name: `b = a` moves it, and `copy a` copies it. `messagesWith` takes it by
+  `const ref`, so calls stay as they are, but for `options: give o`, which becomes `options: o`.
+
 ## [0.2.0] - 2026-12-29
 
 **On kama 0.9.1392 and later this version is needed: 0.1.0 does not build there.** A range of `^0.1.0` does not take it, so change it to

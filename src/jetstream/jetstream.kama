@@ -340,6 +340,16 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
         return done(got: this.api.call(verb: "CONSUMER.PAUSE.".concat(other: stream).concat(other: ".").concat(other: name), body: body));
     }
+    // Have the pinned reader of a consumer (PriorityPolicy::PinnedClient) served no longer, whoever it is, and the next of those who wait
+    // in its place. A reader that ends says so with this, once it has dealt with what it had: else the others wait until the pin
+    // runs out. It is no error when nobody is pinned.
+    public fn Result<Unit, NatsError> unpinConsumer(const ref string stream, const ref string name, const ref string group) {
+        Optional<NatsError> wrong = bothNames(stream: stream, consumer: name);
+        match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        JsonObject o = JsonObject.make();
+        o.text(name: "group", value: group);
+        return done(got: this.api.call(verb: "CONSUMER.UNPIN.".concat(other: stream).concat(other: ".").concat(other: name), body: give o.finish()));
+    }
     public fn Result<DynamicArray<string>, NatsError> consumerNames(const ref string stream) {
         Optional<NatsError> wrong = checkName(what: "a stream", name: stream);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };

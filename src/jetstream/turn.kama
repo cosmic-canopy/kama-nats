@@ -1,0 +1,37 @@
+import { nats::NatsError, nats::wire::Place, nats::wire::plain };
+export { Turn, placeOf, pinned };
+
+// nats::jetstream — how the readers of one consumer take turns, where it has a priority group (ADR-42,
+// `ConsumerConfig.setPriorityGroup`). The consumer's policy says which of these its readers can be; each says for itself how it
+// asks (`ConsumeOptions.setGroup`, `FetchOptions.setGroup`).
+type enum Turn implements Sendable {
+    // Of all who ask, one is served, and the others stand by until it is gone. For a consumer with PriorityPolicy::PinnedClient, and
+    // only for `Consumer.messages`.
+    Pinned,
+    // Served only when there is enough to do: at least `minPending` messages wait, or at least `minAckPending` are out and not
+    // acknowledged. 0 is no condition, and with none it is always served. With both either is enough, but nats-server 2.11 wants
+    // both. For PriorityPolicy::Overflow.
+    Overflow(int64 minPending, int64 minAckPending),
+    // Whoever asks with the lowest number, 0 to 9, is served first. For PriorityPolicy::Prioritized.
+    Prioritized(int32 priority)
+}
+
+fn bool pinned(const ref Turn turn) { return match (turn) { case Pinned: true; case _: false; }; }
+
+// The same as each request has it, once it is one that a server can take.
+fn Result<Place, NatsError> placeOf(const ref string group, const ref Turn turn) {
+    bool bad = group.length() == 0 || group.length() > 16;
+    foreach (uint8 b in group) { if (!plain(b: b) && b != 47ui8 && b != 61ui8) { bad = true; } }
+    if (bad) { return Result::Err(error: NatsError::Usage(detail: "a priority group cannot be named \"".concat(other: group).concat(other: "\": a name has 1 to 16 letters, digits and - _ / ="))); }
+    return match (turn) {
+        case Pinned: Result::Ok(value: Place.make(group: copy group, policy: "pinned_client", minPending: 0i64, minAckPending: 0i64, priority: 0i64));
+        case Overflow(minPending: p, minAckPending: a): {
+            if (p < 0i64 || a < 0i64) { return Result::Err(error: NatsError::Usage(detail: "a reader cannot wait for fewer than no messages")); }
+            := Result::Ok(value: Place.make(group: copy group, policy: "overflow", minPending: p, minAckPending: a, priority: 0i64));
+        }
+        case Prioritized(priority: n): {
+            if (n < 0 || n > 9) { return Result::Err(error: NatsError::Usage(detail: "a reader's priority is from 0, the first, to 9")); }
+            := Result::Ok(value: Place.make(group: copy group, policy: "prioritized", minPending: 0i64, minAckPending: 0i64, priority: cast<int64>(n)));
+        }
+    };
+}

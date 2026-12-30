@@ -1,6 +1,6 @@
 import { std::collections::DynamicArray, std::time::Duration, nats::NatsError, nats::Message, nats::Headers, nats::StatusLine,
-         nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::Deliver, nats::jetstream::Retention, nats::jetstream::Purge, nats::jetstream::PublishOptions,
-         nats::wire::Word, nats::wire::wordOf, nats::wire::unspent, nats::wire::checkName, check, same, why };
+         nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::PriorityPolicy, nats::jetstream::Deliver, nats::jetstream::Retention, nats::jetstream::Purge, nats::jetstream::PublishOptions,
+         nats::wire::Fields, nats::wire::Word, nats::wire::wordOf, nats::wire::unspent, nats::wire::checkName, check, same, why };
 export { streamTests };
 
 fn Message statusOf(int32 code, string words, string reply) {
@@ -13,8 +13,12 @@ fn string wordIs(int32 code, string words, string reply) {
     Message m = statusOf(code: code, words: give words, reply: give reply);
     return match (wordOf(m: m)) {
         case None: "message";
-        case Some(value: w): match (give w) { case Beat: "beat"; case Spent: "spent"; case TooLarge: "large"; case Later: "later"; case Absent: "absent"; case Fatal(error: e): e.message(); };
+        case Some(value: w): match (give w) { case Beat: "beat"; case Spent: "spent"; case TooLarge: "large"; case Later: "later"; case Absent: "absent"; case Unpinned: "unpinned"; case Fatal(error: e): e.message(); };
     };
+}
+fn string policyIn(const ref ConsumerConfig config) {
+    Optional<PriorityPolicy> p = config.priorityPolicy();
+    return match (p) { case Some(value: x): match (x) { case Overflow: "overflow"; case PinnedClient: "pinned"; case Prioritized: "prioritized"; }; case None: "none"; };
 }
 fn bool taken(Result<Unit, NatsError> r) { return match (r) { case Ok(value: u): true; case Err(error: e): false; }; }
 
@@ -37,6 +41,7 @@ fn int32 streamTests() {
     failed = failed + same(got: wordIs(code: 409, words: "Exceeded MaxRequestBatch of 10", reply: ""), want: "JetStream refused: Exceeded MaxRequestBatch of 10 (409)", what: "409 Exceeded MaxRequestBatch");
     failed = failed + same(got: wordIs(code: 400, words: "Bad Request", reply: ""), want: "JetStream refused: Bad Request (400)", what: "400");
     failed = failed + same(got: wordIs(code: 503, words: "", reply: ""), want: "absent", what: "503");
+    failed = failed + same(got: wordIs(code: 423, words: "Nats-Pin-Id mismatch", reply: ""), want: "unpinned", what: "423");
     Message m = statusOf(code: 408, words: "Request Timeout", reply: "");
     failed = failed + check(ok: left(m: m, name: "Nats-Pending-Messages") == 12i64 && left(m: m, name: "Nats-Pending-Bytes") == -1i64 && left(m: m, name: "Gone") == -1i64, what: "what a request has left");
 
@@ -60,6 +65,13 @@ fn int32 streamTests() {
     // Another place to start leaves nothing of the first.
     c.setDeliver(from: Deliver::New);
     failed = failed + check(ok: c.field(name: "opt_start_seq") == "null" && c.field(name: "deliver_policy") == "\"new\"", what: "a consumer's start changed");
+
+    ConsumerConfig turns = ConsumerConfig.of(fields: Fields.empty());
+    failed = failed + check(ok: turns.priorityGroup() == "" && policyIn(config: turns) == "none", what: "a consumer without a priority group");
+    turns.setPriorityGroup(name: "main", policy: PriorityPolicy::PinnedClient);
+    turns.setPinTimeout(time: Duration.fromSecs(s: 5i64));
+    failed = failed + same(got: turns.json(), want: "{\"priority_groups\":[\"main\"],\"priority_policy\":\"pinned_client\",\"priority_timeout\":5000000000}", what: "a consumer whose readers take turns");
+    failed = failed + check(ok: turns.priorityGroup() == "main" && turns.pinTimeout().asSecs() == 5i64 && policyIn(config: turns) == "pinned", what: "and it is read back");
 
     ConsumeOptions o = ConsumeOptions.make();
     failed = failed + check(ok: !taken(r: o.setMaxMessages(count: 0i64)) && !taken(r: o.setMaxBytes(count: 0i64)) && taken(r: o.setMaxMessages(count: 1i64)), what: "what a reader may ask for");

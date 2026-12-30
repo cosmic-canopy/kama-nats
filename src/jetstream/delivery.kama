@@ -55,6 +55,13 @@ type resource Delivery implements Sendable {
     public const fn int64 deliveries() { return this.times; }
     // How many messages were still to come for this consumer when it was sent.
     public const fn int64 pending() { return this.left; }
+    // Of a consumer that pins its readers (PriorityPolicy::PinnedClient): the id of the pin it was sent under; "" when there is none. When it is
+    // another than the message's before, the pin was lost in between, and somebody else may have been at work.
+    public const fn string pinId() {
+        // A publisher may have written the same header; the server's comes after it.
+        Optional<string> h = this.m.headers().last(name: "Nats-Pin-Id");
+        return match (give h) { case Some(value: s): give s; case None: ""; };
+    }
     // When the stream took it.
     public const fn Timestamp time() { return Timestamp.fromUnixNanos(n: this.at); }
     public const fn string stream() { return tokenFrom(s: this.ackTo, at: this.names); }

@@ -17,6 +17,8 @@ type resource Headers implements Sendable, Copyable<This>(bare: give) {
     friend nats::readHeaders[put];
     friend nats::jetstream::StoredMessage::placed[takeLast];
     friend nats::jetstream::StoredMessages[takeLast];
+    friend nats::jetstream::Delivery::pinId[last];
+    friend nats::wire::Pull::learnPin[last];
 
     // One more header, after the rest; a name already there keeps its values too.
     public fn Result<Unit, NatsError> add(string name, string value) {
@@ -58,6 +60,16 @@ type resource Headers implements Sendable, Copyable<This>(bare: give) {
                 string n = this.names.remove(index: i);
                 return Optional::Some(value: this.values.remove(index: i));
             }
+            i = i - 1;
+        }
+        return Optional::None;
+    }
+
+    // The same, left where it is.
+    const fn Optional<string> last(const ref string name) {
+        isize i = this.names.length() - 1;
+        while (i >= 0) {
+            if (this.names[i] == name) { return Optional::Some(value: copy this.values[i]); }
             i = i - 1;
         }
         return Optional::None;

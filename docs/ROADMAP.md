@@ -1,14 +1,14 @@
 # Roadmap
 
-Where this is, 2026-12-29: 0.2.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, and since 0.1.0
-requests with many answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or
-not at all. On kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has what comes next,
-and why things are as they are.
+Where this is, 2026-12-29: 0.2.0 is published: core NATS, JetStream, key-value buckets, object stores and services, requests with many
+answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. Done since,
+and in no version yet: readers of one consumer that take turns (priority groups). On kama v0.9.1331 (the floor and CI's pin). What each
+does is in [README.md](../README.md); this file has what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
-On macOS arm64 everything passed on that day, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 120 live runs (fifteen groups,
-nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
+On macOS arm64 everything passed on that day, with the priority groups in it, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 136
+live runs (seventeen groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
 
 **0.1.0 does not build on kama 0.9.1392**, which came out on the same day: what a copy constructor copies from is read-only there (its
 KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. CI has
@@ -23,64 +23,10 @@ not to be mixed with the next item.
 
 | | what | notes |
 |---|---|---|
-| 1 | Priority groups and pinned consumers | ADR-42, server 2.11 |
+| 1 | A CI job on kama's newest release | allowed to fail; it would have shown what 0.1.0 met on 0.9.1392 |
 | 2 | KV buckets that mirror or source others | |
 | 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then |
 | 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
-
-### The first of them: where it starts
-
-Read on 2026-12-29: ADR-42 (revision 8), nats.go v1.56.0's `jetstream/pull.go`, and `consumer.go` in nats-server. Then all four servers were
-asked, with one server and with a cluster of three.
-
-A consumer is made with `priority_groups`, a list of one name, and a `priority_policy`; every request for messages then names its
-`group`. Nothing here can say either yet, but by `ConsumerConfig.setField`, and such a consumer cannot be read. What the servers
-do:
-
-- **`overflow`: a request is served only when there is enough to do.** `min_pending` is how many messages must wait at least,
-  `min_ack_pending` how many must be unacknowledged. With both, either is enough, but 2.11 wants both. A request that was begun
-  stops when there is less again, and goes on when there is more. The ADR's `failover` is in no server.
-- **`prioritized`: whoever asks with the lower `priority` is served first**, 0 to 9, from one message to the next, and those with
-  the same in turn. From 2.12 on; 2.11 calls the policy invalid JSON (10025).
-- **`pinned_client`: one is served, and the others wait** until it is gone. The first message pins whoever it goes to, and it and
-  all that follow have the header `Nats-Pin-Id`, which the pinned one must send as `id` with each request. Without it, its request
-  waits like everyone's.
-  - *Only a new request keeps the pin.* Without one for `priority_timeout` (2 minutes unless set) the next message goes to another
-    who waits. Messages that come do not count, nor acknowledgements, nor a request that is still open.
-  - *Whoever loses the pin is not told* until there is a message: then each of its open requests ends with a 423, which says what
-    was left of it, but not on 2.11. Until then the heartbeats go on. A request with an old id gets the 423 at once when somebody
-    else is pinned.
-  - What the last one had, it can still acknowledge.
-  - *The pin does not outlive the consumer's leader.* The new one ends the open requests with 409 (Leadership Change), as always,
-    and answers the old id with 423.
-  - `CONSUMER.UNPIN.<stream>.<consumer>` with `{"group":…}` takes it away, and is content when nobody has it. 10160 is a group
-    that is not there. `priority_groups` in the consumer's report has `pinned_client_id` and `pinned_ts`, the year 1 when nobody
-    is pinned.
-- Whoever must wait gets heartbeats and in the end the 408, as when there is nothing; with `no_wait` the 404 at once.
-- A request without the group, or with another, is a 400. So is one with what belongs to another policy; but 2.11 says so *and
-  serves it all the same*. A consumer without groups takes no notice of one.
-- A name has 16 characters at most, of `A-Z a-z 0-9 - _ / =` (10162). Two groups are accepted, but have one pin between
-  them. A push consumer can have none (10178).
-- The ADR says that neither the group nor the policy can be changed later. All four servers change both; the next request with the
-  old name is a 400.
-
-**To be decided**, with what seems right now:
-
-- *Where a reader says its group and the rest.* On the `Consumer`, which is only a name so far: one made for a group, with the
-  numbers or the priority, whose `fetch`, `next` and `messages` are then the same as ever. nats.go has options for each call, and
-  all of them need the group.
-- *Who has the pin.* `messages()` its own. For `fetch` and `next` the id must outlive the `Batch`, or each call would wait behind
-  the one before: nats.go keeps it in its consumer, under a lock. A copy that goes to another isolate is another reader, and
-  should start without one.
-- *How `messages()` keeps it.* It asks when half is spent or its request ends, every 30 s at the latest, which is enough for the 2
-  minutes and not for a shorter time. So it has to know the consumer's `priority_timeout`, and ask within a third of it. It asks
-  only inside `next`: a caller who is busy with one message for longer loses the pin, and that has to be written down where they
-  see it.
-- *What a 423 does.* Today it is an error that ends `messages()`. It must drop the id, count nothing on what was open, and ask
-  again without one. Two requests may be open, so there may be two, and the second must not take away an id that came between
-  them.
-- *Whether the caller learns that it was pinned, or is no longer.* Another may already be at work while it still has messages in
-  hand, and nothing the server does prevents that. The id is in each message's headers; whether that is enough is open.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
@@ -152,7 +98,7 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   such a request without a word, so after a quiet second the consumer is asked for, and then there is nothing now.
 - **Of a header that a server adds, the last of its name counts** (nats.go: the first). A direct answer is the message with the
   server's headers after those its publisher wrote, which may have the same names: a stream's republishing writes them. A key's
-  value would else be read as another's, at another revision. The publisher's stay in `headers()`, as `getMessage` has them.
+  value would else be read as another's, at another revision, and a forwarded message's old `Nats-Pin-Id` taken for its reader's own. The publisher's stay in `headers()`, as `getMessage` has them.
 - **Stored messages are read many at a time in pages** (ADR-31; nats.go has no such call, and orbit.go's does not page) of 1,000
   messages or 8 MiB. The size is always said: there is no flow control, and the server's own limit is 64 MiB, all that a subscription
   holds. What four servers were seen to do, 2.11 to 2.15, decides the rest:
@@ -195,6 +141,35 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   - `Nats-Batch-Commit: eob` ends a batch without a message of its own from 2.14 on; 2.12 answers 10200, so it is not used.
   - *In a cluster of three, whose leader was killed or frozen again and again under four writers*, each batch was there whole or
     not at all, some 26,000 of them; every one that was acknowledged was there, and none that was refused.
+- **A reader says its group and its turn with the options of the read** (ADR-42; nats.go, nats.js, nats.java, nats.net and nats.rs have it
+  so, too): they are a request's own in the protocol, for the readers of one consumer differ in them. `Turn` is one of three, so that no
+  reader can ask by two policies. `messagesWith` asks for the consumer first, and says what does not fit; a fetch leaves that to the
+  server's 400, as it would cost each a round trip.
+- **A pinned reader reads with `messages`, not in batches**, as in nats.java and nats.rs. A pin lasts only while requests come, which
+  separate fetches cannot see to. So the id is a `Messages`' own, and there is none to share.
+- **A pinned reader asks each time a third of its pin's time has passed, with however much on hand.** The other clients were not seen to:
+  500 messages at one a second would lose the pin half way, and the next reader begin beside this one. Its requests live no longer than
+  that either. At less than 3 s it asks each second.
+- **A 423 ends the id and all that was counted on, and the next request goes out at once.** Each open request gets one. The second finds no
+  id and is passed over: old requests are before new ones in the server's queue, so it is never about the new one. Then the pin's
+  time is asked for again, as that is what may be changed while readers read, and the request that is already out counts by the new one.
+- **`isPinned` goes by the time as well as by the id**, since nobody is told of a pin that ran out before there is a message for somebody else. After
+  a pause that was too long, only a message that came later than those on hand proves that the pin is still there.
+- **`stop` does not unpin.** `CONSUMER.UNPIN` ends the pin of whoever has it, and what is on hand is still to be done. The caller knows when.
+- **What four servers were seen to do with groups**, 2.11 to 2.15:
+  - *A reader that is gone can be pinned.* Its request stays until its time is over, and the server pins before it looks whether anybody
+    listens. If nobody else waits, the next reader has nothing until the pin runs out, 2 minutes; `unpinConsumer` ends it. (2026-12-29, by
+    a program of its own; worth a report to nats-server.)
+  - *On 2.11 an unpin wakes nobody*: what waits already is given at the next request, or with the next message.
+  - Any request with the id keeps the pin, one with `no_wait` that finds nothing included. Messages and acknowledgements do not, nor
+    a request that is still open. The first message pins, and the id is in it.
+  - The pin does not outlive the consumer's leader: 409, and then a 423 for the old id. A 423 says what was left of its request, but not on 2.11.
+  - Of an overflow's two conditions either is enough; 2.11 wants both. The ADR's `failover` is in no server. `prioritized` is from 2.12 on:
+    2.11 calls it invalid JSON (10025).
+  - A request without the group, or with another, is a 400; so is one with what belongs to another policy, but 2.11 serves it all the same.
+    A consumer without groups takes no notice of a group.
+  - A group's name has 16 characters at most (10162). Two groups are accepted, but have one pin between them, so only one can be set
+    here. A push consumer can have none (10178). Group and policy can be changed later, though the ADR says not.
 - **Configurations keep what they do not know.** A stream's configuration read from a newer server and written back loses
   nothing, and `setField` reaches a setting this client has no name for.
 
@@ -273,7 +248,7 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   nkey vectors are OpenSSL's. The driver runs against a server that is played on loopback, slow or odd as no real one is
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
   worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
-- `tools/test-integration.sh`: fifteen groups against four server versions, debug and release. They kill and restart
+- `tools/test-integration.sh`: seventeen groups against four server versions, debug and release. They kill and restart
   servers under load, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
   freeze it under those who publish batches and then read back what was kept, and let credentials expire and be renewed.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and

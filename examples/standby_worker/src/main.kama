@@ -1,0 +1,116 @@
+// Two workers for one job at a time: the first does everything while the second stands by, and takes over when the first ends or
+// dies. The server needs JetStream (`nats-server -js`), and to be 2.11 or later.
+import { core::println, core::env::envOr, std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::time::Duration,
+         nats::Connection, nats::NatsError, nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo,
+         nats::jetstream::PriorityPolicy, nats::jetstream::Turn, nats::jetstream::ConsumeOptions, nats::jetstream::Messages, nats::jetstream::Delivery, nats::jetstream::PubAck };
+
+fn Result<int32, NatsError> work(ref JetStream js, const ref string name, ref Receiver<bool> leave, ref Sender<bool> done) {
+    ConsumeOptions options = ConsumeOptions.make();
+    Result<Unit, NatsError> grouped = options.setGroup(name: "main", turn: Turn::Pinned);
+    match (give grouped) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Messages, NatsError> begun = js.consumer(stream: "EXAMPLE_JOBS", name: "worker").messagesWith(options: options);
+    Messages jobs = match (give begun) { case Ok(value: m): give m; case Err(error: e): { return Result::Err(error: give e); } };
+    string pin = "";
+    int32 count = 0;
+    bool leaving = false;
+    while (true) {
+        if (!leaving) {
+            leaving = match (leave.tryRecv()) { case Ok(value: x): true; case Err(error: e): false; };
+            // Asks for no more. What came already is still handed out, and is this worker's to do.
+            if (leaving) { jobs.stop(); }
+        }
+        // While it stands by there is nothing for it, however much there is to do.
+        Result<Optional<Delivery>, NatsError> got = jobs.next(timeout: Optional::Some(value: Duration.fromMillis(ms: 200i64)));
+        Optional<Delivery> came = Optional::None;
+        match (give got) {
+            case Ok(value: x): { came = give x; }
+            case Err(error: e): {
+                bool ended = match (e) { case Ended: true; case _: false; };
+                if (ended) { break; }
+                return Result::Err(error: give e);
+            }
+        };
+        Delivery job = match (give came) { case Some(value: x): give x; case None: { continue; } };
+        string now = job.pinId();
+        if (now != pin) {
+            // Another may have been at work since this one last was: whatever it remembers of the jobs, it reads anew here.
+            println(s: "${name} is the one at work");
+        }
+        pin = give now;
+        // … the work. Whoever was at work before may still be at its last job, so doing one twice must be harmless …
+        Result<Unit, NatsError> acked = job.ack();
+        match (give acked) { case Ok(value: u): { count = count + 1; } case Err(error: e): { return Result::Err(error: give e); } };
+        _ = done.send(item: true);
+    }
+    // The other need not wait until the server misses this one, 2 minutes unless the consumer says otherwise.
+    if (jobs.isPinned()) {
+        Result<Unit, NatsError> freed = js.unpinConsumer(stream: "EXAMPLE_JOBS", name: "worker", group: "main");
+        match (give freed) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    }
+    return Result::Ok(value: count);
+}
+fn void worker(JetStream js, string name, Receiver<bool> leave, Sender<bool> done, Sender<int32> left) {
+    Result<int32, NatsError> r = work(js: js, name: name, leave: leave, done: done);
+    int32 count = match (r) { case Ok(value: n): n; case Err(error: e): { println(s: "${name}: ".concat(other: e.message())); := -1; } };
+    println(s: "${name} leaves after ${count} jobs");
+    _ = left.send(item: count);
+}
+
+// Publish jobs, and wait until each is done.
+fn Result<Unit, NatsError> doFifty(ref JetStream js, ref Receiver<bool> done) {
+    int32 i = 0;
+    while (i < 50) {
+        Result<PubAck, NatsError> kept = js.publishText(subject: "example.jobs", text: "job");
+        match (give kept) { case Ok(value: a): { } case Err(error: e): { return Result::Err(error: give e); } };
+        i = i + 1;
+    }
+    while (i > 0) {
+        bool one = match (done.recvTimeout(timeout: Duration.fromSecs(s: 10i64))) { case Ok(value: x): true; case Err(error: e): false; };
+        if (!one) { return Result::Err(error: NatsError::Value(detail: "${i} of 50 jobs are not done")); }
+        i = i - 1;
+    }
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+    StreamConfig stream = StreamConfig.make(name: "EXAMPLE_JOBS");
+    stream.addSubject(subject: "example.jobs");
+    Result<StreamInfo, NatsError> kept = js.createOrUpdateStream(config: stream);
+    match (give kept) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+    ConsumerConfig config = ConsumerConfig.durable(name: "worker");
+    config.setPriorityGroup(name: "main", policy: PriorityPolicy::PinnedClient);
+    Result<ConsumerInfo, NatsError> consumer = js.createOrUpdateConsumer(stream: "EXAMPLE_JOBS", config: config);
+    match (give consumer) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    Channel<bool> done = Channel.bounded(capacity: 1000);
+    Receiver<bool> each = done.receiver();
+    Channel<int32> left = Channel.bounded(capacity: 2);
+    Receiver<int32> counts = left.receiver();
+    Channel<bool> first = Channel.bounded(capacity: 1);
+    Channel<bool> second = Channel.bounded(capacity: 1);
+    Sender<bool> endFirst = first.sender();
+    Sender<bool> endSecond = second.sender();
+    Isolate a = spawn worker(js: copy js, name: "the first", leave: first.receiver(), done: done.sender(), left: left.sender());
+    Result<Unit, NatsError> did = doFifty(js: js, done: each);
+    Isolate b = spawn worker(js: copy js, name: "the second", leave: second.receiver(), done: done.sender(), left: left.sender());
+    bool ok = match (did) { case Ok(value: u): true; case Err(error: e): false; };
+    if (ok) { did = doFifty(js: js, done: each); }
+    // As at a new version: one leaves, and the other goes on.
+    _ = endFirst.send(item: true);
+    int32 byFirst = match (counts.recv()) { case Some(value: n): n; case None: -1; };
+    ok = match (did) { case Ok(value: u): true; case Err(error: e): false; };
+    if (ok) { did = doFifty(js: js, done: each); }
+    _ = endSecond.send(item: true);
+    int32 bySecond = match (counts.recv()) { case Some(value: n): n; case None: -1; };
+    match (give did) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    if (byFirst != 100 || bySecond != 50) { return Result::Err(error: NatsError::Value(detail: "the first did ${byFirst} and the second ${bySecond}, not 100 and 50")); }
+    return js.deleteStream(name: "EXAMPLE_JOBS");
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

@@ -1,6 +1,6 @@
 import { std::time::Duration, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::Status, nats::Subscription,
          nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::CONSUMER_GONE, nats::wire::STREAM_GONE };
-export { ROOM, Pull, Word, wordOf, unspent };
+export { ROOM, Place, Pull, Word, wordOf, unspent };
 
 // nats::wire — asking a pull consumer for messages. One subscription receives what every request of one reader brings:
 // messages, whose reply subject is where to acknowledge them, and status messages, about the requests themselves.
@@ -19,6 +19,8 @@ type enum Word {
     Later,
     // Nobody serves the consumer: it was deleted, or has no leader now.
     Absent,
+    // The request had the id of a pin that its reader no longer has: another is served, or will be.
+    Unpinned,
     // The request will never be served.
     Fatal(NatsError error);
 }
@@ -33,6 +35,7 @@ fn Optional<Word> wordOf(const ref Message m) {
     if (code == 100) { return Optional::Some(value: Word::Beat); }
     if (code == 404 || code == 408) { return Optional::Some(value: Word::Spent); }
     if (code == 503) { return Optional::Some(value: Word::Absent); }
+    if (code == 423) { return Optional::Some(value: Word::Unpinned); }
     if (code == 409) {
         if (words.contains(substring: "batch completed")) { return Optional::Some(value: Word::Spent); }
         if (words.contains(substring: "message size exceeds")) { return Optional::Some(value: Word::TooLarge); }
@@ -54,6 +57,34 @@ fn Optional<int64> unspent(const ref Message m, const ref string name) {
     return Optional::Some(value: n);
 }
 
+// Which reader this is, where a consumer's readers take turns (a priority group, ADR-42). Each request says it.
+type resource Place implements Sendable, Copyable<This>(bare: give) {
+    string inGroup;
+    // The policy that the consumer must have for it.
+    string by;
+    int64 pending;
+    int64 acks;
+    int64 rank;
+
+    // A reader of a consumer that has no such groups.
+    public ctor none() { this.inGroup = ""; this.by = ""; this.pending = 0i64; this.acks = 0i64; this.rank = 0i64; }
+    public ctor make(string group, string policy, int64 minPending, int64 minAckPending, int64 priority) {
+        this.inGroup = give group; this.by = give policy; this.pending = minPending; this.acks = minAckPending; this.rank = priority;
+    }
+    public ctor copy(ref Place source) { this.inGroup = copy source.inGroup; this.by = copy source.by; this.pending = source.pending; this.acks = source.acks; this.rank = source.rank; }
+
+    public const fn const ref string group() { return this.inGroup; }
+    public const fn const ref string policy() { return this.by; }
+    public const fn bool isNone() { return this.inGroup.length() == 0; }
+    public const fn bool pins() { return this.by == "pinned_client"; }
+    public const fn void write(ref JsonObject o) {
+        o.textIf(name: "group", value: this.inGroup);
+        o.numberIf(name: "min_pending", value: this.pending);
+        o.numberIf(name: "min_ack_pending", value: this.acks);
+        o.numberIf(name: "priority", value: this.rank);
+    }
+}
+
 type resource Pull implements Sendable {
     Api api;
     Client nc;
@@ -62,17 +93,20 @@ type resource Pull implements Sendable {
     string consumer;
     string subject;
     string inbox;
+    Place place;
+    // The server's id for this reader while it is the one that is served; "" when it is not, or not pinned at all.
+    string pin = "";
     // The connection the last request went to, by how often it was made again before; -1 for none.
     int64 epoch = -1i64;
 
-    public ctor Result<Pull, NatsError> open(Api api, string stream, string consumer) {
+    public ctor Result<Pull, NatsError> open(Api api, string stream, string consumer, Place place) {
         Client c = api.client();
         string to = c.newInbox();
         Result<Subscription, NatsError> made = c.subscribe(subject: to);
         Subscription s = match (give made) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         // What comes is what was asked for, so the requests are its limit.
         _ = s.setLimits(messages: ROOM, bytes: ROOM);
-        return Result::Ok(value: Pull.make(api: give api, client: give c, sub: give s, stream: give stream, consumer: give consumer, inbox: give to));
+        return Result::Ok(value: Pull.make(api: give api, client: give c, sub: give s, stream: give stream, consumer: give consumer, inbox: give to, place: give place));
     }
     // Have what is asked from now on brought to a new inbox, and nothing more to the one before. A request outlives the
     // connection it went to when that is made again quickly, or was not written yet: asking twice from one inbox would then
@@ -85,9 +119,9 @@ type resource Pull implements Sendable {
         this.sub = give s; this.inbox = give to;
         return Result::Ok(value: Unit::Unit);
     }
-    ctor make(Api api, Client client, Subscription sub, string stream, string consumer, string inbox) {
+    ctor make(Api api, Client client, Subscription sub, string stream, string consumer, string inbox, Place place) {
         this.subject = api.subject(verb: "CONSUMER.MSG.NEXT.".concat(other: stream).concat(other: ".").concat(other: consumer));
-        this.api = give api; this.nc = give client; this.sub = give sub; this.stream = give stream; this.consumer = give consumer; this.inbox = give inbox;
+        this.api = give api; this.nc = give client; this.sub = give sub; this.stream = give stream; this.consumer = give consumer; this.inbox = give inbox; this.place = give place;
     }
 
     // Ask for messages: up to `messages`, and `bytes` of them unless it is 0. The request lives for `expires`, or with
@@ -100,6 +134,8 @@ type resource Pull implements Sendable {
         o.numberIf(name: "expires", value: expires.asNanos());
         o.numberIf(name: "idle_heartbeat", value: heartbeat.asNanos());
         o.flagIf(name: "no_wait", value: noWait);
+        this.place.write(o: o);
+        o.textIf(name: "id", value: this.pin);
         string body = give o.finish();
         this.epoch = this.nc.stats().reconnects;
         return this.nc.publishWith(subject: this.subject, headers: Headers.empty(), reply: Optional::Some(value: copy this.inbox), data: body.bytes());
@@ -107,6 +143,16 @@ type resource Pull implements Sendable {
 
     // The next message of any kind; None when there is none in time, or when the connection was made again meanwhile.
     public fn Result<Optional<Message>, NatsError> take(Duration timeout) { return this.sub.step(timeout: timeout); }
+
+    // A pinned reader is told its id with each message, and has it no more once a request with it was refused.
+    public fn void learnPin(const ref Message m) {
+        if (!this.place.pins()) { return; }
+        Optional<string> h = m.headers().last(name: "Nats-Pin-Id");
+        match (give h) { case Some(value: id): { this.pin = give id; } case None: { } };
+    }
+    public fn void dropPin() { this.pin = ""; }
+    public const fn bool hasPin() { return this.pin.length() > 0; }
+
     // How many messages wait to be taken.
     public fn int64 held() { return this.sub.pending(); }
 
@@ -127,11 +173,20 @@ type resource Pull implements Sendable {
         };
     }
 
+    // How long a pin lasts without a request, as the consumer has it now; None when it does not say.
+    public fn Optional<Duration> pinLife(Duration limit) {
+        Result<Fields, NatsError> asked = this.asked(limit: limit);
+        Duration life = match (give asked) { case Ok(value: f): f.inner(name: "config").duration(name: "priority_timeout"); case Err(error: e): Duration.zero(); };
+        if (life.asNanos() <= 0i64) { return Optional::None; }
+        return Optional::Some(value: life);
+    }
+
     // `Ok` when the consumer answers for itself.
     public fn Result<Unit, NatsError> known(Duration limit) {
-        Result<Fields, NatsError> asked = this.api.callWithin(verb: "CONSUMER.INFO.".concat(other: this.stream).concat(other: ".").concat(other: this.consumer), body: "", limit: limit);
+        Result<Fields, NatsError> asked = this.asked(limit: limit);
         return match (give asked) { case Ok(value: f): Result::Ok(value: Unit::Unit); case Err(error: e): Result::Err(error: give e); };
     }
+    fn Result<Fields, NatsError> asked(Duration limit) { return this.api.callWithin(verb: "CONSUMER.INFO.".concat(other: this.stream).concat(other: ".").concat(other: this.consumer), body: "", limit: limit); }
 
     // Take no more. What was received can still be taken, and then the end.
     public fn void stop() { this.sub.unsubscribe(); }

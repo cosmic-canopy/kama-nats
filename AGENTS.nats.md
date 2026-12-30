@@ -18,7 +18,7 @@ kind of package; read how they did it, and do not depend on them.
 | `src/*.kama` | the public core: `Connection`, `Client`, `Subscription`, `Answers`, `Message`, `Config`, `NatsError` |
 | `src/wire/` (internal) | `core.kama` is the state everyone shares, behind one lock; `driver.kama`, the isolate that owns the socket; `opener.kama`, one connect; `reader.kama`, the protocol parser; `api.kama` and `pull.kama`, JetStream's requests; `renewals.kama`, whether the connection is still the one that was asked over |
 | `src/secure/` (internal) | TLS over any `Transport` |
-| `src/jetstream/`, `src/kv/`, `src/object/`, `src/service/`, `src/nkeys/` | public modules of their own. `src/jetstream/direct.kama` reads stored messages in pages, and `atomic.kama` sends batches that are kept whole; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama`. `board.kama` there is a service's state, and the isolate that answers `$SRV` |
+| `src/jetstream/`, `src/kv/`, `src/object/`, `src/service/`, `src/nkeys/` | public modules of their own. `src/jetstream/direct.kama` reads stored messages in pages, `atomic.kama` sends batches that are kept whole, and `turn.kama` says how readers take turns; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama`. `board.kama` there is a service's state, and the isolate that answers `$SRV` |
 
 ## Rules of this code
 
@@ -43,7 +43,7 @@ tools/test-integration.sh [group…]       # live; --server V and --mode debug|r
 tools/check-readme.sh; tools/check-examples.sh
 ```
 
-- The whole live matrix is 120 runs, and takes about 140 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
+- The whole live matrix is 136 runs, and takes about 140 s with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
 - CI runs the README's programs and the examples on every server, and the two scripts take 2.15.4 unless told: after a change to either,
   run them with `--server 2.11.17` too. What needs a newer server asks first whether it can.

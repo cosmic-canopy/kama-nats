@@ -156,7 +156,7 @@ type resource OrderedMessages implements Sendable {
         int64 batch = info.config().maxBatch();
         if (batch <= 0i64 || batch > this.ahead) { batch = this.ahead; }
         _ = options.setMaxMessages(count: batch);
-        Result<Messages, NatsError> read = reader.messagesWith(options: give options);
+        Result<Messages, NatsError> read = reader.messagesWith(options: options);
         match (give read) { case Ok(value: m): { m.doubt(); this.reading = Optional::Some(value: give m); } case Err(error: e): { return Result::Err(error: give e); } };
         return Result::Ok(value: Unit::Unit);
     }

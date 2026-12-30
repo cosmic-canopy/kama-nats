@@ -1,5 +1,5 @@
-import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::wire::Fields };
-export { ConsumerConfig, Deliver, AckPolicy, Replay, ConsumerInfo };
+import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::NatsError, nats::wire::Fields, nats::wire::Place };
+export { ConsumerConfig, Deliver, AckPolicy, Replay, PriorityPolicy, ConsumerInfo };
 
 // Where in its stream a consumer starts.
 type enum Deliver implements Sendable {
@@ -25,6 +25,17 @@ type enum AckPolicy implements Sendable {
 
 // How fast what was kept comes: as fast as it is asked for, or as fast as it was published.
 type enum Replay implements Sendable { Instant, Original }
+
+// How the readers of a consumer with a priority group take turns. What each of them says of itself is `Turn`.
+type enum PriorityPolicy implements Sendable {
+    // Some are served only when there is enough to do.
+    Overflow,
+    // One is served, and the others stand by until it is gone. It is no lock: whoever was served may still be at work on what it has
+    // when the next one is.
+    PinnedClient,
+    // Some are served before others. From nats-server 2.12.
+    Prioritized
+}
 
 // A consumer is a server's record of how far one application has read a stream. Pull consumers: this client asks for
 // messages, and as many isolates and processes as like may ask one consumer, which gives each message to one of them.
@@ -103,6 +114,19 @@ type resource ConsumerConfig implements Sendable, Copyable<This>(bare: give) {
     public fn void setHeadersOnly(bool on) { this.f.setFlag(name: "headers_only", value: on); }
     // Give nothing before this time. From nats-server 2.11.
     public fn void setPauseUntil(Timestamp time) { this.f.setTime(name: "pause_until", value: time); }
+    // Have its readers take turns, as one group of this name: 1 to 16 letters, digits and - _ / =. Everyone who reads it must then say
+    // the name (`ConsumeOptions.setGroup`, `FetchOptions.setGroup`). From nats-server 2.11.
+    public fn void setPriorityGroup(string name, PriorityPolicy policy) {
+        DynamicArray<string> one = DynamicArray.empty();
+        one.add(item: give name);
+        this.f.setTexts(name: "priority_groups", values: one);
+        string s = match (policy) { case Overflow: "overflow"; case PinnedClient: "pinned_client"; case Prioritized: "prioritized"; };
+        this.f.setText(name: "priority_policy", value: s);
+    }
+    // For PriorityPolicy::PinnedClient: how long the one that is served may go without asking for more before another is. A reader asks
+    // each time a third of this has passed, but only inside `Messages.next`: give it well over twice what handling one message takes,
+    // and 3 s at least. The server's own is 2 minutes, which is also how long the others wait after one that died.
+    public fn void setPinTimeout(Duration time) { this.f.setDuration(name: "priority_timeout", value: time); }
     public fn void setMetadata(string name, string value) {
         Fields m = this.f.inner(name: "metadata");
         m.setText(name: give name, value: value);
@@ -132,6 +156,31 @@ type resource ConsumerConfig implements Sendable, Copyable<This>(bare: give) {
         if (one.length() > 0) { all.add(item: copy one); }
         return give all;
     }
+    // Its priority group, "" when it has none, and how the readers in it take turns.
+    public const fn string priorityGroup() {
+        DynamicArray<string> all = this.f.texts(name: "priority_groups");
+        if (all.length() == 0) { return ""; }
+        return copy all[0];
+    }
+    public const fn Optional<PriorityPolicy> priorityPolicy() {
+        string s = this.f.text(name: "priority_policy");
+        if (s == "overflow") { return Optional::Some(value: PriorityPolicy::Overflow); }
+        if (s == "pinned_client") { return Optional::Some(value: PriorityPolicy::PinnedClient); }
+        if (s == "prioritized") { return Optional::Some(value: PriorityPolicy::Prioritized); }
+        return Optional::None;
+    }
+    public const fn Duration pinTimeout() { return this.f.duration(name: "priority_timeout"); }
+    // Why a reader at this place could not read it, or not as it means to.
+    const fn Optional<NatsError> refusal(const ref Place place) {
+        bool there = false;
+        foreach (string g in this.f.texts(name: "priority_groups")) { if (g == place.group()) { there = true; } }
+        string policy = this.f.text(name: "priority_policy");
+        if (there && policy == place.policy()) { return Optional::None; }
+        string has = "has no priority group";
+        if (this.priorityGroup().length() > 0) { has = "has the priority group \"".concat(other: this.priorityGroup()).concat(other: "\" with the policy ").concat(other: policy); }
+        return Optional::Some(value: NatsError::Usage(detail: "the consumer \"".concat(other: this.name()).concat(other: "\" ").concat(other: has).concat(other: ", and cannot be read as ").concat(other: place.policy()).concat(other: " in \"").concat(other: place.group()).concat(other: "\"")));
+    }
+    friend Consumer::messagesWith[refusal];
     // Whether it is a push consumer, which this client does not read.
     public const fn bool isPush() { return this.f.text(name: "deliver_subject").length() > 0; }
     public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
@@ -160,6 +209,17 @@ type resource ConsumerInfo implements Sendable, Copyable<This>(bare: give) {
     public const fn string leader() { return this.f.inner(name: "cluster").text(name: "leader"); }
     public const fn bool isPaused() { return this.f.flag(name: "paused"); }
     public const fn Duration pauseRemaining() { return this.f.duration(name: "pause_remaining"); }
+    // The pinned reader's id, which is in each of its messages (`Delivery.pinId`), and since when it is served; "" and None when nobody is.
+    public const fn string pinnedId() {
+        DynamicArray<Fields> all = this.f.inners(name: "priority_groups");
+        if (all.length() == 0) { return ""; }
+        return all[0].text(name: "pinned_client_id");
+    }
+    public const fn Optional<Timestamp> pinnedSince() {
+        DynamicArray<Fields> all = this.f.inners(name: "priority_groups");
+        if (all.length() == 0) { return Optional::None; }
+        return all[0].time(name: "pinned_ts");
+    }
     // The whole report, as the server's JSON.
     public const fn string json() { return this.f.json(); }
 }

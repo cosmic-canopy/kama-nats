@@ -249,6 +249,23 @@ fn uint8 main() {
   `setAllowAtomicPublish(on: true)`, and no more than 1,000 messages.
 - **Reading.** `messages()` goes on for ever: it asks for more as you read, notices a silent server when two
   heartbeats are missed (30 s; `ConsumeOptions.setExpires` makes it less), and asks again after a reconnect. `fetch(count:, wait:)` gets one batch, and `next(timeout:)` one message.
+- **Taking turns.** Readers of one consumer can have a priority group (`ConsumerConfig.setPriorityGroup`, nats-server 2.11), and then each says
+  how it takes its turn, with `ConsumeOptions.setGroup` for `messagesWith` and `FetchOptions.setGroup` for `fetchWith`:
+  - `Turn::Pinned`: one reader is served, and the others stand by until it is gone. Only with `messagesWith`.
+  - `Turn::Overflow(minPending:, minAckPending:)`: served only when there is enough to do, as for a second region that helps out.
+  - `Turn::Prioritized(priority:)`: the lowest number is served first (nats-server 2.12).
+- **One reader and its standby.** `messages.isPinned()` says whether this reader is the one that is served, as far as it knows. [An
+  example](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/standby_worker/src/main.kama) has all of what follows.
+  - **It is no lock.** A reader may still be at work on what it has when the next one is served, so handling a message twice must be harmless.
+  - A pin lasts for `ConsumerConfig.setPinTimeout` after the last request, 2 minutes unless set, and so long do the others wait after a
+    reader that died. The client asks in time, but only inside `next`: a message that takes longer than about half of it may lose the pin.
+  - **A reader that ends hands over**: `stop()`, deal with what still comes, and then `js.unpinConsumer(…)` if `isPinned()`. nats-server 2.11 gives
+    what waits already to the next one only when that asks anew, up to 30 s later.
+  - A reader that remembers something between messages compares their `pinId()`: when it changes, another may have been at work in
+    between.
+  - If a new reader has nothing though messages wait, the server may have pinned one that is gone: a request outlives its reader by up
+    to 30 s (`ConsumeOptions.setExpires`). `unpinConsumer` ends that, too.
+  - The login needs `$JS.API.CONSUMER.INFO.<stream>.<consumer>` to read this way, and `$JS.API.CONSUMER.UNPIN.<stream>.<consumer>` to hand over.
 - **Acknowledging.** `ack`, or `ackSync` to know that the server has it; `nak` or `nakAfter` to have it again; `term` never
   to; `inProgress` for more time. A message left alone comes again after the consumer's ack wait (30 s), so **handling one
   twice must be harmless**.
@@ -470,6 +487,7 @@ Each is a project of its own that reads `NATS_URL` and checks its own result. `t
 | [request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) | a service and its client; a hundred requests at once |
 | [queue_workers](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
 | [jetstream_worker](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
+| [standby_worker](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/standby_worker/src/main.kama) | one worker at work and one that stands by, and the change from one to the other |
 | [key_value](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/key_value/src/main.kama) | settings that are watched, read and changed together, and a counter many can change |
 | [object_store](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |
 | [service](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/service/src/main.kama) | a service with two endpoints, five readers and an error; found, and its statistics read |

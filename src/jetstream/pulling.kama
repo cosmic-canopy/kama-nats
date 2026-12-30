@@ -1,6 +1,6 @@
-import { std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Message, nats::wire::Pull, nats::wire::Word, nats::wire::wordOf,
-         nats::wire::unspent, nats::wire::Deadline, Delivery };
-export { Batch, Messages, ConsumeOptions, shorter };
+import { std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, nats::NatsError, nats::Client, nats::Message, nats::wire::Pull, nats::wire::Place, nats::wire::Word, nats::wire::wordOf,
+         nats::wire::unspent, nats::wire::Deadline, Delivery, Turn, placeOf, pinned };
+export { Batch, Messages, FetchOptions, ConsumeOptions, shorter };
 
 // nats::jetstream — reading a pull consumer: a number of messages (Batch), or all there will be (Messages).
 
@@ -13,6 +13,8 @@ comptime int64 GRACE_MS = 1000i64;
 // A request for what there is now is answered at once, but for one case: a consumer with too much unacknowledged says
 // nothing. After this long without a word, it is asked whether it is there.
 comptime int64 QUIET_MS = 1000i64;
+// A pinned reader asks again each time a third of its pin's time has passed, but no more often than this.
+comptime int64 SOONEST_MS = 1000i64;
 
 fn Duration shorter(Duration a, Duration b) { if (a.asNanos() < b.asNanos()) { return a; } return b; }
 fn Duration twiceOf(Duration d) { return Duration.fromNanos(n: d.asNanos() * 2i64); }
@@ -124,6 +126,8 @@ type resource Batch implements Sendable {
                     again = true;
                 }
                 case Fatal(error: e): { return this.fail(why: give e); }
+                // It never has an id to lose.
+                case Unpinned: { return this.fail(why: NatsError::Protocol(detail: "a request without a pin was refused for its pin")); }
             };
             if (again) {
                 sleep(d: shorter(a: this.until.remaining(), b: Duration.fromMillis(ms: PAUSE_MS)));
@@ -165,16 +169,54 @@ type resource Batch implements Sendable {
     fn Result<Optional<Delivery>, NatsError> fail(NatsError why) { this.over = true; this.pull.stop(); return Result::Err(error: give why); }
 }
 
+// What `Consumer.fetchWith` asks for.
+type resource FetchOptions implements Sendable, Copyable<This>(bare: give) {
+    int64 messages;
+    int64 bytes = 0i64;
+    Duration wait;
+    bool now = false;
+    Place at;
+
+    // Up to `messages`, waiting `wait` in all for them.
+    public ctor make(int64 messages, Duration wait) { this.messages = messages; this.wait = wait; this.at = Place.none(); }
+    public ctor copy(ref FetchOptions source) { this.messages = source.messages; this.bytes = source.bytes; this.wait = source.wait; this.now = source.now; this.at = copy source.at; }
+
+    // No more than this many bytes either, each message counted with its subjects and headers.
+    public fn Result<Unit, NatsError> setMaxBytes(int64 count) {
+        if (count < 1i64) { return Result::Err(error: NatsError::Usage(detail: "at least one byte must be asked for")); }
+        this.bytes = count;
+        return Result::Ok(value: Unit::Unit);
+    }
+    // Only messages that are there now; `wait` is then how long the server's answer may take.
+    public fn void setNoWait(bool on) { this.now = on; }
+    // The consumer's priority group, and how this reader takes its turn. Not `Turn::Pinned`: a pin lasts only while its reader goes on
+    // asking, which `Consumer.messages` sees to, and fetches one by one would not.
+    public fn Result<Unit, NatsError> setGroup(string name, Turn turn) {
+        if (pinned(turn: turn)) { return Result::Err(error: NatsError::Usage(detail: "a pinned reader reads with Consumer.messagesWith, and not in batches")); }
+        Result<Place, NatsError> place = placeOf(group: name, turn: turn);
+        match (give place) { case Ok(value: p): { this.at = give p; } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Unit::Unit);
+    }
+    const fn int64 mostMessages() { return this.messages; }
+    const fn int64 mostBytes() { return this.bytes; }
+    const fn Duration time() { return this.wait; }
+    const fn bool onlyNow() { return this.now; }
+    const fn const ref Place place() { return this.at; }
+    friend Consumer::fetchWith[mostMessages, mostBytes, time, onlyNow, place];
+}
+
 // How `Consumer.messages` keeps itself supplied. What it asks for ahead waits in this process, and its ack wait runs
 // meanwhile: with slow work, ask for less.
-type value ConsumeOptions implements Sendable {
+type resource ConsumeOptions implements Sendable, Copyable<This>(bare: give) {
     int64 messages = 500i64;
     int64 bytes = 0i64;
     Duration life;
     Duration beat;
+    Place at;
 
     // Up to 500 messages ahead, asked for in requests of 30 s with a heartbeat every 15.
-    public ctor make() { this.life = Duration.fromSecs(s: 30i64); this.beat = Duration.fromSecs(s: 15i64); }
+    public ctor make() { this.life = Duration.fromSecs(s: 30i64); this.beat = Duration.fromSecs(s: 15i64); this.at = Place.none(); }
+    public ctor copy(ref ConsumeOptions source) { this.messages = source.messages; this.bytes = source.bytes; this.life = source.life; this.beat = source.beat; this.at = copy source.at; }
 
     // The most messages to have on hand or on their way. More are asked for when half are left. 1 has the next message sent
     // once this one has been taken.
@@ -197,15 +239,28 @@ type value ConsumeOptions implements Sendable {
         this.life = life; this.beat = heartbeat;
         return Result::Ok(value: Unit::Unit);
     }
+    // The consumer's priority group, and how this reader takes its turn. A pinned reader's requests live no longer than a third of the
+    // consumer's `setPinTimeout`, whatever `setExpires` says.
+    public fn Result<Unit, NatsError> setGroup(string name, Turn turn) {
+        Result<Place, NatsError> place = placeOf(group: name, turn: turn);
+        match (give place) { case Ok(value: p): { this.at = give p; } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: Unit::Unit);
+    }
     const fn int64 mostMessages() { return this.messages; }
     const fn int64 mostBytes() { return this.bytes; }
     const fn Duration expires() { return this.life; }
     const fn Duration heartbeat() { return this.beat; }
+    const fn const ref Place place() { return this.at; }
     friend Messages::make[mostMessages, mostBytes, expires, heartbeat];
+    friend Consumer::messagesWith[place];
 }
 
 // Every message of a consumer, as long as it is read (`Consumer.messages`). It asks for more as they are taken, goes on
 // after the connection was lost, and asks again when the server falls silent. It ends when the consumer is deleted.
+//
+// Where readers take turns (`ConsumeOptions.setGroup`), it waits for its own without an error, and again after it was over. A pinned
+// reader keeps its pin while `next` is called: one message that takes longer than about half the consumer's `setPinTimeout` may
+// lose it, and somebody else is served while this one is still at work.
 type resource Messages implements Sendable {
     Pull pull;
     Client nc;
@@ -225,11 +280,25 @@ type resource Messages implements Sendable {
     bool brittle = false;
     // The consumer's number of the last message taken.
     uint64 seen = 0ui64;
+    // Of a pinned reader: what it was told a request may live, how long the pin lasts without one, and how soon to ask for its sake.
+    Duration longest;
+    Duration slowest;
+    Duration pin;
+    Duration third;
+    // When the last request went out. The server counts from when it has it, which is later.
+    Instant askedAt;
+    // Whether the pin may have run out before that. Then a message that comes after those on hand proves that it did not.
+    bool doubtful = false;
+    int64 older = 0i64;
+    // The pin was lost, so its time may be another now.
+    bool strayed = false;
 
-    ctor make(Pull pull, Client client, ConsumeOptions options) {
+    ctor make(Pull pull, Client client, const ref ConsumeOptions options, Duration pin) {
         this.pull = give pull; this.nc = give client;
         this.most = options.mostMessages(); this.mostBytes = options.mostBytes(); this.life = options.expires(); this.beat = options.heartbeat();
         this.silence = Deadline.none(); this.pause = Deadline.none();
+        this.longest = this.life; this.slowest = this.beat; this.pin = Duration.zero(); this.third = Duration.zero(); this.askedAt = monotonicNow();
+        if (pin.asNanos() > 0i64) { this.pace(pin: pin); }
         this.listen();
     }
     friend Consumer::messagesWith[make, top];
@@ -250,6 +319,12 @@ type resource Messages implements Sendable {
             if (this.orphaned() && this.pull.isUp() && this.pull.held() == 0i64) { return Result::Err(error: NatsError::Disconnected); }
             Result<Unit, NatsError> asked = this.top();
             match (give asked) { case Ok(value: u): { } case Err(error: e): { return this.fail(why: give e); } };
+            if (this.strayed && !this.stopped && !until.hasPassed()) {
+                this.strayed = false;
+                Duration limit = Duration.fromMillis(ms: GRACE_MS);
+                if (until.isBounded()) { limit = shorter(a: limit, b: until.remaining()); }
+                match (this.pull.pinLife(limit: limit)) { case Some(value: d): { this.pace(pin: d); } case None: { } };
+            }
             Duration wait = this.silence.remaining();
             if (this.pause.isBounded()) { wait = this.pause.remaining(); }
             if (until.isBounded()) { wait = shorter(a: wait, b: until.remaining()); }
@@ -273,9 +348,13 @@ type resource Messages implements Sendable {
             }
             Message m = match (give came) { case Some(value: x): give x; case None: { continue; } };
             this.listen();
+            bool recent = this.older <= 0i64;
+            if (!recent) { this.older = this.older - 1i64; }
             Optional<Word> word = wordOf(m: m);
             bool stored = match (word) { case Some(value: w): false; case None: true; };
             if (stored) {
+                this.pull.learnPin(m: m);
+                if (recent) { this.doubtful = false; }
                 this.spend(messages: 1i64, bytes: cast<int64>(m.size()));
                 this.absences = 0;
                 this.whole = false;
@@ -308,13 +387,25 @@ type resource Messages implements Sendable {
                     match (give gone) { case Some(value: e): { return this.fail(why: give e); } case None: { } };
                     this.rest(times: this.absences);
                 }
+                case Unpinned: {
+                    // Every open request that had the id gets this, and they were asked before the next one is: so after the first,
+                    // which ends the id, the others say nothing new.
+                    if (this.pull.hasPin()) { this.pull.dropPin(); this.forget(); this.strayed = true; this.doubtful = false; this.older = 0i64; }
+                }
                 case Fatal(error: e): { return this.fail(why: give e); }
             };
         }
     }
 
+    // Whether this reader is the one that is served, of those that take turns as `Turn::Pinned`: as far as it knows. The server says that a
+    // pin is over only when there is a message for somebody else, so this goes by the time as well, and is false while the connection is
+    // down. It does not show a pin that was lost and had again within one `next`: `Delivery.pinId` does.
+    public fn bool isPinned() {
+        return this.pull.hasPin() && !this.doubtful && !this.quietFor(span: this.pin) && this.pull.isUp() && !this.pull.lost();
+    }
+
     // Ask for no more. What came already is still handed out, then `Ended`; what is not taken is delivered again after its
-    // ack wait.
+    // ack wait. A pinned reader keeps the others waiting until its pin runs out, or `JetStream.unpinConsumer` ends it.
     public fn void stop() { this.stopped = true; this.pull.stop(); }
 
     // Ask for more when half of it is spent.
@@ -323,19 +414,23 @@ type resource Messages implements Sendable {
         if (this.pause.isBounded()) { if (!this.pause.hasPassed()) { return Result::Ok(value: Unit::Unit); } this.pause = Deadline.none(); }
         bool low = this.due <= this.most / 2i64;
         if (this.mostBytes > 0i64 && this.dueBytes <= this.mostBytes / 2i64) { low = true; }
-        if (!low) { return Result::Ok(value: Unit::Unit); }
+        // A pin lasts only while its reader asks, however much there is on hand.
+        bool late = this.pull.hasPin() && this.quietFor(span: this.third);
+        if (!low && !late) { return Result::Ok(value: Unit::Unit); }
         // While the connection is down there is nobody to ask; making it again ends the wait for a message. Whatever a
         // request on the lost one had not brought, it will not.
         if (!this.pull.isUp() || this.orphaned()) { return Result::Ok(value: Unit::Unit); }
+        if (this.pull.hasPin() && (this.pull.lost() || this.quietFor(span: this.pin))) { this.doubtful = true; this.older = this.pull.held(); }
         if (this.pull.lost()) { this.forget(); this.due = this.pull.held(); }
         int64 messages = this.most - this.due;
-        if (messages < 1i64) { return Result::Ok(value: Unit::Unit); }
+        if (messages < 1i64) { if (!late) { return Result::Ok(value: Unit::Unit); } messages = 1i64; }
         int64 bytes = 0i64;
         if (this.mostBytes > 0i64) { bytes = this.mostBytes - this.dueBytes; if (bytes < 1i64) { bytes = 1i64; } this.whole = this.dueBytes == 0i64; }
+        Instant now = monotonicNow();
         Result<Unit, NatsError> sent = this.pull.ask(messages: messages, bytes: bytes, expires: this.life, heartbeat: this.beat, noWait: false);
         this.listen();
         match (give sent) {
-            case Ok(value: u): { this.due = this.due + messages; this.dueBytes = this.dueBytes + bytes; }
+            case Ok(value: u): { this.askedAt = now; this.due = this.due + messages; this.dueBytes = this.dueBytes + bytes; }
             case Err(error: e): {
                 // Too much of what this connection publishes waits to go out: ask a little later.
                 bool full = match (e) { case PendingFull: true; case _: false; };
@@ -347,6 +442,16 @@ type resource Messages implements Sendable {
     }
     fn bool orphaned() { return this.brittle && this.pull.wasAsked() && this.pull.lost(); }
     fn void listen() { this.silence = Deadline.after(span: twiceOf(d: this.beat)); }
+    // Whether no request has gone out for this long.
+    fn bool quietFor(Duration span) { return this.askedAt.elapsed().asNanos() >= span.asNanos(); }
+    // Ask often enough for a pin that lasts this long.
+    fn void pace(Duration pin) {
+        this.pin = pin;
+        this.third = Duration.fromNanos(n: pin.asNanos() / 3i64);
+        if (this.third.asNanos() < SOONEST_MS * 1000000i64) { this.third = Duration.fromMillis(ms: SOONEST_MS); }
+        this.life = shorter(a: this.longest, b: this.third);
+        this.beat = shorter(a: this.slowest, b: Duration.fromNanos(n: this.life.asNanos() / 2i64));
+    }
     fn void forget() { this.due = 0i64; this.dueBytes = 0i64; }
     fn void spend(int64 messages, int64 bytes) {
         this.due = this.due - messages; this.dueBytes = this.dueBytes - bytes;

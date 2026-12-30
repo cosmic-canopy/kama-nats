@@ -1,7 +1,7 @@
 import { std::collections::DynamicArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Locked, std::concurrent::Waker, std::concurrent::Isolate, std::io::IoError,
          std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::Watch, nats::wire::Core,
-         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::Batch, nats::jetstream::Messages,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::FetchOptions, nats::jetstream::Turn, nats::jetstream::Batch, nats::jetstream::Messages,
          nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::Deliver, nats::jetstream::StoredMessage,
          nats::kv::Bucket, nats::kv::Entry, nats::kv::Watcher, nats::kv::Change, check, same, textOf };
 export { pullTests, fakeClient };
@@ -37,7 +37,19 @@ type enum Scene implements Sendable {
     // The next consumer is given to a server that is gone, so nobody answers; the one after is not.
     Misplaced,
     // A bucket's watch again, and then nothing is left to give.
-    Emptied
+    Emptied,
+    // A pinned reader has two requests open when its pin goes to another, and is told for each.
+    Twins,
+    // It loses the pin right after its first message, before it could ask with it.
+    Early,
+    // The consumer has a new leader, which knows nothing of the pin.
+    Moved,
+    // It has a hundred messages on hand, and takes its time.
+    Laden,
+    // Two come, and the third only when it asks again.
+    Lapsed,
+    // The pin's time is made shorter while it reads.
+    Shortened
 }
 
 type resource Fake implements Sendable {
@@ -49,6 +61,7 @@ type resource Fake implements Sendable {
     int64 oldSid = 0i64;
     int32 creates = 0;
     int32 pulls = 0;
+    int32 reports = 0;
     string consumer = "";
     string inbox = "";
     bool over = false;
@@ -73,6 +86,21 @@ type resource Fake implements Sendable {
     // Message `seq` of the stream, the consumer's `dseq`, with `pending` to come.
     fn void stored(int64 sid, string subject, uint64 seq, uint64 dseq, int64 pending, isize size) {
         this.hand(sid: sid, subject: give subject, reply: "$JS.ACK.S.${this.consumer}.1.${seq}.${dseq}.1700000000000000000.${pending}", code: 0, words: "", header: "", value: "", size: size);
+    }
+    // The same to the pinned reader, with its id.
+    fn void pinned(uint64 seq, string pin) {
+        // Its publisher forwarded it with the id that it had elsewhere.
+        Headers h = Headers.empty();
+        _ = h.add(name: "Nats-Pin-Id", value: "elsewhere"); _ = h.add(name: "Nats-Pin-Id", value: give pin);
+        borrow this.core.lock().value() as c { c.deliver(sid: this.pullSid, message: Message.make(subject: "s", reply: "$JS.ACK.S.c.1.${seq}.${seq}.1700000000000000000.0", headers: give h, status: StatusLine.none(), data: DynamicArray.empty(), wireSize: 5)); }
+    }
+    // What a consumer that pins says of itself: how long a pin lasts.
+    fn string report() {
+        this.reports = this.reports + 1;
+        int32 secs = match (this.scene) { case Twins: 120; case Early: 120; case Moved: 120; case Laden: 3; case Lapsed: 1; case Shortened: 30; case _: 0; };
+        if (this.scene == Scene::Shortened && this.reports > 1) { secs = 1; }
+        if (secs == 0) { return "{\"name\":\"c\"}"; }
+        return "{\"name\":\"c\",\"config\":{\"name\":\"c\",\"priority_groups\":[\"g\"],\"priority_policy\":\"pinned_client\",\"priority_timeout\":${secs}000000000}}";
     }
     fn void status(int32 code, string words, string header, string value) {
         this.hand(sid: this.pullSid, subject: copy this.inbox, reply: "", code: code, words: give words, header: give header, value: give value, size: 0);
@@ -142,7 +170,7 @@ type resource Fake implements Sendable {
             this.json(to: give reply, body: "{\"name\":\"${this.consumer}\",\"config\":{\"name\":\"x\"${limits}},\"num_pending\":${pending},\"delivered\":{\"consumer_seq\":0,\"stream_seq\":0}}");
             return;
         }
-        if (subject.startsWith(prefix: "$JS.API.CONSUMER.INFO.")) { this.json(to: give reply, body: "{\"name\":\"c\"}"); return; }
+        if (subject.startsWith(prefix: "$JS.API.CONSUMER.INFO.")) { string said = this.report(); this.json(to: give reply, body: give said); return; }
         if (subject.startsWith(prefix: "$JS.API.STREAM.INFO.")) { this.json(to: give reply, body: "{\"config\":{\"name\":\"KV_b\",\"max_msgs_per_subject\":5,\"allow_direct\":true}}"); return; }
         if (!subject.startsWith(prefix: "$JS.API.CONSUMER.MSG.NEXT.")) { return; }
         this.pulls = this.pulls + 1;
@@ -190,6 +218,29 @@ type resource Fake implements Sendable {
                 while (s <= 15ui64) { this.stored(sid: this.pullSid, subject: "$KV.b.k2", seq: s, dseq: s - 10ui64, pending: 15i64 - cast<int64>(s), size: 1); s = s + 1ui64; }
             }
             case Emptied: { if (n == 1) { this.stored(sid: this.pullSid, subject: "$KV.b.k1", seq: 10ui64, dseq: 1ui64, pending: 1i64, size: 1); this.stored(sid: this.pullSid, subject: "$KV.b.k2", seq: 16ui64, dseq: 3ui64, pending: 0i64, size: 1); } }
+            case Twins: {
+                if (n == 1) { this.pinned(seq: 1ui64, pin: "A"); }
+                if (n == 2) { this.status(code: 423, words: "Nats-Wrong-Pin-Id", header: "", value: ""); this.status(code: 423, words: "Nats-Wrong-Pin-Id", header: "", value: ""); }
+                if (n == 3) { sleep(d: Duration.fromMillis(ms: 50i64)); this.pinned(seq: 2ui64, pin: "B"); }
+            }
+            case Early: {
+                if (n == 1) { this.pinned(seq: 1ui64, pin: "A"); this.status(code: 423, words: "Nats-Wrong-Pin-Id", header: "Nats-Pending-Messages", value: "9"); }
+                if (n == 2) { this.pinned(seq: 2ui64, pin: "B"); }
+            }
+            case Moved: {
+                if (n == 1) { this.pinned(seq: 1ui64, pin: "A"); this.status(code: 409, words: "Leadership Change", header: "", value: ""); }
+                if (n == 2) { this.status(code: 423, words: "Nats-Pin-Id mismatch", header: "", value: ""); }
+                if (n == 3) { this.pinned(seq: 2ui64, pin: "B"); }
+            }
+            case Laden: { if (n == 1) { uint64 s = 1ui64; while (s <= 100ui64) { this.pinned(seq: s, pin: "A"); s = s + 1ui64; } } }
+            case Lapsed: {
+                if (n == 1) { this.pinned(seq: 1ui64, pin: "A"); this.pinned(seq: 2ui64, pin: "A"); }
+                if (n == 2) { this.pinned(seq: 3ui64, pin: "A"); }
+            }
+            case Shortened: {
+                if (n == 1) { this.pinned(seq: 1ui64, pin: "A"); this.status(code: 423, words: "Nats-Wrong-Pin-Id", header: "", value: ""); }
+                if (n == 2) { sleep(d: Duration.fromMillis(ms: 100i64)); this.pinned(seq: 2ui64, pin: "B"); }
+            }
             case _: { }
         };
     }
@@ -237,6 +288,7 @@ fn int32 pullTests() {
     failed = failed + batches(running: running);
     failed = failed + watches(running: running);
     failed = failed + answers(running: running);
+    failed = failed + turns(running: running);
     return failed;
 }
 
@@ -405,5 +457,133 @@ fn int32 answers(ref DynamicArray<Isolate> running) {
     sc.setMetadata(name: "a\"b", value: "v\\");
     failed = failed + same(got: sc.field(name: "metadata"), want: "{\"a\\\"b\":\"v\\\\\"}", what: "a name that has to be escaped");
     _ = c.publishText(subject: "stop", text: "");
+    return failed;
+}
+
+// ---- Readers that take turns ----
+
+fn Messages pinnedReader(ref Client client, int64 most) {
+    ConsumeOptions o = ConsumeOptions.make();
+    _ = o.setMaxMessages(count: most);
+    _ = o.setGroup(name: "g", turn: Turn::Pinned);
+    return must::<Messages>(r: JetStream.of(client: copy client).consumer(stream: "S", name: "c").messagesWith(options: o));
+}
+// The requests for messages among what was noted: how many messages each asked for, and with which id.
+fn string requests(const ref DynamicArray<string> all) {
+    string s = "";
+    foreach (const ref string line in all) {
+        if (!line.startsWith(prefix: "NEXT ")) { continue; }
+        string id = between(text: line, from: "\"id\":\"", to: "\"");
+        s = s.concat(other: between(text: line, from: "\"batch\":", to: ",")).concat(other: id).concat(other: " ");
+    }
+    return give s;
+}
+fn string between(const ref string text, const ref string from, const ref string to) {
+    Optional<isize> at = text.find(substring: from);
+    isize start = match (at) { case Some(value: i): i + from.length(); case None: -1; };
+    if (start < 0) { return ""; }
+    Optional<isize> end = text.findFrom(substring: to, start: start);
+    return match (end) { case Some(value: i): text.substring(start: start, end: i); case None: ""; };
+}
+fn string refusedAs(Result<Unit, NatsError> r) { return match (r) { case Ok(value: u): "taken"; case Err(error: e): e.message(); }; }
+
+fn int32 turns(ref DynamicArray<Isolate> running) {
+    int32 failed = 0;
+
+    Channel<string> chTwins = Channel.bounded(capacity: 4096);
+    Receiver<string> notesTwins = chTwins.receiver();
+    Client twins = stage(scene: Scene::Twins, notes: chTwins.sender(), running: running);
+    Messages a = pinnedReader(client: twins, most: 2i64);
+    failed = failed + check(ok: !a.isPinned(), what: "nobody is pinned before the first message");
+    string got = shown(r: a.next(timeout: within(ms: 2000i64)));
+    failed = failed + check(ok: a.isPinned(), what: "the first message pins its reader");
+    got = got.concat(other: ",").concat(other: shown(r: a.next(timeout: within(ms: 2000i64)))).concat(other: ",").concat(other: shown(r: a.next(timeout: within(ms: 200i64))));
+    failed = failed + same(got: copy got, want: "1,2,-", what: "a reader that lost its pin waits for the next");
+    failed = failed + check(ok: a.isPinned(), what: "and is pinned again");
+    _ = twins.publishText(subject: "stop", text: "");
+    failed = failed + same(got: requests(all: noted(notes: notesTwins, least: 4)), want: "2 1A 2 1B ", what: "two refusals of one pin bring one request without it");
+
+    Channel<string> chEarly = Channel.bounded(capacity: 4096);
+    Receiver<string> notesEarly = chEarly.receiver();
+    Client early = stage(scene: Scene::Early, notes: chEarly.sender(), running: running);
+    Messages b = pinnedReader(client: early, most: 10i64);
+    Instant from = monotonicNow();
+    got = shown(r: b.next(timeout: within(ms: 2000i64))).concat(other: ",").concat(other: shown(r: b.next(timeout: within(ms: 2000i64))));
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: got == "1,2" && took < 1000i64, what: "a pin lost before it was used: ${got} after ${took} ms");
+    _ = early.publishText(subject: "stop", text: "");
+    failed = failed + same(got: requests(all: noted(notes: notesEarly, least: 2)), want: "10 10 ", what: "nothing is counted on any more");
+
+    Channel<string> chMoved = Channel.bounded(capacity: 4096);
+    Receiver<string> notesMoved = chMoved.receiver();
+    Client moved = stage(scene: Scene::Moved, notes: chMoved.sender(), running: running);
+    Messages c = pinnedReader(client: moved, most: 10i64);
+    got = shown(r: c.next(timeout: within(ms: 2000i64))).concat(other: ",").concat(other: shown(r: c.next(timeout: within(ms: 2000i64))));
+    failed = failed + same(got: copy got, want: "1,2", what: "a new leader that knows nothing of the pin");
+    _ = moved.publishText(subject: "stop", text: "");
+    failed = failed + same(got: requests(all: noted(notes: notesMoved, least: 3)), want: "10 10A 10 ", what: "is asked again without it");
+
+    Channel<string> chLaden = Channel.bounded(capacity: 4096);
+    Receiver<string> notesLaden = chLaden.receiver();
+    Client laden = stage(scene: Scene::Laden, notes: chLaden.sender(), running: running);
+    Messages d = pinnedReader(client: laden, most: 100i64);
+    from = monotonicNow();
+    bool kept = true;
+    while (from.elapsed().asMillis() < 2700i64) { _ = d.next(timeout: within(ms: 2000i64)); if (!d.isPinned()) { kept = false; } sleep(d: Duration.fromMillis(ms: 100i64)); }
+    _ = laden.publishText(subject: "stop", text: "");
+    DynamicArray<string> seen = noted(notes: notesLaden, least: 1);
+    string asked = requests(all: seen);
+    isize times = beginning(all: seen, prefix: "NEXT ");
+    failed = failed + check(ok: kept && times == 3 && asked.startsWith(prefix: "100 ") && asked.replace(old: "A ", with: "").length() == asked.length() - 4, what: "a reader with much on hand asks in time to keep its pin of 3 s: ${asked}");
+    failed = failed + check(ok: seen[0].contains(substring: "\"expires\":1000000000,\"idle_heartbeat\":500000000,\"group\":\"g\""), what: "and its requests live a third of that: ".concat(other: seen[0]));
+
+    Channel<string> ch = Channel.bounded(capacity: 4096);
+    Client lapsed = stage(scene: Scene::Lapsed, notes: ch.sender(), running: running);
+    Messages e = pinnedReader(client: lapsed, most: 100i64);
+    got = shown(r: e.next(timeout: within(ms: 2000i64)));
+    bool first = e.isPinned();
+    sleep(d: Duration.fromMillis(ms: 1050i64));
+    bool idle = e.isPinned();
+    got = got.concat(other: ",").concat(other: shown(r: e.next(timeout: within(ms: 2000i64))));
+    bool old = e.isPinned();
+    got = got.concat(other: ",").concat(other: shown(r: e.next(timeout: within(ms: 2000i64))));
+    failed = failed + check(ok: got == "1,2,3" && first && !idle, what: "a pin runs out though nobody says so: ${got} ${first} ${idle}");
+    failed = failed + check(ok: !old && e.isPinned(), what: "a message from before does not prove that it did not, and a later one does: ${old}");
+    _ = lapsed.publishText(subject: "stop", text: "");
+
+    Channel<string> chShort = Channel.bounded(capacity: 4096);
+    Receiver<string> notesShort = chShort.receiver();
+    Client shortened = stage(scene: Scene::Shortened, notes: chShort.sender(), running: running);
+    Messages f = pinnedReader(client: shortened, most: 100i64);
+    got = shown(r: f.next(timeout: within(ms: 2000i64))).concat(other: ",").concat(other: shown(r: f.next(timeout: within(ms: 2000i64))));
+    first = f.isPinned();
+    // The request that brought the second was sent before the new time was known, and counts by it all the same.
+    sleep(d: Duration.fromMillis(ms: 1050i64));
+    failed = failed + check(ok: first && !f.isPinned(), what: "a pin runs out by its new time: ${first}");
+    got = got.concat(other: ",").concat(other: shown(r: f.next(timeout: within(ms: 100i64))));
+    _ = shortened.publishText(subject: "stop", text: "");
+    seen = noted(notes: notesShort, least: 3);
+    failed = failed + check(ok: got == "1,2,-" && requests(all: seen) == "100 100 1B " && seen[0].contains(substring: "\"expires\":10000000000,") && seen[seen.length() - 1].contains(substring: "\"expires\":1000000000,"), what: "a pin's time that was changed is taken up: ".concat(other: got).concat(other: " ").concat(other: seen[seen.length() - 1]));
+
+    // What each kind of reader asks, and what is refused before anything is sent.
+    Channel<string> chFull = Channel.bounded(capacity: 4096);
+    Receiver<string> notesFull = chFull.receiver();
+    Client full = stage(scene: Scene::Full, notes: chFull.sender(), running: running);
+    FetchOptions o = FetchOptions.make(messages: 3i64, wait: Duration.fromMillis(ms: 50i64));
+    o.setNoWait(on: true);
+    failed = failed + same(got: refusedAs(r: o.setGroup(name: "g", turn: Turn::Overflow(minPending: 7i64, minAckPending: 8i64))), want: "taken", what: "a reader for when there is much to do");
+    Batch over = must::<Batch>(r: JetStream.of(client: copy full).consumer(stream: "S", name: "c").fetchWith(options: o));
+    _ = o.setGroup(name: "g", turn: Turn::Prioritized(priority: 9));
+    _ = o.setMaxBytes(count: 10i64);
+    Batch late = must::<Batch>(r: JetStream.of(client: copy full).consumer(stream: "S", name: "c").fetchWith(options: o));
+    seen = noted(notes: notesFull, least: 2);
+    failed = failed + same(got: copy seen[0], want: "NEXT {\"batch\":3,\"no_wait\":true,\"group\":\"g\",\"min_pending\":7,\"min_ack_pending\":8}", what: "what it asks");
+    failed = failed + same(got: copy seen[1], want: "NEXT {\"batch\":3,\"max_bytes\":10,\"no_wait\":true,\"group\":\"g\",\"priority\":9}", what: "what a reader with a priority asks");
+    _ = full.publishText(subject: "stop", text: "");
+    failed = failed + check(ok: refusedAs(r: o.setGroup(name: "g", turn: Turn::Pinned)).contains(substring: "messagesWith"), what: "a fetch cannot be pinned");
+    foreach (string name in " |a b|12345678901234567|a.b|é".split(separator: "|")) { failed = failed + check(ok: refusedAs(r: o.setGroup(name: copy name, turn: Turn::Prioritized(priority: 0))).contains(substring: "cannot be named"), what: "no group's name: ".concat(other: name)); }
+    failed = failed + check(ok: refusedAs(r: o.setGroup(name: "", turn: Turn::Prioritized(priority: 0))) != "taken", what: "a group without a name");
+    failed = failed + same(got: refusedAs(r: o.setGroup(name: "Az09-_/=12345678", turn: Turn::Prioritized(priority: 0))), want: "taken", what: "a group's name");
+    failed = failed + check(ok: refusedAs(r: o.setGroup(name: "g", turn: Turn::Prioritized(priority: 10))) != "taken" && refusedAs(r: o.setGroup(name: "g", turn: Turn::Prioritized(priority: -1))) != "taken" && refusedAs(r: o.setGroup(name: "g", turn: Turn::Overflow(minPending: -1i64, minAckPending: 0i64))) != "taken", what: "numbers out of range");
     return failed;
 }
