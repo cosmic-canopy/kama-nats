@@ -3,7 +3,8 @@
 Written **for the kama project**. Each entry is the smallest program that shows it, **run** on the version named. This file is
 not part of the published package.
 
-**Compiler:** `kama 0.9.1331`, which CI pins and the manifests' floor names. We are not attached to any workaround: if a fix
+**Compiler:** `kama 0.9.1331`, which CI pins and the manifests' floor names. Each was run again on 0.9.1392 on 2026-12-29: KNA-5 is
+fixed there, KNA-3 has a better way round, and the others are as they were. We are not attached to any workaround: if a fix
 changes the right design here, say so.
 
 **Priorities:** HIGH, wrong or dangerous today; MED, a missing capability whose workaround costs something; LOW, ergonomics.
@@ -68,6 +69,8 @@ nothing in the message points at the list.
 
 **Workaround:** whatever parses, and so may drop an `Owned<Error>`, runs before the lock is taken.
 
+**Fixed in 0.9.1392**: this program builds there. The workaround stays while the floor is 0.9.1331.
+
 ### KNA-2 · LOW · `T` is not inferred from a static call's result
 
 ```kama
@@ -108,3 +111,8 @@ internal can be tested only through the public API, or made public.
 **Workaround:** `tools/test.sh` copies `src/` and `tests/unit` into one project under `out/unit`, with a manifest made from
 the package's own, and inserts there the one `friend` grant that a test needs. Errors then name the copy's paths. A list that may name a dependent by path, or a `tests` entry in the
 manifest, would do away with it.
+
+**On 0.9.1392** the project above is still refused, as one of `"kind": "tests"` too. But `kama test` runs the `@test` functions of the
+package itself, and a file that begins with `file @compileFor(KAMA_TEST);` is in no other build, so a module of such files (`src/unit`)
+reaches every internal one: tried with a small package, debug. An older kama refuses the whole package for that flag, so it needs a floor
+of 0.9.1392.
