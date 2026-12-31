@@ -61,6 +61,7 @@ fn int32 coreTests() {
     failed = failed + reconnecting();
     failed = failed + refusedThings();
     failed = failed + closing();
+    failed = failed + leaving();
     failed = failed + waiting();
     return failed;
 }
@@ -286,6 +287,32 @@ fn int32 closing() {
     failed = failed + same(got: answered(inbox: first), want: "! the connection is closed", what: "a request at the end");
     failed = failed + check(ok: heard(flushed: flushed) == "closed", what: "a flush at the end");
     failed = failed + check(ok: publishing(c: c, subject: "a", text: "x") == "the connection is closed" && subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 9i64, bell: bell) == -1i64 && c.status() == Status::Closed, what: "nothing goes after the end");
+    return failed;
+}
+
+// What a server is told last. The answers to requests may come until it has said that this was all.
+fn int32 leaving() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    int64 a = subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    int64 q = subscribed(c: c, subject: "q", queue: "g", messages: 9i64, bytes: 1000i64, bell: bell);
+    int64 gone = subscribed(c: c, subject: "gone", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    Channel<Answer> one = Channel.bounded(capacity: 1);
+    Receiver<Answer> first = one.receiver();
+    string reply = match (c.expect(subject: "x", done: one.sender())) { case Ok(value: r): give r; case Err(error: e): ""; };
+    c.drainOne(sid: gone);
+    string w = written(c: c);
+    w = publishing(c: c, subject: "p", text: "last");
+    c.leave();
+    string told = written(c: c);
+    failed = failed + check(ok: told == "PUB p 4\r\nlast\r\nUNSUB 1\r\nUNSUB 2\r\nPING\r\n" || told == "PUB p 4\r\nlast\r\nUNSUB 2\r\nUNSUB 1\r\nPING\r\n", what: "what a server is told last: ${told}");
+    c.pong();
+    failed = failed + check(ok: !c.hasLeft(), what: "the answer to an earlier PING is not the last");
+    c.deliver(sid: a, message: message(subject: "a", text: "late"));
+    c.deliver(sid: 4i64, message: message(subject: copy reply, text: "answer"));
+    c.pong();
+    failed = failed + check(ok: c.hasLeft() && taken(c: c, sid: a) == "late," && answered(inbox: first) == "answer", what: "and until its answer all is taken in");
     return failed;
 }
 

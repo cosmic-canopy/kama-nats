@@ -128,6 +128,10 @@ fn uint8 main() {
 `drain` waits for other isolates to read. An isolate that owns the connection and also reads its subscriptions calls
 `client.drain()`, reads each until `Ended`, and then `conn.close()`.
 
+`conn.close()` does not wait for readers. It has the server send nothing more, waits until it says that everything published has
+arrived, and ends the connection: a round trip, or 2 seconds when the server says nothing. What had come until then can still be
+read. When the connection is down, it ends at once, and what was not sent is lost.
+
 ## When the connection is lost
 
 The connection is made again by itself, for as long as it takes: to each known server in turn, with a wait between

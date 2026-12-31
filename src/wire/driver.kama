@@ -13,7 +13,7 @@ export { Driver, drive };
 
 // How many reads one turn makes before it writes again, so that a flood of messages cannot hold back what is published.
 comptime int32 READS = 8;
-// How long a closing connection has to write what was published before it.
+// How long a closing connection has to have the server's word that everything arrived.
 comptime int64 LAST_WORDS_MS = 2000i64;
 
 type resource Driver implements Sendable {
@@ -105,18 +105,30 @@ type resource Driver implements Sendable {
         Optional<NatsError> early = this.parse(batch: batch);
         match (give early) { case Some(value: e): { return give e; } case None: { } };
         while (true) {
-            // What to write: the rest of the last batch, or everything left since.
+            // What to write: the rest of the last batch, or everything left since. Nothing is published after a stop, so what
+            // is said then is the last.
             bool stopping = false;
+            bool left = false;
+            bool said = last.isBounded();
             if (this.written == this.writing.length()) {
                 this.writing.clear();
                 this.written = 0;
-                borrow this.core.lock().value() as c { c.takeOut(into: this.writing); stopping = c.isStopping(); }
+                borrow this.core.lock().value() as c {
+                    stopping = c.isStopping();
+                    if (stopping && !said) { c.leave(); }
+                    c.takeOut(into: this.writing);
+                    left = c.hasLeft();
+                }
             } else {
-                int64 left = cast<int64>(this.writing.length() - this.written);
-                borrow this.core.lock().value() as c { c.setWriting(left: left); stopping = c.isStopping(); }
+                int64 rest = cast<int64>(this.writing.length() - this.written);
+                borrow this.core.lock().value() as c {
+                    stopping = c.isStopping();
+                    if (stopping && !said) { c.leave(); }
+                    c.setWriting(left: rest);
+                }
             }
-            // Nothing is published after a stop, so this batch is the last.
-            if (stopping && !last.isBounded()) { last = Deadline.after(span: Duration.fromMillis(ms: LAST_WORDS_MS)); }
+            if (left || last.hasPassed()) { return NatsError::Closed; }
+            if (stopping && !said) { last = Deadline.after(span: Duration.fromMillis(ms: LAST_WORDS_MS)); }
 
             Result<bool, IoError> wrote = this.push();
             bool clear = match (wrote) { case Ok(value: b): b; case Err(error: e): { return this.lossOf(error: e, batch: batch); } };
@@ -128,7 +140,6 @@ type resource Driver implements Sendable {
                 this.written = 0;
                 borrow this.core.lock().value() as c { more = c.wrote(); }
             }
-            if (stopping && (clear && !more || last.hasPassed())) { return NatsError::Closed; }
 
             Interest want = Interest::Read;
             if (!clear) { want = Interest::ReadWrite; }

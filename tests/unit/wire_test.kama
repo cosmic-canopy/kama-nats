@@ -15,6 +15,9 @@ type resource Peer implements Sendable {
     Optional<Receiver<int64>> gate;
     Sender<int64> done;
     int64 count = 0i64;
+    // Whom it answers each of those with a message of 1,000 bytes, in the mode "answering".
+    string reader = "";
+    string kilobyte = "";
     ctor make(TcpListener listener, string mode, Optional<Receiver<int64>> gate, Sender<int64> done) { this.listener = give listener; this.mode = give mode; this.gate = give gate; this.done = give done; }
     friend startHeld[make];
     friend serve[run];
@@ -46,7 +49,12 @@ type resource Peer implements Sendable {
                 string words = decodeLossy(bytes: line.view()).trim();
                 line.clear();
                 if (words == "PING") { _ = this.say(to: c, text: this.pong()); this.wait(); }
-                if (words.startsWith(prefix: "PUB p ")) { this.count = this.count + 1i64; }
+                if (words.startsWith(prefix: "PUB p ")) {
+                    this.count = this.count + 1i64;
+                    // As much for the subscription as it was sent, before it reads on.
+                    if (this.reader.length() > 0) { string sid = copy this.reader; _ = this.say(to: c, text: "MSG a ${sid} 1000\r\n".concat(other: this.kilobyte).concat(other: "\r\n")); }
+                }
+                if (words.startsWith(prefix: "UNSUB ")) { this.reader = ""; }
                 if (words.startsWith(prefix: "SUB a ")) { this.subscribed(to: c, sid: words.substring(start: 6, end: words.length())); }
             }
         }
@@ -57,6 +65,9 @@ type resource Peer implements Sendable {
         this.gate = Optional::None;
     }
     fn string pong() {
+        // After the greeting's it says nothing more.
+        if (this.mode == "mute") { this.mode = "muted"; return "PONG\r\n"; }
+        if (this.mode == "muted") { return ""; }
         if (this.mode != "limits") { return "PONG\r\n"; }
         this.mode = "";
         return "PONG\r\nINFO {\"server_id\":\"X\",\"version\":\"2.15.4\",\"proto\":1,\"headers\":true,\"max_payload\":500}\r\n";
@@ -64,6 +75,7 @@ type resource Peer implements Sendable {
     fn void subscribed(ref TcpStream to, string sid) {
         if (this.mode == "garbled") { _ = this.say(to: to, text: "HMSG a ${sid} 15 17\r\nNATS/1.0\r\nX\r\n\r\nhi\r\nMSG a ${sid} 4\r\nnext\r\n"); }
         if (this.mode == "many") { int32 i = 0; while (i < 30) { _ = this.say(to: to, text: "MSG a ${sid} 1\r\nx\r\n"); i = i + 1; } }
+        if (this.mode == "answering") { this.kilobyte = decodeLossy(bytes: many(n: 1000).view()); this.reader = give sid; return; }
         if (this.mode == "later") { sleep(d: ms(n: 100i64)); _ = this.say(to: to, text: "MSG a ${sid} 2\r\nhi\r\n"); }
     }
 }
@@ -87,6 +99,7 @@ fn int64 told(ref Receiver<int64> from) { return match (from.recvTimeout(timeout
 fn int32 wireTests() {
     int32 failed = floods();
     failed = failed + closes();
+    failed = failed + leaves();
     failed = failed + drains();
     failed = failed + odd();
     failed = failed + narrow();
@@ -159,6 +172,41 @@ fn int32 closes() {
         failed = failed + check(ok: came == 6000i64, what: "closing sends what was published: ${came} of 6000");
         round = round + 1;
     }
+    return failed;
+}
+
+// Closed while the server is still sending: what was published arrives, and what the server had sent is there to be read. A
+// socket that is closed with bytes unread is reset, and then whoever is at the other end loses what it has not read either.
+fn int32 leaves() {
+    int32 failed = 0;
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    DynamicArray<uint8> data = many(n: 1000);
+    int32 round = 0;
+    while (round < 4) {
+        Channel<int64> ch = Channel.bounded(capacity: 1);
+        Receiver<int64> total = ch.receiver();
+        Connection conn = connected(config: configOf(url: start(mode: "answering", done: ch.sender(), running: running)));
+        Client c = conn.client();
+        Subscription sub = match (c.subscribe(subject: "a")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
+        int32 i = 0;
+        while (i < 2000) { _ = c.publish(subject: "p", data: data.view()); i = i + 1; }
+        conn.close();
+        int64 came = told(from: total);
+        int64 held = sub.pending();
+        failed = failed + check(ok: came == 2000i64 && held == 2000i64, what: "closing while messages come in: ${came} of 2000 arrived, ${held} of 2000 came");
+        round = round + 1;
+    }
+    // One that no longer answers holds nobody up for long.
+    Channel<int64> ch = Channel.bounded(capacity: 1);
+    Receiver<int64> total = ch.receiver();
+    Connection conn = connected(config: configOf(url: start(mode: "mute", done: ch.sender(), running: running)));
+    Client c = conn.client();
+    _ = c.publishText(subject: "p", text: "x");
+    Instant from = monotonicNow();
+    conn.close();
+    int64 took = from.elapsed().asMillis();
+    int64 came = told(from: total);
+    failed = failed + check(ok: came == 1i64 && took >= 1900i64 && took < 4000i64, what: "closing gives a server that says nothing 2 seconds: ${took} ms, ${came} arrived");
     return failed;
 }
 

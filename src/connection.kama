@@ -77,8 +77,9 @@ type resource Connection implements Sendable {
         return give flushed;
     }
 
-    // Close it now. What was published is given up to 2 seconds to be written, unless the connection is down; what the
-    // subscriptions hold can still be read. Closing twice is nothing.
+    // Close it without waiting for its readers. Unless the connection is down, the server is told to send nothing more, and
+    // has up to 2 seconds to say that everything published has arrived: a round trip, most often. What had come until then can
+    // still be read. Closing twice is nothing.
     public unsafe fn void close() {
         if (this.driver.length() == 0) { return; }
         borrow this.core.lock().value() as c { c.stop(); }

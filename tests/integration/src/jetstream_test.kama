@@ -37,9 +37,59 @@ fn int32 consumeTests() {
     failed = failed + settling(js: js);
     failed = failed + consuming(js: js);
     failed = failed + sharing(js: js);
+    failed = failed + handingOver(js: js, url: server.url());
     failed = failed + ordering(js: js);
     failed = failed + smallRequests();
     return failed;
+}
+// A reader whose connection closes in the middle of much traffic: what the server had sent and nobody was given goes to the next
+// reader at once, and not after the ack wait.
+fn int32 handingOver(ref JetStream js, const ref string url) {
+    uint64 late = 0ui64;
+    int32 round = 0;
+    while (round < 6) {
+        _ = js.deleteStream(name: "HAND");
+        StreamConfig disk = streamOf(name: "HAND", subject: "hand.>");
+        disk.setStorage(storage: Storage::File);
+        _ = must(r: js.createStream(config: disk), what: "hand");
+        ConsumerConfig c = ConsumerConfig.durable(name: "c");
+        c.setMaxAckPending(count: 100000);
+        _ = must(r: js.createConsumer(stream: "HAND", config: c), what: "hand c");
+        Connection goer = connectTo(url: url);
+        JetStream far = JetStream.of(client: goer.client());
+        uint64 got = 0ui64;
+        scope {
+            spawn trickle(client: js.client(), count: 20000);
+            Consumer reader = far.consumer(stream: "HAND", name: "c");
+            Messages all = must(r: reader.messages(), what: "hand messages");
+            while (match (all.next(timeout: Optional::None)) { case Ok(value: d): true; case Err(error: e): false; }) {
+                got = got + 1ui64;
+                if (got == 5000ui64) { goer.close(); }
+            }
+        }
+        // Were the next one asking already, the server would give it those at once in any case.
+        sleep(d: ms(n: 100i64));
+        Consumer heir = js.consumer(stream: "HAND", name: "c");
+        Messages rest = must(r: heir.messages(), what: "hand rest");
+        uint64 seen = got;
+        Instant from = monotonicNow();
+        while (seen < 20000ui64 && from.elapsed().asSecs() < 5i64) {
+            Optional<Delivery> d = must(r: rest.next(timeout: Optional::Some(value: ms(n: 500i64))), what: "hand next");
+            match (d) { case Some(value: x): { seen = seen + 1ui64; } case None: { } };
+        }
+        late = late + 20000ui64 - seen;
+        round = round + 1;
+    }
+    _ = js.deleteStream(name: "HAND");
+    return check(ok: late == 0ui64, what: "a reader that closes leaves nothing waiting for the ack wait: ${late} of 120000");
+}
+fn void trickle(Client client, int32 count) {
+    // Large enough for some to be on their way at any moment.
+    DynamicArray<uint8> body = DynamicArray.empty();
+    while (body.length() < 400) { body.add(item: 97ui8); }
+    int32 i = 0;
+    while (i < count) { _ = client.publish(subject: "hand.x", data: body.view()); i = i + 1; if (i % 200 == 0) { sleep(d: ms(n: 1i64)); } }
+    _ = client.flush(timeout: secs(n: 10i64));
 }
 fn int32 streamRestartTests() {
     int32 failed = cut();

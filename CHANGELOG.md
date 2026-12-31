@@ -27,6 +27,10 @@ All notable changes to this package are recorded here. The format follows
 - `Bucket.create`, and `commit` with a `create` in it, look a deleted key up at the bucket's leader, whatever `setReadFromLeader` says.
 
 ### Fixed
+- **`Connection.close` could lose what had just been published**, when much was coming in at that moment: up to 1,677 of 2,000 messages in a
+  trial. In the same way a member of a queue group that closed took messages along that no other member then saw, and what was on its way to a
+  JetStream reader came again only after its ack wait. Now the server is told to send nothing more, and has said that everything arrived,
+  before the socket is closed. **So `close` takes a round trip, and 2 seconds when the server says nothing.** `drain` ends in the same way.
 - **A bucket that mirrors another opened and seemed empty**, without an error, and nothing could be put into it. One that cannot be read
   rightly, as it changes the keys or mirrors what is no bucket, is an error of `Bucket.open` now.
 - `Bucket.create` of a deleted key could fail as if the key had a value, when a replica or a mirror that was behind answered for the bucket.

@@ -29,6 +29,7 @@ fn int32 coreTests() {
     failed = failed + limits(url: server.url());
     failed = failed + endings(url: server.url());
     failed = failed + drains(url: server.url());
+    failed = failed + leaves(url: server.url());
     failed = failed + sharing(url: server.url());
     failed = failed + failures();
     return failed;
@@ -345,6 +346,62 @@ fn int32 drains(const ref string url) {
     Instant from = monotonicNow();
     failed = failed + same(got: outcome(r: stuck.drain(timeout: ms(n: 200i64))), want: "timed out", what: "a drain nobody reads");
     failed = failed + check(ok: from.elapsed().asMillis() < 2000i64, what: "and it closes all the same");
+    return failed;
+}
+
+// Publishes so many messages of 1,000 bytes, and is sure that the server has them.
+fn void pour(Client client, string subject, int32 count) {
+    DynamicArray<uint8> body = DynamicArray.empty();
+    while (body.length() < 1000) { body.add(item: 97ui8); }
+    int32 i = 0;
+    while (i < count) { _ = client.publish(subject: subject, data: body.view()); i = i + 1; }
+    _ = client.flush(timeout: secs(n: 20i64));
+}
+// Closing in the middle of much traffic: what was published arrives, and a message of a queue group that came to the one that
+// goes is there to be read, or goes to another.
+fn int32 leaves(const ref string url) {
+    int32 failed = 0;
+    Connection watch = connectTo(url: url);
+    Client w = watch.client();
+    Connection source = connectTo(url: url);
+    Client s = source.client();
+    int64 missing = 0i64;
+    int64 unseen = 0i64;
+    int32 round = 0;
+    while (round < 12) {
+        Subscription out = subscribeTo(client: w, subject: "lv.out");
+        _ = w.flush(timeout: secs(n: 5i64));
+        Connection busy = connectTo(url: url);
+        Client b = busy.client();
+        Subscription flood = subscribeTo(client: b, subject: "lv.in");
+        _ = b.flush(timeout: secs(n: 5i64));
+        scope {
+            spawn pour(client: copy s, subject: "lv.in", count: 6000);
+            int32 i = 0;
+            while (i < 2000) { _ = b.publishText(subject: "lv.out", text: "x"); i = i + 1; }
+            busy.close();
+        }
+        _ = w.flush(timeout: secs(n: 5i64));
+        missing = missing + 2000i64 - out.pending();
+
+        // The other half of the group goes on.
+        Subscription stays = match (w.queueSubscribe(subject: "lv.q", queue: "g")) { case Ok(value: x): give x; case Err(error: e): { return 1; } };
+        _ = w.flush(timeout: secs(n: 5i64));
+        Connection goer = connectTo(url: url);
+        Client g = goer.client();
+        Subscription goes = match (g.queueSubscribe(subject: "lv.q", queue: "g")) { case Ok(value: x): give x; case Err(error: e): { return 1; } };
+        _ = g.flush(timeout: secs(n: 5i64));
+        scope {
+            spawn pour(client: copy s, subject: "lv.q", count: 14000);
+            while (goes.pending() < 1000i64) { sleep(d: ms(n: 1i64)); }
+            goer.close();
+        }
+        _ = w.flush(timeout: secs(n: 5i64));
+        unseen = unseen + 14000i64 - stays.pending() - goes.pending();
+        round = round + 1;
+    }
+    failed = failed + check(ok: missing == 0i64, what: "what was published before a close arrives, whatever comes in: ${missing} of 24000 did not");
+    failed = failed + check(ok: unseen == 0i64, what: "one of a queue group that closes takes nothing with it: ${unseen} of 168000 seen by nobody");
     return failed;
 }
 

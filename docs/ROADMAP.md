@@ -29,7 +29,7 @@ beside that is a past: nobody has measured how fast it is, or run it for days.
 
 | | what | notes |
 |---|---|---|
-| 1 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone. Servers chosen while it runs (Go, Rust, Python) belong with the first, and so does what `close` loses. [Where it starts](#the-first-of-them-where-it-starts) |
+| 1 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone. Servers chosen while it runs (Go, Rust, Python) belong with the first. [Where it starts](#the-first-of-them-where-it-starts) |
 | 2 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
 | 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
 | 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
@@ -41,30 +41,14 @@ ADR says what a mirrored store is; to refuse it with a word is the least.
 ### The first of them: where it starts
 
 On 2026-12-30 the seven clients, ADR-51 (schedules) and ADR-60 (resets) were read, and all four servers were asked by a program that is not
-kept: 2.11.17, 2.12.15, 2.14.11 and 2.15.4. In this order, as the second step needs the first.
+kept: 2.11.17, 2.12.15, 2.14.11 and 2.15.4. The first step, to leave a server without losing anything, is done ([The connection](#the-connection)).
+What follows is in the order it is to be made.
 
-#### 1. Leave a server without losing anything
-
-**`Connection.close` loses what was just published, when much is coming in at that moment.** 2,000 messages of 1 KB published and then `close`,
-while the server sent the same connection 6 MB: in 5 to 7 rounds of 15 some never arrived, up to 1,677 of them, on every server. With nothing
-coming in none was lost (60 rounds), nor with a `flush` first (60 rounds). They were written, as `close` promises, but no more than that:
-most likely a socket that is closed with bytes unread is reset, and the server drops what it had not read. `drain` flushes, and is not concerned.
-
-**Whoever goes takes messages of a queue group along.** Two in a group, 14,000 messages of 1 KB, one of them closes in the middle: 135 to 2,578 were
-seen by neither, in all 28 rounds. When it unsubscribed and waited for a PONG before it closed, none, in all 28.
-
-So there is one way to leave, for `close` and for the reconnect: write what was published, UNSUB everything but the inbox of the requests, PING, go on
-reading until the PONG, for 2 s at most, and only then close the socket. None of the official clients was seen to do as much: Go writes what it has and closes, Java can
-be told to flush first.
-
-- *What it is worth to JetStream's readers is to be tried*: a server that is told UNSUB should drop their pull requests, and hand no message to
-  a socket that is gone, where it would wait for its ack wait.
-- *A server that says nothing* costs the 2 s, as it does now when it does not read. `wire_test.kama` is the place to play one.
-
-#### 2. Reconnect when asked, and other servers
+#### 1. Reconnect when asked, and other servers
 
 What it is for: a login that must be shown again, clients to be spread over a cluster anew, a move to another cluster. The parts are here:
-`Core.lose` and `Core.open` do the rest, the login is read at every connect, and `Pool` has the present server last, so that another is tried first.
+`Core.leave` says the last there is to say to a server, `Core.lose` and `Core.open` do the rest, the login is read at every connect, and `Pool` has the
+present server last, so that another is tried first.
 
 **To be decided**, with what seems right now:
 
@@ -84,7 +68,7 @@ What it is for: a login that must be shown again, clients to be spread over a cl
 - The README is to say that a server in lame duck mode sends its clients away a few at a time, and that a `reconnect()` at every `LameDuck` has them
   all come at once.
 
-#### 3. Reset a consumer
+#### 2. Reset a consumer
 
 `$JS.API.CONSUMER.RESET.<stream>.<consumer>`, from 2.14 on. 2.14 and 2.15 did the same in everything:
 
@@ -104,7 +88,7 @@ What it is for: a login that must be shown again, clients to be spread over a cl
 (not there), then the `api.level` of `$JS.API.INFO` (1, 3, 4 and 5 on the four; below 4 it is too old). If neither, it stays `Timeout`: it may have been done.
 The comment is to name the three silent ones: past the end, interest retention, and what a reader had asked for ahead, which it still hands out.
 
-#### 4. Scheduled messages
+#### 3. Scheduled messages
 
 A message with a `Nats-Schedule` header stays in the stream, and the server puts copies of it on another subject there: once (`@at`, 2.12), or again and
 again (`@every`, cron, 2.14). What goes wrong without a word:
@@ -148,6 +132,12 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   and goes on; the driver takes everything that is there and writes it at once. The lock is never held over a network wait.
 - **Nothing handed to the operating system is sent twice.** After a reconnect only messages of which no byte was written go
   out. nats.go does the same with its pending buffer.
+- **Who closes has the server stop first, and waits for its word.** The driver writes what was published, UNSUB for every subscription
+  but the inbox of the requests, and PING, and reads on until the PONG, for 2 s at most. A socket that is closed with bytes unread is reset, and the
+  server drops what it had not read: with 6 MB coming in, up to 1,677 of 2,000 messages never arrived. A member of a queue group took up to
+  2,578 of 14,000 along. And the server counts what it writes to a socket that is gone as delivered: of 200,000 messages to ten JetStream readers that
+  went away in the middle, 109 to 265 had not come again after 8 s, as they waited for the ack wait; now none do. None of the official clients was seen to do as much:
+  Go writes what it has and closes, Java can be told to flush first.
 - **Reconnecting never gives up** (nats.go: 60 attempts), since a long-running service that stops trying needs a person.
   Rounds wait 100 ms, doubling to 8 s, half of it random, so that a cluster's clients do not all return at once.
   `setMaxReconnects` counts rounds over all servers, not attempts for each.
@@ -393,7 +383,7 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
   worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
 - `tools/test-integration.sh`: eighteen groups against four server versions, debug and release. They kill and restart
-  servers under load, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
+  servers under load, close connections while messages pour in, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
   freeze it under those who publish batches and then read back what was kept, and let credentials expire and be renewed.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
   metadata, and the streams' configurations compared. They are the same.

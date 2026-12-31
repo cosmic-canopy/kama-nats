@@ -38,7 +38,9 @@ type enum Ping implements Sendable {
     // The end of one subscription's messages.
     Ended(int64 sid),
     // The end of every subscription's.
-    Drained;
+    Drained,
+    // The last there is to say to this server.
+    Left;
 }
 
 // One subscription. Every member is this file's own: the type is not exported.
@@ -138,6 +140,7 @@ type resource Core implements Sendable {
     bool ever = false;                    // whether a server was ever reached
     bool stopping = false;
     bool draining = false;
+    bool left = false;                    // whether the server has answered the last there was to say to it
     DynamicArray<uint8> out;
     int64 writing = 0i64;                 // bytes the driver has taken and not written
     int64 limit;
@@ -412,6 +415,16 @@ type resource Core implements Sendable {
     public fn void stop() { this.stopping = true; }
     public const fn bool isStopping() { return this.stopping; }
 
+    // Say the last there is to say to this server: that it is to send nothing more, but for answers to requests, and a PING.
+    // Once that is answered (`hasLeft`) it has everything that was published before, and everything it had sent has come. A
+    // socket that is closed sooner may be reset, with what is on its way in either direction.
+    public fn void leave() {
+        DynamicArray<int64> ids = this.sids();
+        foreach (int64 sid in ids) { if (this.subs.getRef(key: sid).isLive()) { this.unsub(sid: sid, most: 0i64); } }
+        this.ping(what: Ping::Left);
+    }
+    public const fn bool hasLeft() { return this.left; }
+
     // Everything there is to write, moved into `into`, which is empty.
     public fn void takeOut(ref DynamicArray<uint8> into) {
         swap(a: this.out, b: into);
@@ -510,6 +523,7 @@ type resource Core implements Sendable {
             case Flush(done: d): { _ = d.trySend(item: Flushed::Lost); }
             case Ended(sid: s): { if (this.subs.contains(key: s)) { this.subs.getRefMut(key: s).finish(); } }
             case Drained: { this.finishLeaving(); }
+            case Left: { }
         };
     }
     fn void finishLeaving() {
@@ -582,6 +596,7 @@ type resource Core implements Sendable {
                     case Flush(done: d): { _ = d.trySend(item: Flushed::Done); }
                     case Ended(sid: s): { if (this.subs.contains(key: s)) { this.subs.getRefMut(key: s).finish(); } }
                     case Drained: { this.finishLeaving(); }
+                    case Left: { this.left = true; }
                 };
             }
             case None: { }
