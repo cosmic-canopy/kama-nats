@@ -10,6 +10,8 @@ All notable changes to this package are recorded here. The format follows
 - **Another connection when asked**: `Client.reconnect`, for a renewed login, or to go to another server. Nothing that was published is
   lost, nor a message of a queue group, and requests under way get their answers.
 - **Other servers while it runs**: `Client.setServers`, from the next connect on.
+- **A consumer that begins again**, without being made anew: `JetStream.resetConsumer`, after what is acknowledged, and `resetConsumerTo`, from any
+  message. From nats-server 2.14; an older one is an error at once.
 
 ### Changed
 - A server that is named with `nats://` and was reached over TLS, as it required that, is not reached without TLS when the connection is made

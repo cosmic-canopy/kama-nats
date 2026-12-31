@@ -1,4 +1,4 @@
-import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::NatsError, nats::wire::Fields, nats::wire::Place };
+import { std::collections::DynamicArray, std::collections::Map, std::time::Duration, std::time::Timestamp, nats::NatsError, nats::wire::Fields, nats::wire::Place, wholeNumber };
 export { ConsumerConfig, Deliver, AckPolicy, Replay, PriorityPolicy, ConsumerInfo };
 
 // Where in its stream a consumer starts.
@@ -220,6 +220,13 @@ type resource ConsumerInfo implements Sendable, Copyable<This>(bare: give) {
         if (all.length() == 0) { return Optional::None; }
         return all[0].time(name: "pinned_ts");
     }
+    // What the server that leads it can do, as JetStream numbers it: 0 when it does not say, as before 2.11.
+    const fn uint64 serverLevel() {
+        Map<string, string> said = this.config().metadata();
+        string level = match (said.get(key: "_nats.level")) { case Some(value: s): give s; case None: ""; };
+        return match (wholeNumber(text: level)) { case Some(value: n): n; case None: 0ui64; };
+    }
+    friend JetStream::resetting[serverLevel];
     // The whole report, as the server's JSON.
     public const fn string json() { return this.f.json(); }
 }

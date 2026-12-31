@@ -39,6 +39,7 @@ fn int32 consumeTests() {
     failed = failed + sharing(js: js);
     failed = failed + handingOver(js: js, url: server.url());
     failed = failed + ordering(js: js);
+    failed = failed + resetting(js: js);
     failed = failed + smallRequests();
     return failed;
 }
@@ -780,6 +781,110 @@ fn int32 consumers(ref JetStream js) {
         failed = failed + check(ok: match (must(r: d.next(timeout: secs(n: 2i64)), what: "next")) { case Some(value: x): true; case None: false; }, what: "a consumer resumed gives again");
     }
     Unit u = must(r: js.deleteStream(name: "C"), what: "deleteStream");
+    return failed;
+}
+
+// Where a consumer is after a reset, or why there was none.
+fn string place(Result<ConsumerInfo, NatsError> r) {
+    return match (give r) {
+        case Ok(value: i): { uint64 d = i.deliveredSequence(); uint64 a = i.ackedSequence(); uint64 n = i.pending(); := "${d} ${a} ${n}"; }
+        case Err(error: e): { int32 c = e.apiCode(); if (c != 0) { return "${c}"; } := e.message(); }
+    };
+}
+// The sequences of up to `count` messages, each with how often it came when that is not once.
+fn string few(ref Consumer c, int64 count, bool ack) {
+    Batch some = must(r: c.fetchNoWait(count: count), what: "fetchNoWait");
+    string all = "";
+    while (true) {
+        Delivery d = match (must(r: some.next(), what: "next")) { case Some(value: x): give x; case None: { break; } };
+        uint64 s = d.sequence(); int64 n = d.deliveries();
+        all = all.concat(other: "${s} ");
+        if (n != 1i64) { all = all.concat(other: "(${n}) "); }
+        if (ack) { _ = d.ackSync(timeout: secs(n: 5i64)); }
+    }
+    return give all;
+}
+// The sequences of what a reader has until nothing more comes, each acknowledged.
+fn string until(ref Messages all) {
+    string came = "";
+    while (true) {
+        Delivery d = match (must(r: all.next(timeout: Optional::Some(value: secs(n: 1i64))), what: "messages")) { case Some(value: x): give x; case None: { return give came; } };
+        uint64 s = d.sequence();
+        came = came.concat(other: "${s} ");
+        _ = d.ack();
+    }
+}
+fn int32 resetting(ref JetStream js) {
+    int32 failed = 0;
+    StreamInfo made = must(r: js.createStream(config: streamOf(name: "RS", subject: "rs.>")), what: "createStream");
+    fill(js: js, subject: "rs.a", count: 10);
+    ConsumerInfo info = must(r: js.createConsumer(stream: "RS", config: ConsumerConfig.durable(name: "c")), what: "createConsumer");
+    Consumer c = js.consumer(stream: "RS", name: "c");
+    failed = failed + same(got: few(c: c, count: 3i64, ack: true).concat(other: few(c: c, count: 3i64, ack: false)), want: "1 2 3 4 5 6 ", what: "before a reset");
+    // What nobody would answer is said at once.
+    Instant from = monotonicNow();
+    failed = failed + same(got: place(r: js.resetConsumer(stream: "RS", name: "nobody")), want: "10014", what: "a reset of no consumer");
+    failed = failed + same(got: place(r: js.resetConsumer(stream: "NOBODY", name: "c")), want: "10059", what: "a reset in no stream");
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "c", sequence: 0ui64)), want: "a stream's first sequence is 1", what: "a reset to 0");
+    if (!versionAtLeast(minor: 14)) {
+        failed = failed + same(got: place(r: js.resetConsumer(stream: "RS", name: "c")), want: "a consumer can be reset from nats-server 2.14 on, and the server that has this one is older", what: "a reset by an older server");
+        failed = failed + check(ok: from.elapsed().asMillis() < 4000i64, what: "a reset that cannot be is refused at once");
+        Unit gone = must(r: js.deleteStream(name: "RS"), what: "deleteStream");
+        return failed;
+    }
+    failed = failed + check(ok: from.elapsed().asMillis() < 4000i64, what: "a reset that cannot be is refused at once");
+    failed = failed + same(got: place(r: js.resetConsumer(stream: "RS", name: "c")), want: "3 3 7", what: "a reset");
+    failed = failed + same(got: few(c: c, count: 2i64, ack: false), want: "4 5 ", what: "what was not acknowledged comes again, as if for the first time");
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "c", sequence: 9ui64)), want: "8 8 2", what: "a reset forward");
+    failed = failed + same(got: few(c: c, count: 5i64, ack: true), want: "9 10 ", what: "after it");
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "c", sequence: 2ui64)), want: "1 1 9", what: "a reset back");
+    failed = failed + same(got: few(c: c, count: 1i64, ack: true), want: "2 ", what: "after that");
+    // Past the end: what comes until then is skipped, and only going back mends it.
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "c", sequence: 13ui64)), want: "12 12 0", what: "a reset past the end");
+    fill(js: js, subject: "rs.a", count: 3);
+    failed = failed + same(got: few(c: c, count: 9i64, ack: false), want: "13 ", what: "skips what comes before it");
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "c", sequence: 11ui64)), want: "10 10 3", what: "and back once more");
+
+    // One that has a start of its own.
+    ConsumerConfig late = ConsumerConfig.durable(name: "late");
+    late.setDeliver(from: Deliver::BySequence(sequence: 5ui64));
+    info = must(r: js.createConsumer(stream: "RS", config: late), what: "createConsumer");
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "late", sequence: 4ui64)), want: "10204", what: "a reset to before its start");
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "late", sequence: 5ui64)), want: "4 4 9", what: "a reset to its start");
+    ConsumerConfig fresh = ConsumerConfig.durable(name: "fresh");
+    fresh.setDeliver(from: Deliver::New);
+    info = must(r: js.createConsumer(stream: "RS", config: fresh), what: "createConsumer");
+    failed = failed + same(got: place(r: js.resetConsumerTo(stream: "RS", name: "fresh", sequence: 1ui64)), want: "10204", what: "a reset of one that starts with what is new");
+
+    // Under a reader: it goes on from the new place.
+    info = must(r: js.resetConsumerTo(stream: "RS", name: "c", sequence: 1ui64), what: "resetConsumerTo");
+    Messages all = must(r: c.messages(), what: "messages");
+    failed = failed + same(got: until(all: all), want: "1 2 3 4 5 6 7 8 9 10 11 12 13 ", what: "a reader before a reset");
+    info = must(r: js.resetConsumerTo(stream: "RS", name: "c", sequence: 12ui64), what: "resetConsumerTo");
+    failed = failed + same(got: until(all: all), want: "12 13 ", what: "a reader goes on from where its consumer was put");
+    all.stop();
+    // Under a reader in order, whose consumer is its own: it misses nothing and has nothing twice.
+    OrderedMessages ordered = must(r: js.ordered(stream: "RS", subject: ""), what: "ordered");
+    int32 n = readOrdered(all: ordered, from: 1ui64, count: 4);
+    foreach (const ref string name in must(r: js.consumerNames(stream: "RS"), what: "consumerNames")) {
+        if (name != "c" && name != "late" && name != "fresh") { info = must(r: js.resetConsumerTo(stream: "RS", name: name, sequence: 2ui64), what: "resetConsumerTo"); }
+    }
+    fill(js: js, subject: "rs.a", count: 3);
+    failed = failed + check(ok: n == 4 && readOrdered(all: ordered, from: 5ui64, count: 12) == 12, what: "a reader in order, whose consumer somebody resets");
+
+    // Where the stream keeps only what somebody still wants, what is skipped goes.
+    StreamConfig wanted = streamOf(name: "RI", subject: "ri.>");
+    wanted.setRetention(policy: Retention::Interest);
+    made = must(r: js.createStream(config: wanted), what: "createStream");
+    info = must(r: js.createConsumer(stream: "RI", config: ConsumerConfig.durable(name: "c")), what: "createConsumer");
+    fill(js: js, subject: "ri.a", count: 5);
+    info = must(r: js.resetConsumerTo(stream: "RI", name: "c", sequence: 4ui64), what: "resetConsumerTo");
+    from = monotonicNow();
+    uint64 left = 5ui64;
+    while (left != 2ui64 && from.elapsed().asSecs() < 5i64) { left = must(r: js.streamInfo(name: "RI"), what: "streamInfo").state().messages; sleep(d: ms(n: 50i64)); }
+    failed = failed + check(ok: left == 2ui64, what: "with interest retention what is skipped is deleted: ${left} left");
+    Unit u = must(r: js.deleteStream(name: "RI"), what: "deleteStream");
+    u = must(r: js.deleteStream(name: "RS"), what: "deleteStream");
     return failed;
 }
 

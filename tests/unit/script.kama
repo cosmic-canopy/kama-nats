@@ -1,0 +1,96 @@
+import { std::collections::DynamicArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Locked, std::concurrent::Isolate,
+         std::time::Duration, std::time::sleep, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::wire::Core,
+         nats::jetstream::JetStream, textOf, words, fakeClient, infoOf };
+export { Script };
+
+// A server that answers by a script, one word for each message that comes, and then the last word again:
+//   e<code>     a refusal
+//   ack         the message is kept, as the seventh
+//   level<n>    a consumer's report by a server of this API level; without a number, of one that says none
+//   put         a consumer's report after a reset
+//   503         nobody there
+//   text        something else
+//   -           nothing
+type resource Player {
+    Locked<Core> core;
+    DynamicArray<string> script;
+    Sender<string> notes;
+    isize turn = 0;
+    int64 mux = 0i64;
+    public ctor make(Locked<Core> core, DynamicArray<string> script, Sender<string> notes) { this.core = give core; this.script = give script; this.notes = give notes; }
+
+    fn void answer(const ref string to) {
+        isize n = this.turn;
+        if (n >= this.script.length()) { n = this.script.length() - 1; }
+        this.turn = this.turn + 1;
+        string word = copy this.script[n];
+        if (word == "-") { return; }
+        int32 code = 0;
+        string body = "";
+        if (word == "503") { code = 503; }
+        else if (word == "text") { body = "hello"; }
+        else if (word == "ack") { body = "{\"stream\":\"S\",\"seq\":7}"; }
+        else if (word == "level") { body = "{\"name\":\"c\",\"config\":{\"durable_name\":\"c\"}}"; }
+        else if (word == "put") { body = "{\"name\":\"c\",\"delivered\":{\"consumer_seq\":0,\"stream_seq\":4},\"reset_seq\":5}"; }
+        else if (word.startsWith(prefix: "level")) { string l = word.substring(start: 5, end: word.length()); body = "{\"name\":\"c\",\"config\":{\"durable_name\":\"c\",\"metadata\":{\"_nats.level\":\"${l}\"}}}"; }
+        else { string c = word.substring(start: 1, end: word.length()); body = "{\"error\":{\"code\":400,\"err_code\":${c},\"description\":\"no\"},\"stream\":\"S\",\"seq\":0}"; }
+        DynamicArray<uint8> data = DynamicArray.empty();
+        data.addAll(items: body.bytes());
+        isize size = data.length();
+        borrow this.core.lock().value() as c { c.deliver(sid: this.mux, message: Message.make(subject: copy to, reply: "", headers: Headers.empty(), status: StatusLine.make(code: code, text: ""), data: give data, wireSize: size)); }
+    }
+    // What each message is, as "subject: header, header: payload", to the notes, until one comes to `stop`.
+    public unsafe fn void run() {
+        while (true) {
+            DynamicArray<uint8> out = DynamicArray.empty();
+            borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+            string note = "";
+            string to = "";
+            // 1 in the headers, 2 before the payload.
+            int32 part = 0;
+            foreach (string line in textOf(bytes: out.view()).split(separator: "\r\n")) {
+                if (part == 1) {
+                    if (line.length() == 0) { part = 2; } else if (line != "NATS/1.0") { note = note.concat(other: " ").concat(other: line).concat(other: ","); }
+                    continue;
+                }
+                if (part == 2) {
+                    _ = this.notes.send(item: note.concat(other: " ").concat(other: line));
+                    this.answer(to: to);
+                    part = 0;
+                    continue;
+                }
+                DynamicArray<string> w = words(text: line, separator: " ");
+                if (w[0] == "SUB") { this.mux = numberIn(s: w[w.length() - 1]); }
+                if (w[0] == "PUB" && w[1] == "stop") { return; }
+                if (w[0] == "PUB" || w[0] == "HPUB") { note = w[1].concat(other: ":"); to = copy w[2]; part = 2; if (w[0] == "HPUB") { part = 1; } }
+            }
+            sleep(d: Duration.fromMillis(ms: 1i64));
+        }
+    }
+}
+fn int64 numberIn(const ref string s) { int64 n = 0i64; foreach (uint8 b in s) { if (b >= 48ui8 && b <= 57ui8) { n = n * 10i64 + cast<int64>(b - 48ui8); } } return n; }
+fn void play(Locked<Core> core, DynamicArray<string> script, Sender<string> notes) { Player p = Player.make(core: give core, script: give script, notes: give notes); p.run(); }
+
+type resource Script {
+    Client client;
+    Receiver<string> notes;
+    Isolate server;
+    // Its words, separated by blanks.
+    public ctor make(const ref string script) {
+        Locked<Core> core = Locked.make(value: Core.make(limit: 100000000i64, inbox: "_INBOX"));
+        ServerInfo info = infoOf(json: "{\"max_payload\":1000,\"headers\":true}");
+        borrow core.lock().value() as c { c.openFirst(info: give info, place: "one:1"); }
+        this.client = fakeClient(core: copy core);
+        Channel<string> ch = Channel.bounded(capacity: 100);
+        this.notes = ch.receiver();
+        Isolate i = spawn play(core: give core, script: words(text: script, separator: " "), notes: ch.sender());
+        this.server = give i;
+    }
+    public fn JetStream jetStream() { JetStream js = JetStream.of(client: copy this.client); _ = js.setTimeout(limit: Duration.fromMillis(ms: 1500i64)); return give js; }
+    // The messages that came since the last time, each on a line.
+    public fn string came() {
+        string all = "";
+        while (true) { match (this.notes.tryRecv()) { case Ok(value: s): { all = all.concat(other: s).concat(other: "\n"); } case Err(error: e): { return give all; } }; }
+    }
+    ~Script() { _ = this.client.publishText(subject: "stop", text: ""); }
+}

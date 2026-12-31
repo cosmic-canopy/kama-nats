@@ -317,6 +317,10 @@ fn uint8 main() {
   those from a sequence or a time on, of one subject if you like, and `getLastMessages(stream:, subjects:, asOf:)` the last one of
   each of up to 1,024 subjects, now or at a point in the past. Both give `StoredMessages`: call `next()` until it says `None`. They ask
   for up to 1,000 messages or 8 MiB at a time, and need a stream with `setAllowDirect(on: true)`.
+- **Beginning again.** `resetConsumer(stream:, name:)` puts a consumer back to after what is acknowledged, and
+  `resetConsumerTo(stream:, name:, sequence:)` to any message, if it delivers all or from a start, without making it anew and under those who read
+  it (nats-server 2.14). The login needs `$JS.API.CONSUMER.INFO.<stream>.<consumer>` too, as the consumer is asked for first. **Going forward skips
+  without a word**, also past the stream's end; with `Retention::Interest` what is skipped is deleted.
 - **Managing.** Streams, consumers and stored messages can be made, changed, listed, purged, paused and deleted. A server
   setting this version has no name for goes through `setField(name:, json:)`.
 

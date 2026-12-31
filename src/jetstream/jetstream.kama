@@ -7,6 +7,8 @@ export { JetStream, StoredMessage, AccountInfo, Purge, wholeNumber };
 
 // How many requests for the last message of a subject are on their way at once (`lastOfEach`).
 comptime isize AHEAD = 64;
+// The API level of a server that resets consumers: 2.14 has 4, and 2.12 has 3.
+comptime uint64 RESETS = 4ui64;
 
 // nats::jetstream — streams: messages that the server keeps, and consumers that read them at their own pace and
 // acknowledge them.
@@ -339,6 +341,29 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
         Optional<NatsError> wrong = bothNames(stream: stream, consumer: name);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
         return done(got: this.api.call(verb: "CONSUMER.PAUSE.".concat(other: stream).concat(other: ".").concat(other: name), body: body));
+    }
+    // Have a consumer begin again after the last message before which all are acknowledged: what it delivered since comes again, as if for the
+    // first time. The report says where it is now. From nats-server 2.14, which is asked for first; after a `Timeout` it may have been done,
+    // and may be done again.
+    //
+    // Whoever reads it goes on from the new place, but first hands out what they had asked for ahead.
+    public fn Result<ConsumerInfo, NatsError> resetConsumer(const ref string stream, const ref string name) { return this.resetting(stream: stream, name: name, body: ""); }
+    // The same from the message with this sequence on, before or after where it was. One that starts elsewhere than at the first message goes
+    // no further back than its start, and one that starts at the last or at new ones cannot be moved so (`Api`, 10204).
+    //
+    // Of what it goes past nobody is told: a sequence after the stream's last is taken, and all until then will be skipped, which only
+    // going back mends. In a stream with Retention::Interest what is skipped counts as acknowledged, and is deleted.
+    public fn Result<ConsumerInfo, NatsError> resetConsumerTo(const ref string stream, const ref string name, uint64 sequence) {
+        // To the server it would mean the same as none.
+        if (sequence == 0ui64) { return Result::Err(error: NatsError::Usage(detail: "a stream's first sequence is 1")); }
+        return this.resetting(stream: stream, name: name, body: "{\"seq\":${sequence}}");
+    }
+    fn Result<ConsumerInfo, NatsError> resetting(const ref string stream, const ref string name, const ref string body) {
+        // An older server says nothing to a reset, and neither does any when there is no such consumer.
+        Result<ConsumerInfo, NatsError> known = this.consumerInfo(stream: stream, name: name);
+        ConsumerInfo report = match (give known) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
+        if (report.serverLevel() < RESETS) { return Result::Err(error: NatsError::Usage(detail: "a consumer can be reset from nats-server 2.14 on, and the server that has this one is older")); }
+        return consumerIn(got: this.api.call(verb: "CONSUMER.RESET.".concat(other: stream).concat(other: ".").concat(other: name), body: body));
     }
     // Have the pinned reader of a consumer (PriorityPolicy::PinnedClient) served no longer, whoever it is, and the next of those who wait
     // in its place. A reader that ends says so with this, once it has dealt with what it had: else the others wait until the pin

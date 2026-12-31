@@ -1,7 +1,7 @@
 // The package's hermetic tests: one program, one `xxxTests()` per area, exit 0 when every case holds. No server and no
 // network. They reach what the package keeps to itself, so tools/test.sh builds them together with src/ as one package
 // (see there). What needs a server is in tests/integration. A failing case prints its name.
-import { core::println, readerTests, textTests, urlTests, configTests, keyTests, coreTests, poolTests, streamTests, wireTests, pullTests, objectTests, serviceTests, manyTests, batchTests, mirrorTests };
+import { core::println, readerTests, textTests, urlTests, configTests, keyTests, coreTests, poolTests, streamTests, wireTests, pullTests, objectTests, serviceTests, manyTests, batchTests, mirrorTests, resetTests };
 
 fn uint8 main() {
     int32 failed = 0;
@@ -19,6 +19,7 @@ fn uint8 main() {
     failed = failed + manyTests();
     failed = failed + batchTests();
     failed = failed + mirrorTests();
+    failed = failed + resetTests();
     failed = failed + wireTests();
     if (failed != 0) { println(s: "unit tests: ${failed} failed"); return 1; }
     println(s: "unit tests: OK");

@@ -4,7 +4,7 @@ import { core::println, std::collections::DynamicArray, std::concurrent::Isolate
          nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo,
          nats::jetstream::Messages, nats::jetstream::OrderedMessages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PublishOptions, nats::jetstream::ConsumeOptions,
          nats::jetstream::Deliver, nats::jetstream::ReplicaInfo, nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry,
-         check, same, ms, secs, Server, configFor, connectWith, freePorts, must };
+         check, same, ms, secs, Server, configFor, connectWith, freePorts, versionAtLeast, must };
 export { streamClusterTests, again, memberConfig };
 
 fn string memberConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
@@ -133,6 +133,7 @@ fn int32 streamClusterTests() {
     }
     if (dead >= 0) { servers[dead].launch(); }
     failed = failed + manyThroughLoss(js: js, servers: servers);
+    failed = failed + resetThroughLoss(js: js, servers: servers);
     failed = failed + orphaned(js: js, servers: servers);
     conn.close();
     return failed;
@@ -200,6 +201,43 @@ fn int32 manyThroughLoss(ref JetStream js, ref DynamicArray<Server> servers) {
     return failed + check(ok: lacking == 0, what: "with every key there, but for ${lacking} times");
 }
 
+// A consumer that is reset stays where it was put when its leader dies at once.
+fn int32 resetThroughLoss(ref JetStream js, ref DynamicArray<Server> servers) {
+    if (!versionAtLeast(minor: 14)) { return 0; }
+    Instant from = monotonicNow();
+    // One that nobody else reads, so that it stays where it is.
+    ConsumerConfig still = ConsumerConfig.durable(name: "still");
+    Result<ConsumerInfo, NatsError> put = js.createConsumer(stream: "S", config: still);
+    while (again(r: put, from: from)) { put = js.createConsumer(stream: "S", config: still); }
+    put = js.resetConsumerTo(stream: "S", name: "still", sequence: 501ui64);
+    while (again(r: put, from: from)) { put = js.resetConsumerTo(stream: "S", name: "still", sequence: 501ui64); }
+    ConsumerInfo info = must(r: give put, what: "resetConsumerTo");
+    // Not how many are to come: a server that was a message behind when it counted them stays one short.
+    uint64 told = info.deliveredSequence(); uint64 acked = info.ackedSequence();
+    int32 failed = check(ok: told == 500ui64 && acked == 500ui64, what: "a consumer of three replicas is reset: delivered ${told}, acknowledged ${acked}");
+    string leader = info.leader();
+    isize k = 0;
+    while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { break; } k = k + 1; }
+    failed = failed + check(ok: k < 3, what: "a consumer has a leader: ${leader}");
+    if (k >= 3) { return failed; }
+    servers[k].kill();
+    from = monotonicNow();
+    Result<ConsumerInfo, NatsError> known = js.consumerInfo(stream: "S", name: "still");
+    while (again(r: known, from: from)) { known = js.consumerInfo(stream: "S", name: "still"); }
+    info = must(r: give known, what: "consumerInfo");
+    uint64 at = info.ackedSequence();
+    failed = failed + check(ok: at == 500ui64 && info.leader() != leader, what: "and is there when its leader has died: ${at}");
+    uint64 first = 0ui64;
+    from = monotonicNow();
+    while (first == 0ui64 && from.elapsed().asSecs() < 30i64) {
+        Result<Optional<Delivery>, NatsError> got = js.consumer(stream: "S", name: "still").next(timeout: secs(n: 2i64));
+        first = match (give got) { case Ok(value: o): match (o) { case Some(value: d): d.sequence(); case None: 0ui64; }; case Err(error: e): { sleep(d: ms(n: 200i64)); := 0ui64; } };
+    }
+    servers[k].launch();
+    // One that was on its way when a try ended comes again later, so it may not be the first; but none before it comes.
+    return failed + check(ok: first >= 501ui64, what: "and goes on from there: ${first}");
+}
+
 // An ordered reader whose consumer's server dies for good, while its own connection stays up: nothing but silence tells it.
 fn int32 orphaned(ref JetStream js, ref DynamicArray<Server> servers) {
     if (!whole(js: js)) { return check(ok: false, what: "the stream has its three replicas again"); }
@@ -224,6 +262,7 @@ fn int32 orphaned(ref JetStream js, ref DynamicArray<Server> servers) {
         made = made + 1;
         if (home < 0) { return check(ok: false, what: "the ordered consumer has a server"); }
         if (home != k) {
+            uint64 before = infoOf(js: js).state().lastSequence;
             servers[home].kill();
             Instant from = monotonicNow();
             uint64 at = 0ui64;
@@ -233,7 +272,8 @@ fn int32 orphaned(ref JetStream js, ref DynamicArray<Server> servers) {
             Optional<Delivery> got = must(r: reader.next(timeout: Optional::Some(value: secs(n: 45i64))), what: "ordered, its server dead");
             uint64 came = match (got) { case Some(value: d): d.sequence(); case None: 0ui64; };
             int64 took = from.elapsed().asMillis();
-            return check(ok: at > 0ui64 && came == at, what: "an ordered reader outlives its consumer's server: ${came} for ${at} after ${took} ms");
+            // One that nobody acknowledged may have been kept, and then it is the first of two.
+            return check(ok: at > before && came == before + 1ui64, what: "an ordered reader outlives its consumer's server: ${came} after ${before}, of ${at}, in ${took} ms");
         }
         tries = tries + 1;
     }

@@ -1,0 +1,40 @@
+import { std::time::Instant, std::time::monotonicNow, nats::NatsError, nats::jetstream::JetStream, nats::jetstream::ConsumerInfo, check, same, Script };
+export { resetTests };
+
+// Resetting a consumer. The server is asked first what it can do, for one that cannot says nothing.
+
+fn string outcome(Result<ConsumerInfo, NatsError> r) {
+    return match (give r) {
+        case Ok(value: i): { uint64 d = i.deliveredSequence(); := "after ${d}"; }
+        case Err(error: e): { int32 c = e.apiCode(); if (c != 0) { return "${c}"; } := e.message(); }
+    };
+}
+// How a reset fares, and what the server was sent for it.
+fn string one(const ref string script) {
+    Script s = Script.make(script: script);
+    JetStream js = s.jetStream();
+    string o = outcome(r: js.resetConsumer(stream: "S", name: "c"));
+    return o.concat(other: "\n").concat(other: s.came());
+}
+comptime string ASKED = "$JS.API.CONSUMER.INFO.S.c: \n";
+comptime string OLD = "a consumer can be reset from nats-server 2.14 on, and the server that has this one is older\n";
+
+fn int32 resetTests() {
+    int32 failed = 0;
+    failed = failed + same(got: one(script: "level4 put"), want: "after 4\n".concat(other: ASKED).concat(other: "$JS.API.CONSUMER.RESET.S.c: \n"), what: "a reset");
+    failed = failed + same(got: one(script: "level12 put"), want: "after 4\n".concat(other: ASKED).concat(other: "$JS.API.CONSUMER.RESET.S.c: \n"), what: "a reset by a server that is newer than this client");
+    failed = failed + same(got: one(script: "level3"), want: OLD.concat(other: ASKED), what: "a reset by nats-server 2.12");
+    failed = failed + same(got: one(script: "level"), want: OLD.concat(other: ASKED), what: "a reset by a server that does not say its level");
+    failed = failed + same(got: one(script: "levelX"), want: OLD.concat(other: ASKED), what: "a level that is no number");
+    failed = failed + same(got: one(script: "e10014"), want: "10014\n".concat(other: ASKED), what: "a reset of no consumer");
+    failed = failed + same(got: one(script: "level5 e10204"), want: "10204\n".concat(other: ASKED).concat(other: "$JS.API.CONSUMER.RESET.S.c: \n"), what: "a reset that the server refuses");
+    failed = failed + same(got: one(script: "level5 -"), want: "timed out\n".concat(other: ASKED).concat(other: "$JS.API.CONSUMER.RESET.S.c: \n"), what: "a reset without an answer");
+    Script s = Script.make(script: "level4 put");
+    JetStream js = s.jetStream();
+    failed = failed + same(got: outcome(r: js.resetConsumerTo(stream: "S", name: "c", sequence: 0ui64)), want: "a stream's first sequence is 1", what: "a reset to 0");
+    failed = failed + check(ok: outcome(r: js.resetConsumerTo(stream: "S", name: "c.d", sequence: 1ui64)).startsWith(prefix: "a consumer cannot be named"), what: "no consumer's name");
+    failed = failed + same(got: s.came(), want: "", what: "nothing is sent for either");
+    failed = failed + same(got: outcome(r: js.resetConsumerTo(stream: "S", name: "c", sequence: 18446744073709551615ui64)), want: "after 4", what: "a reset to a place");
+    failed = failed + same(got: s.came(), want: ASKED.concat(other: "$JS.API.CONSUMER.RESET.S.c: {\"seq\":18446744073709551615}\n"), what: "which is said as a number");
+    return failed;
+}
