@@ -2,7 +2,7 @@ import { std::collections::ConstView, std::collections::DynamicArray, std::concu
          std::concurrent::Receiver, std::concurrent::RecvError, std::time::Duration,
          nats::NatsError, nats::Message, nats::Headers, nats::encodeHeaders, nats::checkSubject, nats::checkPattern, nats::checkQueue,
          nats::ServerInfo, nats::ServerUrl, nats::parseServers, nats::Event, nats::Status, nats::Stats, nats::Subscription, nats::Events, nats::Answers, nats::ManyOptions,
-         nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Deadline, nats::wire::Renewals };
+         nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Asked, nats::wire::Deadline, nats::wire::Renewals };
 export { Client, PendingReply };
 
 // A connection, as everyone but its owner uses it: publish, subscribe, request. `Connection.client` makes one, and
@@ -65,23 +65,28 @@ type resource Client implements Sendable, Copyable<This>(bare: give) {
     unsafe fn Result<Unit, NatsError> send(const ref string subject, const ref string reply, ConstView<uint8> headers, ConstView<uint8> data, Duration most) {
         Optional<NatsError> wrong = checkSubject(s: subject);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
-        Deadline deadline = Deadline.none();
+        Deadline until = Deadline.none();
         while (true) {
             Result<Put, NatsError> put = Result::Ok(value: Put::Quiet);
             borrow this.core.lock().value() as c { put = c.publish(subject: subject, reply: reply, headers: headers, data: data); }
             Put p = match (give put) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: give e); } };
             if (p == Put::Wake) { this.waker.wake(); }
             if (p != Put::Full) { return Result::Ok(value: Unit::Unit); }
-            if (!deadline.isBounded()) { deadline = Deadline.after(span: most); }
-            Duration left = deadline.remaining();
-            if (left.asNanos() <= 0i64) { return Result::Err(error: NatsError::PendingFull); }
-            Channel<Bell> ch = Channel.bounded(capacity: 1);
-            Receiver<Bell> room = ch.receiver();
-            borrow this.core.lock().value() as c { c.awaitRoom(bytes: cast<int64>(headers.length() + data.length()), bell: ch.sender()); }
-            // What is in the way may be another call's, which has not woken the driver yet.
-            this.waker.wake();
-            Result<Bell, RecvError> rung = room.recvTimeout(timeout: left);
+            if (!until.isBounded()) { until = Deadline.after(span: most); }
+            if (!this.awaitRoom(bytes: headers.length() + data.length(), until: until)) { return Result::Err(error: NatsError::PendingFull); }
         }
+    }
+    // Wait until there may be room for so much more: false when the time was over before.
+    unsafe fn bool awaitRoom(isize bytes, Deadline until) {
+        Duration left = until.remaining();
+        if (left.asNanos() <= 0i64) { return false; }
+        Channel<Bell> ch = Channel.bounded(capacity: 1);
+        Receiver<Bell> room = ch.receiver();
+        borrow this.core.lock().value() as c { c.awaitRoom(bytes: cast<int64>(bytes), bell: ch.sender()); }
+        // What is in the way may be another call's, which has not woken the driver yet.
+        this.waker.wake();
+        Result<Bell, RecvError> rung = room.recvTimeout(timeout: left);
+        return true;
     }
 
     // ---- Subscribe ----
@@ -151,14 +156,21 @@ type resource Client implements Sendable, Copyable<This>(bare: give) {
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
         DynamicArray<uint8> block = encodeHeaders(headers: headers);
         Channel<Answer> ch = Channel.bounded(capacity: 1);
-        Result<string, NatsError> asked = Result::Ok(value: "");
-        borrow this.core.lock().value() as c { asked = c.expect(subject: subject, done: ch.sender()); }
-        string reply = match (give asked) { case Ok(value: r): give r; case Err(error: e): { return Result::Err(error: give e); } };
-        Result<Unit, NatsError> sent = this.send(subject: subject, reply: reply, headers: block.view(), data: data, most: most);
-        // `expect` may have written the frame that subscribes to the answers, and then this publish found bytes before it.
-        this.waker.wake();
-        PendingReply pending = PendingReply.make(core: copy this.core, answer: ch.receiver(), reply: give reply);
-        return match (give sent) { case Ok(value: u): Result::Ok(value: give pending); case Err(error: e): { PendingReply unsent = give pending; := Result::Err(error: give e); } };
+        Deadline until = Deadline.none();
+        while (true) {
+            Result<Asked, NatsError> asked = Result::Ok(value: Asked::Full);
+            borrow this.core.lock().value() as c { asked = c.request(subject: subject, headers: block.view(), data: data, done: ch.sender()); }
+            Asked a = match (give asked) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: give e); } };
+            match (a) {
+                case Sent(token: t, wake: w): {
+                    if (w) { this.waker.wake(); }
+                    return Result::Ok(value: PendingReply.make(core: copy this.core, answer: ch.receiver(), token: t));
+                }
+                case Full: { }
+            };
+            if (!until.isBounded()) { until = Deadline.after(span: most); }
+            if (!this.awaitRoom(bytes: block.length() + data.length(), until: until)) { return Result::Err(error: NatsError::PendingFull); }
+        }
     }
 
     // ---- Many answers ----
@@ -285,10 +297,10 @@ type resource Client implements Sendable, Copyable<This>(bare: give) {
 type resource PendingReply implements Sendable {
     Locked<Core> core;
     Receiver<Answer> answer;
-    string reply;
+    uint64 token;
     bool settled = false;
 
-    ctor make(Locked<Core> core, Receiver<Answer> answer, string reply) { this.core = give core; this.answer = give answer; this.reply = give reply; }
+    ctor make(Locked<Core> core, Receiver<Answer> answer, uint64 token) { this.core = give core; this.answer = give answer; this.token = token; }
     friend Client::ask[make];
 
     // The first answer, waiting up to `timeout` for it. After `Timeout` it may be waited for again; any other answer is the
@@ -320,6 +332,6 @@ type resource PendingReply implements Sendable {
 
     unsafe ~PendingReply() {
         if (this.settled) { return; }
-        borrow this.core.lock().value() as c { c.giveUp(reply: this.reply); }
+        borrow this.core.lock().value() as c { c.giveUp(token: this.token); }
     }
 }

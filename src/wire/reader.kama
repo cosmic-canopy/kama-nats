@@ -1,4 +1,4 @@
-import { std::collections::ConstView, std::collections::View, std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned,
+import { std::collections::ConstView, std::collections::View, std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::memory::swap,
          std::encoding::utf8::decodeLossy, std::serialization::text::json::deserializeJsonBuffer,
          nats::NatsError, nats::ServerError, nats::Message, nats::Headers, nats::StatusLine, nats::readHeaders, nats::ServerInfo };
 export { Reader, Frame };
@@ -227,8 +227,10 @@ type resource Reader implements Sendable {
         this.start = at + total + 2;
         this.scanned = this.start;
         this.waiting = false;
-        string on = copy this.subject;
-        string answer = copy this.reply;
+        string on = "";
+        string answer = "";
+        swap(a: on, b: this.subject);
+        swap(a: answer, b: this.reply);
         Message m = Message.make(subject: give on, reply: give answer, headers: give headers, status: give status, data: give data, wireSize: total);
         if (garbled.length() > 0) { return Frame::Garbled(sid: this.sid, message: give m, why: give garbled); }
         return Frame::Message(sid: this.sid, message: give m);

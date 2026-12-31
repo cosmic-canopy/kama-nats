@@ -2,7 +2,7 @@ import { std::collections::ConstView, std::collections::DynamicArray, std::colle
          std::memory::swap, std::random::Rng, std::concurrent::Waker,
          nats::NatsError, nats::ServerError, nats::ServerErrorKind, nats::Message, nats::ServerInfo, nats::Event, nats::EventKind, nats::Status,
          nats::Stats, nats::Nuid, nats::ServerUrl, nats::newInbox, nats::wire::Frame };
-export { Core, Bell, Answer, Flushed, Put, Taken, keepPublishes };
+export { Core, Bell, Answer, Flushed, Put, Asked, Taken, readToken, keepPublishes };
 
 // nats::wire — what a connection's isolates share, behind one lock. Internal.
 //
@@ -26,6 +26,9 @@ type enum Flushed implements Sendable { Done, Lost, Closed }
 
 // What became of a publish: it is in `out`, and the driver must be woken or not; or there is no room now.
 type enum Put implements Sendable { Quiet, Wake, Full }
+
+// The same of a request, which is answered by this number.
+type enum Asked implements Sendable { Sent(uint64 token, bool wake), Full; }
 
 // What a subscription's `take` found beside messages.
 type enum Taken implements Sendable { Open, Over }
@@ -131,12 +134,11 @@ type enum Pushed implements Sendable { Kept, BeganDropping, Dropped }
 type resource Waiter implements Sendable {
     string subject;
     Sender<Answer> done;
-    // How many requests were published until this one was; 0 until it is.
-    int64 number = 0i64;
-    public ctor make(string subject, Sender<Answer> done) { this.subject = give subject; this.done = give done; }
+    // How many requests were published until this one was.
+    int64 number;
+    public ctor make(string subject, Sender<Answer> done, int64 number) { this.subject = give subject; this.done = give done; this.number = number; }
     public const fn const ref string on() { return this.subject; }
     public const fn int64 place() { return this.number; }
-    public fn void sent(int64 number) { this.number = number; }
     public fn void answer(Answer a) { _ = this.done.trySend(item: give a); }
 }
 
@@ -163,7 +165,7 @@ type resource Core implements Sendable {
     Deque<Ping> pings;
     int32 keepAlives = 0;
     DynamicArray<Sender<Flushed>> later;  // flushes asked for while there is no server
-    Map<string, Waiter> waiters;
+    Map<uint64, Waiter> waiters;          // by the last token of the subject that the answer comes to
     int64 muxSid = 0i64;
     string muxPrefix = "";
     DynamicArray<Sender<Bell>> room;
@@ -191,33 +193,45 @@ type resource Core implements Sendable {
 
     // Append a PUB, or a HPUB when there are headers (already encoded). The caller has checked both subjects.
     public fn Result<Put, NatsError> publish(const ref string subject, const ref string reply, ConstView<uint8> headers, ConstView<uint8> data) {
-        if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
-        isize h = headers.length();
-        isize total = h + data.length();
-        if (cast<int64>(total) > this.info.maxPayload()) { return Result::Err(error: NatsError::MaxPayload(size: cast<int64>(total), limit: this.info.maxPayload())); }
-        if (h > 0 && this.ever && !this.info.headers()) { return Result::Err(error: NatsError::Usage(detail: "this server does not take headers: they came with nats-server 2.2")); }
-        int64 waiting = this.pending();
-        if (waiting > 0i64 && waiting + cast<int64>(total) > this.limit) {
-            if (this.isPatient()) { return Result::Ok(value: Put::Full); }
-            return Result::Err(error: NatsError::PendingFull);
-        }
-        bool wake = this.out.length() == 0 && this.phase == Phase::Open;
-        this.out.reserve(n: this.out.length() + subject.length() + reply.length() + total + 48);
-        if (h > 0) { this.out.addAll(items: "HPUB ".bytes()); } else { this.out.addAll(items: "PUB ".bytes()); }
-        this.out.addAll(items: subject.bytes());
-        this.out.add(item: 32ui8);
+        Result<bool, NatsError> able = this.takes(head: headers.length(), total: headers.length() + data.length());
+        bool now = match (give able) { case Ok(value: r): r; case Err(error: e): { return Result::Err(error: give e); } };
+        if (!now) { return Result::Ok(value: Put::Full); }
+        bool wake = this.isIdle();
+        this.begin(subject: subject, more: reply.length() + headers.length() + data.length(), withHeaders: headers.length() > 0);
         if (reply.length() > 0) { this.out.addAll(items: reply.bytes()); this.out.add(item: 32ui8); }
-        if (h > 0) { this.digits(n: cast<int64>(h)); this.out.add(item: 32ui8); }
-        this.digits(n: cast<int64>(total));
-        this.line();
-        if (h > 0) { this.out.addAll(items: headers); }
-        this.out.addAll(items: data);
-        this.line();
-        if (reply.length() > 0 && this.muxSid != 0i64 && reply.startsWith(prefix: this.muxPrefix)) { this.wasAsked(reply: reply); }
-        this.counts.messagesOut = this.counts.messagesOut + 1i64;
-        this.counts.bytesOut = this.counts.bytesOut + cast<int64>(total);
+        this.finish(headers: headers, data: data);
         if (wake) { return Result::Ok(value: Put::Wake); }
         return Result::Ok(value: Put::Quiet);
+    }
+    // Whether a message of `total` bytes, `head` of them its headers, may be published now: false when there is no room for it yet.
+    fn Result<bool, NatsError> takes(isize head, isize total) {
+        if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
+        if (cast<int64>(total) > this.info.maxPayload()) { return Result::Err(error: NatsError::MaxPayload(size: cast<int64>(total), limit: this.info.maxPayload())); }
+        if (head > 0 && this.ever && !this.info.headers()) { return Result::Err(error: NatsError::Usage(detail: "this server does not take headers: they came with nats-server 2.2")); }
+        int64 waiting = this.pending();
+        if (waiting == 0i64 || waiting + cast<int64>(total) <= this.limit) { return Result::Ok(value: true); }
+        if (this.isPatient()) { return Result::Ok(value: false); }
+        return Result::Err(error: NatsError::PendingFull);
+    }
+    // Whether the driver may be asleep, with nothing to write: whoever writes the first frame wakes it.
+    const fn bool isIdle() { return this.out.length() == 0 && this.phase == Phase::Open; }
+    // A frame up to its subject, then its reply subject, if any, with a space after it, and then the rest of it.
+    fn void begin(const ref string subject, isize more, bool withHeaders) {
+        this.out.reserve(n: this.out.length() + subject.length() + more + 48);
+        if (withHeaders) { this.out.addAll(items: "HPUB ".bytes()); } else { this.out.addAll(items: "PUB ".bytes()); }
+        this.out.addAll(items: subject.bytes());
+        this.out.add(item: 32ui8);
+    }
+    fn void finish(ConstView<uint8> headers, ConstView<uint8> data) {
+        int64 total = cast<int64>(headers.length() + data.length());
+        if (headers.length() > 0) { this.digits(n: cast<int64>(headers.length())); this.out.add(item: 32ui8); }
+        this.digits(n: total);
+        this.line();
+        if (headers.length() > 0) { this.out.addAll(items: headers); }
+        this.out.addAll(items: data);
+        this.line();
+        this.counts.messagesOut = this.counts.messagesOut + 1i64;
+        this.counts.bytesOut = this.counts.bytesOut + total;
     }
 
     // Ring `bell` when there is room for `bytes` more, and then for some others: at once, if there is now.
@@ -358,11 +372,17 @@ type resource Core implements Sendable {
 
     public fn string newInbox() { return newInbox(prefix: this.inbox, ids: this.names); }
 
-    // Wait for an answer to a request about to be published to `subject`: the reply subject to publish it with. All of a
-    // connection's requests share one wildcard subscription, and the last token of the reply says whose the answer is.
-    public fn Result<string, NatsError> expect(const ref string subject, Sender<Answer> done) {
+    // Publish a request, and wait for its answer from then on. All of a connection's requests share one wildcard subscription, and the last
+    // token of the reply subject says whose the answer is. It is random, so that whoever answers one cannot answer another's.
+    //
+    // When it is refused, or there is no room, nothing was written: a frame that nobody is woken for would hold up all that follow.
+    public fn Result<Asked, NatsError> request(const ref string subject, ConstView<uint8> headers, ConstView<uint8> data, Sender<Answer> done) {
         if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
         match (this.muxRefusal) { case Some(value: e): { return Result::Err(error: NatsError::Server(error: copy e)); } case None: { } };
+        Result<bool, NatsError> able = this.takes(head: headers.length(), total: headers.length() + data.length());
+        bool now = match (give able) { case Ok(value: r): r; case Err(error: e): { return Result::Err(error: give e); } };
+        if (!now) { return Result::Ok(value: Asked::Full); }
+        bool wake = this.isIdle();
         if (this.muxSid == 0i64) {
             this.muxPrefix = this.newInbox().concat(other: ".");
             this.lastSid = this.lastSid + 1i64;
@@ -370,39 +390,32 @@ type resource Core implements Sendable {
             string all = this.muxPrefix.concat(other: "*");
             if (this.phase == Phase::Open) { this.sub(sid: this.muxSid, subject: all, queue: ""); }
         }
-        uint64 r = this.rng.next();
-        string token = "${r}";
-        while (this.waiters.contains(key: token)) { uint64 again = this.rng.next(); token = "${again}"; }
-        string reply = this.muxPrefix.concat(other: token);
-        this.waiters.put(key: give token, value: Waiter.make(subject: copy subject, done: give done));
-        return Result::Ok(value: give reply);
-    }
-    // A request was published: only now may it be answered.
-    fn void wasAsked(const ref string reply) {
-        string token = reply.substring(start: this.muxPrefix.length(), end: reply.length());
-        if (!this.waiters.contains(key: token)) { return; }
+        uint64 token = this.rng.next();
+        while (this.waiters.contains(key: token)) { token = this.rng.next(); }
+        this.begin(subject: subject, more: this.muxPrefix.length() + TOKEN + headers.length() + data.length(), withHeaders: headers.length() > 0);
+        this.out.addAll(items: this.muxPrefix.bytes());
+        writeToken(token: token, into: this.out);
+        this.out.add(item: 32ui8);
+        this.finish(headers: headers, data: data);
         this.requests = this.requests + 1i64;
         this.unanswered = this.unanswered + 1i64;
-        this.waiters.getRefMut(key: token).sent(number: this.requests);
+        this.waiters.put(key: token, value: Waiter.make(subject: copy subject, done: give done, number: this.requests));
+        return Result::Ok(value: Asked::Sent(token: token, wake: wake));
     }
-    // Stop waiting: the time passed, or the request was not sent.
-    public fn void giveUp(const ref string reply) {
-        string token = reply.substring(start: this.muxPrefix.length(), end: reply.length());
+    // Stop waiting: the time passed.
+    public fn void giveUp(uint64 token) {
         Optional<Waiter> gone = this.waiters.remove(key: token);
         match (give gone) { case Some(value: w): { this.settle(waiter: w); } case None: { } };
     }
     // One that is waited for no more.
     fn void settle(const ref Waiter waiter) {
-        if (waiter.place() == 0i64) { return; }
         this.unanswered = this.unanswered - 1i64;
         if (waiter.place() <= this.before) { this.owed = this.owed - 1i64; }
     }
 
     fn void answer(Message message) {
-        isize p = this.muxPrefix.length();
-        if (message.subject().length() <= p) { return; }
-        string token = message.subject().substring(start: p, end: message.subject().length());
-        Optional<Waiter> found = this.waiters.remove(key: token);
+        Optional<uint64> token = readToken(s: message.subject(), from: this.muxPrefix.length());
+        Optional<Waiter> found = match (token) { case Some(value: t): this.waiters.remove(key: t); case None: Optional::None; };
         match (give found) {
             case Some(value: w): { this.settle(waiter: w); w.answer(a: Answer::Got(message: give message)); }
             case None: { Message late = give message; }
@@ -649,17 +662,17 @@ type resource Core implements Sendable {
 
     // Fail the requests sent to `on`, or every one when it is "": with the server's refusal, or as closed without one.
     fn void failWaiters(const ref string on) {
-        DynamicArray<string> tokens = DynamicArray.empty();
-        foreach (string t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: copy t); } }
-        foreach (const ref string t in tokens) {
+        DynamicArray<uint64> tokens = DynamicArray.empty();
+        foreach (uint64 t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: t); } }
+        foreach (uint64 t in tokens) {
             Optional<Waiter> w = this.waiters.remove(key: t);
             match (give w) { case Some(value: x): { this.settle(waiter: x); x.answer(a: Answer::Failed(error: NatsError::Closed)); } case None: { } };
         }
     }
     fn void refuseWaiters(const ref string on, ref ServerError error) {
-        DynamicArray<string> tokens = DynamicArray.empty();
-        foreach (string t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: copy t); } }
-        foreach (const ref string t in tokens) {
+        DynamicArray<uint64> tokens = DynamicArray.empty();
+        foreach (uint64 t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: t); } }
+        foreach (uint64 t in tokens) {
             Optional<Waiter> w = this.waiters.remove(key: t);
             match (give w) { case Some(value: x): { this.settle(waiter: x); x.answer(a: Answer::Failed(error: NatsError::Server(error: copy error))); } case None: { } };
         }
@@ -731,6 +744,33 @@ type resource Core implements Sendable {
             if (same) { this.subs.getRefMut(key: sid).finishWith(error: NatsError::Server(error: copy error)); }
         }
     }
+}
+
+// A request's token: 16 hexadecimal digits, always.
+comptime isize TOKEN = 16;
+fn void writeToken(uint64 token, ref DynamicArray<uint8> into) {
+    uint64 shift = 64ui64;
+    while (shift > 0ui64) {
+        shift = shift - 4ui64;
+        uint8 digit = cast<uint8>((token >> shift) & 15ui64);
+        if (digit < 10ui8) { into.add(item: 48ui8 + digit); } else { into.add(item: 87ui8 + digit); }
+    }
+}
+// None when it is not as written above: it is no answer to anything.
+fn Optional<uint64> readToken(const ref string s, isize from) {
+    if (s.length() != from + TOKEN) { return Optional::None; }
+    uint64 token = 0ui64;
+    isize i = from;
+    while (i < s.length()) {
+        uint8 c = s[i];
+        uint64 digit = 0ui64;
+        if (c >= 48ui8 && c <= 57ui8) { digit = cast<uint64>(c - 48ui8); }
+        else if (c >= 97ui8 && c <= 102ui8) { digit = cast<uint64>(c - 87ui8); }
+        else { return Optional::None; }
+        token = (token << 4ui64) | digit;
+        i = i + 1;
+    }
+    return Optional::Some(value: token);
 }
 
 // The PUBs and HPUBs among `frames` that start at `from` or after, appended to `into`. The frames are this client's own,
