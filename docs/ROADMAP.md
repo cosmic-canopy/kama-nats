@@ -135,6 +135,8 @@ reconnects:
 The same day, with the faster code, for half an hour and with a trouble every 2 minutes: nothing wrong in 14 troubles and 24 reconnects, with 463,149
 messages stored, all of them read, 1 a second time. Memory was 11.2 MB after 5 minutes and 11.8 at the end. That is too short to show a slow leak.
 
+And as long over `wss://`: nothing wrong in 14 troubles and 26 reconnects, with 459,579 messages stored and each read once. Memory was 11.5 MB and then 12.1.
+
 ## Decisions
 
 nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, the authority. Each entry says what differs.
