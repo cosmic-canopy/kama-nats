@@ -1,0 +1,189 @@
+import { std::collections::View, std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::encoding::utf8::decodeLossy };
+export { FrameReader, FrameKind, writeFrame, HEAD_BYTES, CONTROL_BYTES };
+
+// nats::websocket — RFC 6455's frames, for the client's side. Internal.
+//
+// NATS over WebSocket is the same stream of bytes as over TCP, cut into frames anywhere: a frame may hold a part of a message,
+// or many. So where one begins and ends says nothing to what is above, and is taken out here.
+
+type enum FrameKind { Continuation, Text, Binary, Close, Ping, Pong }
+
+// The longest header a client's frame has: 2 bytes, 8 for the size, 4 for the mask.
+comptime isize HEAD_BYTES = 14;
+// The most a control frame carries.
+comptime isize CONTROL_BYTES = 125;
+
+fn uint8 codeOf(FrameKind kind) {
+    return match (kind) { case Continuation: 0ui8; case Text: 1ui8; case Binary: 2ui8; case Close: 8ui8; case Ping: 9ui8; case Pong: 10ui8; };
+}
+
+// One whole frame of `payload` at the start of `into`, which has HEAD_BYTES more than that: how long it is. `key` is 4 bytes that
+// nobody can foresee: with them every client's frame is masked, so that nobody who chooses a payload chooses what a proxy sees.
+fn isize writeFrame(View<uint8> into, FrameKind kind, ConstView<uint8> payload, ConstView<uint8> key) {
+    isize n = payload.length();
+    into[0] = 128ui8 | codeOf(kind: kind);
+    isize at = 2;
+    if (n < 126) { into[1] = 128ui8 | cast<uint8>(n); }
+    else if (n < 65536) {
+        into[1] = 254ui8;
+        into[2] = cast<uint8>(n >> 8);
+        into[3] = cast<uint8>(n & 255);
+        at = 4;
+    } else {
+        into[1] = 255ui8;
+        int64 size = cast<int64>(n);
+        isize i = 0;
+        while (i < 8) { into[2 + i] = cast<uint8>((size >> cast<int64>(56 - i * 8)) & 255i64); i = i + 1; }
+        at = 10;
+    }
+    into.slice(from: at, count: 4).copyFrom(source: key.slice(from: 0, count: 4));
+    mask(into: into.slice(from: at + 4, count: n), from: payload, a: key[0], b: key[1], c: key[2], d: key[3]);
+    return at + 4 + n;
+}
+
+// `from` with the mask over it, into as many bytes. The lengths are looked at once, not at each byte: every byte that is sent goes
+// through here, and so it is ten times as fast.
+unsafe fn void mask(View<uint8> into, ConstView<uint8> from, uint8 a, uint8 b, uint8 c, uint8 d) {
+    isize n = from.length();
+    if (into.length() != n) { panic(msg: "a mask over another length"); }
+    if (n == 0) { return; }
+    UnsafePtr<uint8> to = addr(of: into[0]);
+    UnsafeConstPtr<uint8> at = from.dataPtr();
+    isize whole = n - (n & 3);
+    isize i = 0;
+    while (i < whole) {
+        to[i] = at[i] ^ a; to[i + 1] = at[i + 1] ^ b; to[i + 2] = at[i + 2] ^ c; to[i + 3] = at[i + 3] ^ d;
+        i = i + 4;
+    }
+    if (i < n) { to[i] = at[i] ^ a; }
+    if (i + 1 < n) { to[i + 1] = at[i + 1] ^ b; }
+    if (i + 2 < n) { to[i + 2] = at[i + 2] ^ c; }
+}
+
+// Takes a server's frames out of what was read, wherever that was cut. It works in the buffer that the bytes were read into: what
+// frames carry moves to the front, over their headers. So nothing is ever reserved for a size that a frame names, and there is no
+// limit on one but what the reader of the protocol has on a message.
+//
+// The first error is final, and so is a CLOSE: nothing after it is looked at.
+type resource FrameReader implements Sendable {
+    FixedArray<uint8> head;         // the header so far, which may come in pieces
+    isize headBytes = 0;
+    int64 left = 0i64;              // of the present frame's payload
+    bool inside = false;            // a data frame, whose payload is under way
+    bool open = false;              // a message in fragments, which has not ended
+    bool controlling = false;       // a control frame, whose payload is under way
+    uint8 code = 0ui8;
+    DynamicArray<uint8> control;    // its payload so far
+    DynamicArray<uint8> pinged;     // what the last PING had, until it is taken
+    bool owesPong = false;
+    bool closed = false;
+    int32 status = 1005;            // CLOSE's code; 1005 when it has none
+    string words = "";
+    string wrong = "";
+
+    public ctor make() { this.head = FixedArray.make(size: 10); this.control = DynamicArray.empty(); this.pinged = DynamicArray.empty(); }
+
+    public const fn bool isClosed() { return this.closed; }
+    public const fn int32 closeCode() { return this.status; }
+    public const fn const ref string closeWords() { return this.words; }
+    // What is wrong with what the server sent; "" for nothing.
+    public const fn const ref string broken() { return this.wrong; }
+    public const fn bool isOver() { return this.closed || this.wrong.length() > 0; }
+
+    // Whether a PING waits for its PONG; if so its bytes go into `into`, which is empty. Only the last one does (RFC 6455, 5.5.3), so
+    // whoever sends them without end does not fill the memory.
+    public fn bool takePing(ref DynamicArray<uint8> into) {
+        if (!this.owesPong) { return false; }
+        this.owesPong = false;
+        into.addAll(items: this.pinged.view());
+        return true;
+    }
+
+    // Take the frames out of `bytes`: how many bytes of payload are at its front now.
+    public fn isize take(View<uint8> bytes) {
+        isize n = bytes.length();
+        isize at = 0;
+        isize kept = 0;
+        while (at < n && !this.isOver()) {
+            if (this.inside) {
+                isize some = n - at;
+                if (cast<int64>(some) > this.left) { some = cast<isize>(this.left); }
+                bytes.copyWithin(from: at, to: kept, count: some);
+                at = at + some; kept = kept + some;
+                this.left = this.left - cast<int64>(some);
+                if (this.left == 0i64) { this.inside = false; }
+                continue;
+            }
+            if (this.controlling) {
+                while (at < n && this.left > 0i64) { this.control.add(item: bytes[at]); at = at + 1; this.left = this.left - 1i64; }
+                if (this.left == 0i64) { this.endControl(); }
+                continue;
+            }
+            this.head[this.headBytes] = bytes[at];
+            this.headBytes = this.headBytes + 1;
+            at = at + 1;
+            if (this.headBytes == this.headSize()) { this.begin(); }
+        }
+        return kept;
+    }
+
+    // How long this header is, as far as its second byte says.
+    fn isize headSize() {
+        if (this.headBytes < 2) { return 2; }
+        uint8 size = this.head[1] & 127ui8;
+        if (size == 126ui8) { return 4; }
+        if (size == 127ui8) { return 10; }
+        return 2;
+    }
+
+    // A whole header.
+    fn void begin() {
+        isize count = this.headBytes;
+        this.headBytes = 0;
+        uint8 first = this.head[0];
+        uint8 second = this.head[1];
+        bool last = (first & 128ui8) != 0ui8;
+        this.code = first & 15ui8;
+        if ((first & 112ui8) != 0ui8) { this.wrong = "a frame has a bit set that means an extension, and none was agreed on"; return; }
+        if ((second & 128ui8) != 0ui8) { this.wrong = "a frame is masked, which a server's never is"; return; }
+        this.left = cast<int64>(second & 127ui8);
+        if (count > 2) {
+            this.left = 0i64;
+            // The highest bit must be 0, so that it is a number.
+            if (count == 10 && this.head[2] > 127ui8) { this.wrong = "a frame's size is not a number"; return; }
+            isize i = 2;
+            while (i < count) { this.left = (this.left << 8) | cast<int64>(this.head[i]); i = i + 1; }
+        }
+        if (this.code >= 8ui8) {
+            if (this.code > 10ui8) { this.wrong = "a frame is of an unknown kind"; return; }
+            if (!last) { this.wrong = "a control frame is in fragments"; return; }
+            if (this.left > cast<int64>(CONTROL_BYTES)) { this.wrong = "a control frame is longer than 125 bytes"; return; }
+            this.control.clear();
+            this.controlling = true;
+            if (this.left == 0i64) { this.endControl(); }
+            return;
+        }
+        if (this.code > 2ui8) { this.wrong = "a frame is of an unknown kind"; return; }
+        if (this.code == 0ui8 && !this.open) { this.wrong = "a frame goes on with a message that did not begin"; return; }
+        if (this.code != 0ui8 && this.open) { this.wrong = "a message begins before the last one has ended"; return; }
+        this.open = !last;
+        this.inside = this.left > 0i64;
+    }
+
+    fn void endControl() {
+        this.controlling = false;
+        if (this.code == 9ui8) {
+            this.pinged.clear();
+            this.pinged.addAll(items: this.control.view());
+            this.owesPong = true;
+        }
+        if (this.code != 8ui8) { return; }
+        isize n = this.control.length();
+        if (n == 1) { this.wrong = "a CLOSE has half a code"; return; }
+        this.closed = true;
+        if (n >= 2) {
+            this.status = cast<int32>(this.control[0]) * 256 + cast<int32>(this.control[1]);
+            this.words = decodeLossy(bytes: this.control.slice(from: 2, count: n - 2));
+        }
+    }
+}

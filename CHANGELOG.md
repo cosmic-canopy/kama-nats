@@ -7,6 +7,9 @@ All notable changes to this package are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- **WebSocket connections**: `ws://` and `wss://`, with a path and a query for a proxy that goes by them. `Config.setWebSocketHeader` sets a header of
+  the HTTP request that opens one, and `Config.setWebSocketHeaders` takes a `WebSocketHeaders` of yours that is asked at every connect, for a token that runs
+  out. `NatsError::WebSocket` says what was wrong with the answer. Without compression.
 - **Another connection when asked**: `Client.reconnect`, for a renewed login, or to go to another server. Nothing that was published is
   lost, nor a message of a queue group, and requests under way get their answers.
 - **Other servers while it runs**: `Client.setServers`, from the next connect on.

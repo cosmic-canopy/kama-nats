@@ -1,0 +1,739 @@
+import { std::collections::ConstView, std::collections::View, std::collections::DynamicArray, std::collections::FixedArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+         std::concurrent::Isolate, std::concurrent::Locked, std::encoding::hex::decode, std::encoding::utf8::decodeLossy, std::io::IoError, std::io::IoErrorKind, std::memory::Owned,
+         std::net::TcpListener, std::net::TcpStream, std::net::SocketAddr, std::time::Duration, std::time::Instant, std::time::monotonicNow,
+         nats::NatsError, nats::Transport, nats::Headers, nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Message, nats::Events, nats::EventKind,
+         nats::ServerUrl, nats::WebSocketHeaders, nats::wire::hostLine,
+         nats::websocket::FrameReader, nats::websocket::FrameKind, nats::websocket::writeFrame, nats::websocket::HEAD_BYTES, nats::websocket::Upgrade, nats::websocket::acceptFor,
+         nats::websocket::WebSocketTransport, rfcKey, rfcAccept, rfcFrame, check, same, textOf };
+export { websocketTests };
+
+// WebSocket: its frames, the request that opens one, the transport over one that is played in memory, and whole connections to a
+// server that is played on loopback. What a real server does is in tests/integration.
+
+fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
+fn DynamicArray<uint8> bytesOf(const ref string text) { DynamicArray<uint8> b = DynamicArray.empty(); b.addAll(items: text.bytes()); return give b; }
+fn DynamicArray<uint8> hexed(const ref string text) { return match (decode(text: text)) { case Ok(value: b): give b; case Err(error: e): { panic(msg: "not hex"); } }; }
+fn DynamicArray<uint8> pattern(isize n) { DynamicArray<uint8> b = DynamicArray.empty(); while (b.length() < n) { b.add(item: cast<uint8>(b.length() % 251)); } return give b; }
+
+// A frame as a server sends it. `first` is its first byte: 130 is a whole binary one.
+fn void frameTo(ref DynamicArray<uint8> into, uint8 first, ConstView<uint8> payload) {
+    isize n = payload.length();
+    into.add(item: first);
+    if (n < 126) { into.add(item: cast<uint8>(n)); }
+    else if (n < 65536) { into.add(item: 126ui8); into.add(item: cast<uint8>(n / 256)); into.add(item: cast<uint8>(n % 256)); }
+    else { into.add(item: 127ui8); int32 i = 0; while (i < 5) { into.add(item: 0ui8); i = i + 1; } into.add(item: cast<uint8>(n / 65536)); into.add(item: cast<uint8>(n / 256 % 256)); into.add(item: cast<uint8>(n % 256)); }
+    into.addAll(items: payload);
+}
+fn DynamicArray<uint8> frame(uint8 first, const ref string text) { DynamicArray<uint8> b = DynamicArray.empty(); frameTo(into: b, first: first, payload: text.bytes()); return give b; }
+
+// The frames a client sent, taken apart from the start by the RFC's words, and not by the code that made them: each its kind and its payload.
+type resource Sent {
+    DynamicArray<uint8> kinds;
+    DynamicArray<DynamicArray<uint8>> payloads;
+    isize whole = 0;
+    isize part = 0;
+    bool wrong = false;
+    public ctor from(ConstView<uint8> b) { this.kinds = DynamicArray.empty(); this.payloads = DynamicArray.empty(); this.read(b: b); }
+    fn void read(ConstView<uint8> b) {
+        isize at = 0;
+        while (b.length() - at >= 6) {
+            if (b[at] < 128ui8 || b[at + 1] < 128ui8) { this.wrong = true; return; }
+            isize n = cast<isize>(b[at + 1] & 127ui8);
+            isize head = 2;
+            if (n == 126) { n = cast<isize>(b[at + 2]) * 256 + cast<isize>(b[at + 3]); head = 4; if (n < 126) { this.wrong = true; } }
+            else if (n == 127) {
+                if (b.length() - at < 14) { return; }
+                n = 0; head = 10;
+                isize i = 2;
+                while (i < 10) { n = n * 256 + cast<isize>(b[at + i]); i = i + 1; }
+                if (n < 65536) { this.wrong = true; }
+            }
+            if (b.length() - at < head + 4 + n) { if (b.length() - at > head + 4) { this.part = b.length() - at - head - 4; } return; }
+            DynamicArray<uint8> p = DynamicArray.empty();
+            isize k = 0;
+            while (k < n) { p.add(item: b[at + head + 4 + k] ^ b[at + head + (k % 4)]); k = k + 1; }
+            this.kinds.add(item: b[at] - 128ui8);
+            this.payloads.add(item: give p);
+            at = at + head + 4 + n;
+            this.whole = at;
+        }
+    }
+    // How many frames, how many bytes they were, how much payload came of the one after, and whether anything was not as a client's
+    // frame must be.
+    public const fn isize count() { return this.kinds.length(); }
+    public const fn isize wholeBytes() { return this.whole; }
+    public const fn isize partOfNext() { return this.part; }
+    public const fn bool isWrong() { return this.wrong; }
+    public const fn uint8 kind(isize index) { return this.kinds[index]; }
+    public const fn const ref DynamicArray<uint8> payload(isize index) { return this.payloads[index]; }
+    // What its data frames carry, one after the other.
+    public const fn DynamicArray<uint8> data() {
+        DynamicArray<uint8> all = DynamicArray.empty();
+        isize i = 0;
+        while (i < this.count()) { if (this.kinds[i] == 2ui8) { all.addAll(items: this.payloads[i].view()); } i = i + 1; }
+        return give all;
+    }
+    // The kinds in order, and the payload of what is no data: "2 10=Hello 8=…".
+    public const fn string shown() {
+        string all = "";
+        isize i = 0;
+        while (i < this.count()) {
+            uint8 k = this.kinds[i];
+            all = all.concat(other: "${k}");
+            if (k > 2ui8) { all = all.concat(other: "=").concat(other: decodeLossy(bytes: this.payloads[i].view())); }
+            all = all.concat(other: " ");
+            i = i + 1;
+        }
+        return give all;
+    }
+}
+
+fn int32 websocketTests() {
+    int32 failed = frames();
+    failed = failed + broken();
+    failed = failed + written();
+    failed = failed + requests();
+    failed = failed + answers();
+    failed = failed + reads();
+    failed = failed + writes();
+    failed = failed + connections();
+    failed = failed + refusals();
+    failed = failed + ends();
+    failed = failed + sources();
+    return failed;
+}
+
+// ---- Frames ----
+
+// What a reader makes of `all` when it comes in pieces of these sizes, over and over.
+fn string taken(ConstView<uint8> all, isize first, isize then) {
+    FrameReader r = FrameReader.make();
+    DynamicArray<uint8> got = DynamicArray.empty();
+    isize at = 0;
+    isize size = first;
+    while (at < all.length()) {
+        isize n = all.length() - at;
+        if (n > size) { n = size; }
+        size = then;
+        DynamicArray<uint8> piece = DynamicArray.empty();
+        piece.addAll(items: all.slice(from: at, count: n));
+        isize kept = r.take(bytes: piece.viewMut());
+        got.addAll(items: piece.slice(from: 0, count: kept));
+        at = at + n;
+    }
+    string s = textOf(bytes: got.view());
+    DynamicArray<uint8> pinged = DynamicArray.empty();
+    if (r.takePing(into: pinged)) { s = s.concat(other: "|ping ").concat(other: textOf(bytes: pinged.view())); }
+    if (r.isClosed()) { int32 c = r.closeCode(); s = s.concat(other: "|close ${c} ").concat(other: r.closeWords()); }
+    if (r.broken().length() > 0) { s = s.concat(other: "|").concat(other: r.broken()); }
+    return give s;
+}
+
+fn int32 frames() {
+    int32 failed = same(got: taken(all: hexed(text: rfcFrame(name: "text")).view(), first: 100, then: 100), want: "Hello", what: "the RFC's text frame");
+    failed = failed + same(got: taken(all: hexed(text: rfcFrame(name: "firstPart").concat(other: rfcFrame(name: "lastPart"))).view(), first: 100, then: 100), want: "Hello", what: "the RFC's fragments");
+    failed = failed + same(got: taken(all: hexed(text: rfcFrame(name: "ping")).view(), first: 100, then: 100), want: "|ping Hello", what: "the RFC's PING");
+    DynamicArray<uint8> large = hexed(text: rfcFrame(name: "head256"));
+    large.addAll(items: pattern(n: 256).view());
+    large.addAll(items: hexed(text: rfcFrame(name: "head65536")).view());
+    large.addAll(items: pattern(n: 65536).view());
+    failed = failed + check(ok: FrameReader.make().take(bytes: large.viewMut()) == 65792 && equal(a: large.slice(from: 256, count: 65536), b: pattern(n: 65536).view()), what: "the RFC's headers for 256 and 65,536 bytes");
+    // Everything a stream may have, a control frame between fragments too, cut everywhere.
+    DynamicArray<uint8> all = frame(first: 130ui8, text: "INFO {}\r\n");
+    frameTo(into: all, first: 130ui8, payload: "".bytes());
+    frameTo(into: all, first: 2ui8, payload: "one ".bytes());
+    frameTo(into: all, first: 137ui8, payload: "first".bytes());
+    frameTo(into: all, first: 0ui8, payload: "two ".bytes());
+    frameTo(into: all, first: 137ui8, payload: "last".bytes());
+    frameTo(into: all, first: 138ui8, payload: "nobody asked".bytes());
+    frameTo(into: all, first: 128ui8, payload: "three".bytes());
+    frameTo(into: all, first: 136ui8, payload: textBytes(high: 3ui8, low: 240ui8, words: "gone").view());
+    frameTo(into: all, first: 130ui8, payload: "after the end".bytes());
+    string want = "INFO {}\r\none two three|ping last|close 1008 gone";
+    isize cut = 1;
+    while (cut < all.length()) { failed = failed + same(got: taken(all: all.view(), first: cut, then: 1000), want: copy want, what: "a stream of frames cut after ${cut} bytes"); cut = cut + 1; }
+    cut = 1;
+    while (cut < 8) { failed = failed + same(got: taken(all: all.view(), first: cut, then: cut), want: copy want, what: "a stream of frames in pieces of ${cut}"); cut = cut + 1; }
+    // Each way to write a size.
+    DynamicArray<isize> lengths = sizes();
+    foreach (isize n in lengths) {
+        DynamicArray<uint8> body = pattern(n: n);
+        DynamicArray<uint8> b = DynamicArray.empty();
+        frameTo(into: b, first: 130ui8, payload: body.view());
+        FrameReader r = FrameReader.make();
+        isize kept = r.take(bytes: b.viewMut());
+        failed = failed + check(ok: kept == n && b.slice(from: 0, count: kept).length() == n && equal(a: b.slice(from: 0, count: kept), b: body.view()) && !r.isOver(), what: "a frame of ${n} bytes");
+    }
+    failed = failed + same(got: taken(all: frame(first: 136ui8, text: "").view(), first: 9, then: 9), want: "|close 1005 ", what: "a CLOSE that says nothing");
+    return failed;
+}
+fn DynamicArray<uint8> textBytes(uint8 high, uint8 low, const ref string words) { DynamicArray<uint8> b = DynamicArray.empty(); b.add(item: high); b.add(item: low); b.addAll(items: words.bytes()); return give b; }
+fn DynamicArray<isize> sizes() { DynamicArray<isize> n = DynamicArray.empty(); n.add(item: 0); n.add(item: 1); n.add(item: 2); n.add(item: 3); n.add(item: 125); n.add(item: 126); n.add(item: 127); n.add(item: 65535); n.add(item: 65536); n.add(item: 100001); return give n; }
+fn bool equal(ConstView<uint8> a, ConstView<uint8> b) {
+    if (a.length() != b.length()) { return false; }
+    isize i = 0;
+    while (i < a.length()) { if (a[i] != b[i]) { return false; } i = i + 1; }
+    return true;
+}
+
+fn int32 breaks(const ref string hex, string want) {
+    // What came before it is still handed out.
+    DynamicArray<uint8> all = frame(first: 130ui8, text: "ok");
+    all.addAll(items: hexed(text: hex).view());
+    return same(got: taken(all: all.view(), first: 1000, then: 1000), want: "ok|".concat(other: want), what: "the frame ".concat(other: hex));
+}
+fn int32 broken() {
+    int32 failed = breaks(hex: rfcFrame(name: "masked"), want: "a frame is masked, which a server's never is");
+    failed = failed + breaks(hex: "c20568656c6c6f", want: "a frame has a bit set that means an extension, and none was agreed on");
+    failed = failed + breaks(hex: "a200", want: "a frame has a bit set that means an extension, and none was agreed on");
+    failed = failed + breaks(hex: "9200", want: "a frame has a bit set that means an extension, and none was agreed on");
+    failed = failed + breaks(hex: "8300", want: "a frame is of an unknown kind");
+    failed = failed + breaks(hex: "8b00", want: "a frame is of an unknown kind");
+    failed = failed + breaks(hex: "0900", want: "a control frame is in fragments");
+    failed = failed + breaks(hex: "897e0080", want: "a control frame is longer than 125 bytes");
+    failed = failed + breaks(hex: "8000", want: "a frame goes on with a message that did not begin");
+    failed = failed + breaks(hex: "02008200", want: "a message begins before the last one has ended");
+    failed = failed + breaks(hex: "880103", want: "a CLOSE has half a code");
+    failed = failed + breaks(hex: "827f8000000000000000", want: "a frame's size is not a number");
+    // One that says it has more than there is memory: nothing is reserved for it, and what comes of it is handed out.
+    DynamicArray<uint8> huge = hexed(text: "827f4000000000000000");
+    huge.addAll(items: "some".bytes());
+    return failed + same(got: taken(all: huge.view(), first: 1000, then: 1000), want: "some", what: "a frame of 2^62 bytes");
+}
+
+fn int32 written() {
+    int32 failed = 0;
+    DynamicArray<uint8> key = hexed(text: "37fa213d");
+    DynamicArray<isize> lengths = sizes();
+    foreach (isize n in lengths) {
+        DynamicArray<uint8> body = pattern(n: n);
+        FixedArray<uint8> out = FixedArray.make(size: n + HEAD_BYTES);
+        isize size = writeFrame(into: out.viewMut(), kind: FrameKind::Binary, payload: body.view(), key: key.view());
+        Sent s = Sent.from(b: out.slice(from: 0, count: size));
+        failed = failed + check(ok: !s.isWrong() && s.wholeBytes() == size && s.count() == 1 && equal(a: s.data().view(), b: body.view()), what: "a client's frame of ${n} bytes");
+    }
+    FixedArray<uint8> small = FixedArray.make(size: 5 + HEAD_BYTES);
+    DynamicArray<uint8> hello = bytesOf(text: "Hello");
+    isize k = writeFrame(into: small.viewMut(), kind: FrameKind::Text, payload: hello.view(), key: key.view());
+    failed = failed + check(ok: equal(a: small.slice(from: 0, count: k), b: hexed(text: rfcFrame(name: "masked")).view()), what: "the RFC's masked frame");
+    k = writeFrame(into: small.viewMut(), kind: FrameKind::Pong, payload: hello.view(), key: key.view());
+    failed = failed + check(ok: equal(a: small.slice(from: 0, count: k), b: hexed(text: rfcFrame(name: "maskedPong")).view()), what: "the RFC's PONG");
+    return failed;
+}
+
+// ---- The request, and its answer ----
+
+fn ServerUrl urlOf(const ref string text) { return match (ServerUrl.parse(text: text)) { case Ok(value: u): give u; case Err(error: e): { panic(msg: e.message()); } }; }
+
+fn int32 requests() {
+    int32 failed = same(got: acceptFor(key: rfcKey()), want: rfcAccept(), what: "the RFC's answer to its key");
+    Upgrade u = Upgrade.withKey(key: rfcKey(), secure: false);
+    Headers none = Headers.empty();
+    failed = failed + same(got: u.request(host: "h:8080", path: "/", agent: "kama-nats/1", headers: none),
+        want: "GET / HTTP/1.1\r\nHost: h:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nUser-Agent: kama-nats/1\r\n\r\n", what: "a request");
+    Headers some = Headers.empty();
+    _ = some.add(name: "Authorization", value: "Bearer x");
+    _ = some.add(name: "user-agent", value: "mine");
+    string asked = u.request(host: "h", path: "/nats?a=b", agent: "kama-nats/1", headers: some);
+    failed = failed + check(ok: asked.startsWith(prefix: "GET /nats?a=b HTTP/1.1\r\nHost: h\r\n") && asked.endsWith(suffix: "\r\nAuthorization: Bearer x\r\nuser-agent: mine\r\n\r\n") && !asked.contains(substring: "kama-nats"), what: "one with headers of the application's: ${asked}");
+    failed = failed + check(ok: Upgrade.make(secure: false).request(host: "h", path: "/", agent: "a", headers: none) != Upgrade.make(secure: false).request(host: "h", path: "/", agent: "a", headers: none), what: "each has a key of its own");
+    failed = failed + same(got: hostLine(url: urlOf(text: "ws://h"), secure: false).concat(other: " ").concat(other: hostLine(url: urlOf(text: "wss://h"), secure: true)).concat(other: " ").concat(other: hostLine(url: urlOf(text: "ws://h"), secure: true))
+        .concat(other: " ").concat(other: hostLine(url: urlOf(text: "ws://h:443"), secure: false)).concat(other: " ").concat(other: hostLine(url: urlOf(text: "ws://[::1]:8080"), secure: false)), want: "h h h:80 h:443 [::1]:8080", what: "the port in Host");
+    return failed;
+}
+
+fn string opened(ConstView<uint8> all, isize first, isize then, bool secure) {
+    Upgrade u = Upgrade.withKey(key: rfcKey(), secure: secure);
+    DynamicArray<uint8> rest = DynamicArray.empty();
+    isize at = 0;
+    isize size = first;
+    while (at < all.length()) {
+        isize n = all.length() - at;
+        if (n > size) { n = size; }
+        size = then;
+        bool open = match (u.feed(bytes: all.slice(from: at, count: n), rest: rest)) { case Ok(value: b): b; case Err(error: e): { return e.message(); } };
+        at = at + n;
+        if (open) { rest.addAll(items: all.slice(from: at, count: all.length() - at)); return "open:".concat(other: textOf(bytes: rest.view())); }
+    }
+    return "more";
+}
+fn string answered(const ref string text) { return opened(all: text.bytes(), first: 100000, then: 100000, secure: false); }
+comptime string GOOD = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+comptime string NONE = "no WebSocket could be opened: ";
+
+fn int32 answers() {
+    int32 failed = 0;
+    string good = GOOD.concat(other: "rest");
+    isize cut = 1;
+    while (cut < good.length()) { failed = failed + same(got: opened(all: good.bytes(), first: cut, then: 1000, secure: false), want: "open:rest", what: "the answer cut after ${cut} bytes"); cut = cut + 1; }
+    failed = failed + same(got: opened(all: good.bytes(), first: 1, then: 1, secure: false), want: "open:rest", what: "the answer byte by byte");
+    failed = failed + same(got: opened(all: good.bytes(), first: 40, then: 1, secure: false).concat(other: answered(text: GOOD.substring(start: 0, end: GOOD.length() - 1))), want: "open:restmore", what: "an answer that has not ended");
+    // As proxies write it.
+    failed = failed + same(got: answered(text: "HTTP/1.1 101 Web Socket Protocol Handshake\r\nserver: x\r\nconnection: keep-alive, upgrade\r\nupgrade: WebSocket\r\nset-cookie: a=b\r\nsec-websocket-accept:s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"), want: "open:", what: "an answer in another case, with more in it");
+    failed = failed + same(got: answered(text: "HTTP/1.1 101\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\n\nx"), want: "open:x", what: "an answer with bare line feeds");
+    // What is no yes.
+    failed = failed + same(got: answered(text: GOOD.replace(old: "s3pP", with: "S3pP")), want: NONE.concat(other: "the answer to the request is not to this one: its Sec-WebSocket-Accept is wrong"), what: "a wrong answer to the key");
+    failed = failed + same(got: answered(text: GOOD.replace(old: "Connection: Upgrade", with: "Connection: close")), want: NONE.concat(other: "the answer to the request says 101, but not that this is a WebSocket now"), what: "a 101 for no upgrade");
+    failed = failed + same(got: answered(text: GOOD.replace(old: "Upgrade: websocket", with: "Upgrade: h2c")), want: NONE.concat(other: "the answer to the request says 101, but not that this is a WebSocket now"), what: "a 101 for something else");
+    failed = failed + same(got: answered(text: GOOD.replace(old: "Sec-WebSocket-Accept", with: "Sec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept")), want: NONE.concat(other: "the server chose an extension for the WebSocket that was not asked for"), what: "compression that nobody asked for");
+    failed = failed + same(got: answered(text: GOOD.replace(old: "Sec-WebSocket-Accept", with: "Sec-WebSocket-Protocol: mqtt\r\nSec-WebSocket-Accept")), want: NONE.concat(other: "the server chose a protocol for the WebSocket that was not asked for"), what: "the port's other protocol");
+    failed = failed + same(got: answered(text: "INFO {\"server_id\":\"x\"}\r\n"), want: NONE.concat(other: "this is the server's port for NATS, not the one for WebSocket: connect with nats:// or tls://"), what: "the port for NATS");
+    failed = failed + same(got: answered(text: "SSH-2.0-OpenSSH_9.0\r\n"), want: NONE.concat(other: "what answered is no HTTP server"), what: "no HTTP");
+    failed = failed + same(got: answered(text: "HTTP/2 101\r\n\r\n"), want: NONE.concat(other: "the answer to the request is not HTTP"), what: "another HTTP");
+    failed = failed + same(got: answered(text: "HTTP/1.1 1010 x\r\n\r\n"), want: NONE.concat(other: "the answer to the request is not HTTP"), what: "a status of four digits");
+    // What a proxy says is not repeated: it may be the path.
+    string said = NONE.concat(other: "the request was answered with HTTP ");
+    failed = failed + same(got: answered(text: "HTTP/1.1 400 Bad /nats?token=secret\r\nX: secret\r\n\r\nsecret"), want: said.concat(other: "400, and not with a WebSocket: a port that takes only TLS says so too, and is connected to with wss://"), what: "400");
+    failed = failed + same(got: opened(all: "HTTP/1.1 400 Bad\r\n\r\n".bytes(), first: 100, then: 100, secure: true), want: said.concat(other: "400, and not with a WebSocket"), what: "400 over TLS");
+    failed = failed + same(got: answered(text: "HTTP/1.1 401 x\r\n\r\n"), want: said.concat(other: "401, and not with a WebSocket: what stands before the server may want a header (Config.setWebSocketHeader)"), what: "401");
+    failed = failed + same(got: answered(text: "HTTP/1.1 302 x\r\nLocation: /login?secret\r\n\r\n"), want: said.concat(other: "302, and not with a WebSocket: it points to another address, which is not followed"), what: "302");
+    failed = failed + same(got: answered(text: "HTTP/1.1 404 x\r\n\r\n"), want: said.concat(other: "404, and not with a WebSocket: the URL may need another path"), what: "404");
+    failed = failed + same(got: answered(text: "HTTP/1.0 503 x\r\n\r\n"), want: said.concat(other: "503, and not with a WebSocket"), what: "503");
+    DynamicArray<uint8> endless = bytesOf(text: "HTTP/1.1 101 x\r\n");
+    while (endless.length() < 70000) { endless.addAll(items: "X: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\r\n".bytes()); }
+    failed = failed + same(got: opened(all: endless.view(), first: 4096, then: 4096, secure: false), want: NONE.concat(other: "the answer to the request has no end after 64 KiB"), what: "an answer without end");
+    return failed;
+}
+
+// ---- The transport, over one in memory ----
+
+// What was sent to it and what it was sent, and how much it takes.
+type resource Wire implements Sendable {
+    DynamicArray<uint8> incoming;
+    isize at = 0;
+    int32 asked = 0;
+    DynamicArray<uint8> outgoing;
+    isize piece = 1000000;      // the most that one write takes
+    isize room = 1000000000;    // how much is taken before nothing is, or before it fails
+    bool fails = false;
+    int32 refusing = 0;         // so many writes first find it full
+    bool stopped = false;
+    public ctor make() { this.incoming = DynamicArray.empty(); this.outgoing = DynamicArray.empty(); }
+    public fn void arrive(ConstView<uint8> bytes) { this.incoming.addAll(items: bytes); }
+    public fn Result<isize, IoError> read(View<uint8> into) {
+        this.asked = this.asked + 1;
+        isize n = this.incoming.length() - this.at;
+        if (n == 0) { return Result::Err(error: IoError.make(kind: IoErrorKind::WouldBlock)); }
+        if (n > into.length()) { n = into.length(); }
+        into.slice(from: 0, count: n).copyFrom(source: this.incoming.slice(from: this.at, count: n));
+        this.at = this.at + n;
+        return Result::Ok(value: n);
+    }
+    public fn Result<isize, IoError> write(ConstView<uint8> bytes) {
+        if (this.refusing > 0) { this.refusing = this.refusing - 1; return Result::Err(error: IoError.make(kind: IoErrorKind::WouldBlock)); }
+        isize n = bytes.length();
+        if (n > this.piece) { n = this.piece; }
+        if (n > this.room) { n = this.room; }
+        if (n == 0) { return Result::Err(error: IoError.make(kind: this.fails ? IoErrorKind::BrokenPipe : IoErrorKind::WouldBlock)); }
+        this.outgoing.addAll(items: bytes.slice(from: 0, count: n));
+        this.room = this.room - n;
+        return Result::Ok(value: n);
+    }
+    public fn void take(isize piece, isize room, bool fails) { this.piece = piece; this.room = room; this.fails = fails; }
+    public fn void refuse(int32 times) { this.refusing = times; }
+    public fn void stop() { this.stopped = true; }
+    public const fn bool isStopped() { return this.stopped; }
+    public const fn int32 timesAsked() { return this.asked; }
+    public const fn DynamicArray<uint8> sent() { return copy this.outgoing; }
+}
+type resource Played implements Transport, Sendable {
+    Locked<Wire> wire;
+    public ctor over(Locked<Wire> wire) { this.wire = give wire; }
+    public unsafe fn Result<isize, IoError> read(View<uint8> into) {
+        Result<isize, IoError> r = Result::Ok(value: 0);
+        borrow this.wire.lock().value() as w { r = w.read(into: into); }
+        return r;
+    }
+    public unsafe fn Result<isize, IoError> write(ConstView<uint8> bytes) {
+        Result<isize, IoError> r = Result::Ok(value: 0);
+        borrow this.wire.lock().value() as w { r = w.write(bytes: bytes); }
+        return r;
+    }
+    public fn Result<bool, IoError> flush() { return Result::Ok(value: true); }
+    public fn bool hasBufferedInput() { return false; }
+    public const fn isize handle() { return 7; }
+    public unsafe fn void shutdown() { borrow this.wire.lock().value() as w { w.stop(); } }
+    public fn Optional<NatsError> explain(IoError error) { return Optional::Some(value: NatsError::Unresponsive); }
+}
+unsafe fn void arrive(ref Locked<Wire> wire, ConstView<uint8> bytes) { borrow wire.lock().value() as w { w.arrive(bytes: bytes); } }
+unsafe fn DynamicArray<uint8> gone(ref Locked<Wire> wire) { DynamicArray<uint8> b = DynamicArray.empty(); borrow wire.lock().value() as w { b = w.sent(); } return give b; }
+unsafe fn void letThrough(ref Locked<Wire> wire, isize piece, isize room, bool fails) { borrow wire.lock().value() as w { w.take(piece: piece, room: room, fails: fails); } }
+unsafe fn int32 readsOf(ref Locked<Wire> wire) { int32 n = 0; borrow wire.lock().value() as w { n = w.timesAsked(); } return n; }
+fn WebSocketTransport overWire(ref Locked<Wire> wire, bool plain) {
+    Owned<Played> p = new Played.over(wire: copy wire);
+    Owned<Transport> t = give p;
+    return WebSocketTransport.over(link: give t, plain: plain, early: DynamicArray.empty());
+}
+// One read into so much room: its bytes, "-" for nothing now, "end", or what it says is wrong.
+fn string readOnce(ref WebSocketTransport t, isize room) {
+    FixedArray<uint8> into = FixedArray.make(size: room);
+    Result<isize, IoError> r = t.read(into: into.viewMut());
+    return match (r) {
+        case Ok(value: n): { if (n == 0) { return "end"; } := textOf(bytes: into.slice(from: 0, count: n)); }
+        case Err(error: e): {
+            bool none = match (e.kind()) { case WouldBlock: true; case _: false; };
+            if (none) { return "-"; }
+            := match (t.explain(error: e)) { case Some(value: x): "! ".concat(other: x.message()); case None: "!"; };
+        }
+    };
+}
+
+fn int32 reads() {
+    // What came with the answer is first, and is told of, as the socket says nothing of it.
+    Locked<Wire> wire = Locked.make(value: Wire.make());
+    DynamicArray<uint8> first = frame(first: 130ui8, text: "INFO {}");
+    Owned<Played> p = new Played.over(wire: copy wire);
+    Owned<Transport> link = give p;
+    WebSocketTransport t = WebSocketTransport.over(link: give link, plain: true, early: give first);
+    int32 failed = check(ok: t.hasBufferedInput(), what: "bytes that came with the answer are told of");
+    arrive(wire: wire, bytes: frame(first: 130ui8, text: " more").view());
+    string all = readOnce(t: t, room: 4).concat(other: "|").concat(other: readOnce(t: t, room: 4)).concat(other: "|").concat(other: readOnce(t: t, room: 4)).concat(other: "|");
+    failed = failed + same(got: all.concat(other: readOnce(t: t, room: 100)).concat(other: "|").concat(other: readOnce(t: t, room: 100)), want: "IN|FO {|}| more|-", what: "they come first, however little is asked for");
+    failed = failed + check(ok: !t.hasBufferedInput(), what: "and then there are none");
+    // A short read took all there was, and the socket is not asked again for that. Over TLS it says nothing.
+    int32 before = readsOf(wire: wire);
+    arrive(wire: wire, bytes: frame(first: 130ui8, text: "x").view());
+    all = readOnce(t: t, room: 100).concat(other: readOnce(t: t, room: 100));
+    int32 asked = readsOf(wire: wire) - before;
+    failed = failed + check(ok: all == "x-" && asked == 1, what: "one read of the socket for one short frame: ${all} by ${asked}");
+    arrive(wire: wire, bytes: frame(first: 130ui8, text: "y").view());
+    failed = failed + same(got: readOnce(t: t, room: 100), want: "y", what: "and what comes later is read");
+    Locked<Wire> under = Locked.make(value: Wire.make());
+    WebSocketTransport s = overWire(wire: under, plain: false);
+    arrive(wire: under, bytes: frame(first: 130ui8, text: "x").view());
+    all = readOnce(t: s, room: 100).concat(other: readOnce(t: s, room: 100));
+    asked = readsOf(wire: under);
+    failed = failed + check(ok: all == "x-" && asked == 2, what: "over TLS it is asked again: ${all} by ${asked}");
+    // Half a header is nothing yet, and not the end.
+    DynamicArray<uint8> cut = frame(first: 130ui8, text: "whole");
+    _ = readOnce(t: t, room: 100);
+    arrive(wire: wire, bytes: cut.slice(from: 0, count: 1));
+    all = readOnce(t: t, room: 100);
+    arrive(wire: wire, bytes: cut.slice(from: 1, count: cut.length() - 1));
+    failed = failed + same(got: all.concat(other: readOnce(t: t, room: 100)), want: "-whole", what: "a header in two parts");
+    // The server's reason, and then its CLOSE.
+    DynamicArray<uint8> last = frame(first: 130ui8, text: "-ERR 'no'\r\n");
+    frameTo(into: last, first: 136ui8, payload: textBytes(high: 3ui8, low: 240ui8, words: "no").view());
+    arrive(wire: wire, bytes: last.view());
+    _ = readOnce(t: t, room: 100);
+    all = readOnce(t: t, room: 100).concat(other: "|").concat(other: readOnce(t: t, room: 100));
+    if (all.startsWith(prefix: "-|")) { all = all.substring(start: 2, end: all.length()).concat(other: "|").concat(other: readOnce(t: t, room: 100)); }
+    failed = failed + same(got: copy all, want: "-ERR 'no'\r\n|! the server closed the WebSocket with code 1008: no", what: "what came before a CLOSE is handed out first");
+    failed = failed + check(ok: t.hasBufferedInput(), what: "an end that nobody was told of is not waited for");
+    foreach (string code in "1000,1001".split(separator: ",")) {
+        Locked<Wire> w = Locked.make(value: Wire.make());
+        WebSocketTransport q = overWire(wire: w, plain: true);
+        DynamicArray<uint8> bye = DynamicArray.empty();
+        uint8 low = 232ui8;
+        if (code == "1001") { low = 233ui8; }
+        frameTo(into: bye, first: 136ui8, payload: textBytes(high: 3ui8, low: low, words: "bye").view());
+        arrive(wire: w, bytes: bye.view());
+        failed = failed + same(got: readOnce(t: q, room: 100), want: "end", what: "a CLOSE with ".concat(other: code));
+    }
+    Locked<Wire> bad = Locked.make(value: Wire.make());
+    WebSocketTransport b = overWire(wire: bad, plain: true);
+    arrive(wire: bad, bytes: hexed(text: "820161c100").view());
+    all = readOnce(t: b, room: 100).concat(other: "|").concat(other: readOnce(t: b, room: 100));
+    failed = failed + same(got: copy all, want: "a|! the server broke the rules of the WebSocket: a frame has a bit set that means an extension, and none was agreed on", what: "a broken frame, and what was before it");
+    b.shutdown();
+    failed = failed + same(got: Sent.from(b: gone(wire: bad).view()).shown(), want: "8=".concat(other: decodeLossy(bytes: hexed(text: "03ea").view())).concat(other: " "), what: "is answered with CLOSE 1002");
+    failed = failed + same(got: match (t.explain(error: IoError.make(kind: IoErrorKind::BrokenPipe))) { case Some(value: x): x.message(); case None: ""; }, want: "the server stopped answering PING", what: "what failed below is told by what is below");
+    return failed;
+}
+
+// Write all of it as the driver does: how much was taken, and whether it failed.
+fn isize pushed(ref WebSocketTransport t, ConstView<uint8> all, isize from, ref bool failing) {
+    isize at = from;
+    failing = false;
+    while (at < all.length()) {
+        Result<isize, IoError> w = t.write(bytes: all.slice(from: at, count: all.length() - at));
+        bool stop = false;
+        match (w) {
+            case Ok(value: n): { if (n == 0) { stop = true; } at = at + n; }
+            case Err(error: e): { stop = true; match (e.kind()) { case WouldBlock: { } case _: { failing = true; } }; }
+        };
+        if (stop) { return at; }
+    }
+    match (t.flush()) { case Ok(value: b): { } case Err(error: e): { failing = true; } };
+    return at;
+}
+
+fn int32 writes() {
+    int32 failed = 0;
+    DynamicArray<uint8> body = pattern(n: 150000);
+    bool failing = false;
+    // A socket that takes little at a time, and now and then nothing. PINGs come at the worst moment.
+    Locked<Wire> wire = Locked.make(value: Wire.make());
+    WebSocketTransport t = overWire(wire: wire, plain: true);
+    isize at = 0;
+    int32 turn = 0;
+    bool clear = false;
+    while (turn < 100000 && !clear) {
+        letThrough(wire: wire, piece: 1009, room: 2503, fails: false);
+        at = pushed(t: t, all: body.view(), from: at, failing: failing);
+        if (turn < 5) { arrive(wire: wire, bytes: frame(first: 137ui8, text: "p${turn}").view()); _ = readOnce(t: t, room: 100); }
+        clear = at == body.length() && match (t.flush()) { case Ok(value: b): b; case Err(error: e): false; };
+        turn = turn + 1;
+    }
+    Sent s = Sent.from(b: gone(wire: wire).view());
+    failed = failed + check(ok: !s.isWrong() && s.partOfNext() == 0 && s.wholeBytes() == gone(wire: wire).length() && equal(a: s.data().view(), b: body.view()), what: "150,000 bytes through a slow socket, each once and in order");
+    failed = failed + same(got: s.shown(), want: "2 10=p4 2 2 ", what: "one PONG, for the last PING, and between two frames");
+    // As many PINGs as it likes, while nothing can be sent.
+    letThrough(wire: wire, piece: 1000, room: 0, fails: false);
+    int32 i = 0;
+    while (i < 5000) { arrive(wire: wire, bytes: frame(first: 137ui8, text: "again ${i}").view()); _ = readOnce(t: t, room: 100); _ = t.flush(); i = i + 1; }
+    isize was = gone(wire: wire).length();
+    letThrough(wire: wire, piece: 1000, room: 1000000, fails: false);
+    _ = t.flush();
+    DynamicArray<uint8> after = gone(wire: wire);
+    failed = failed + check(ok: after.length() - was < 60, what: "5,000 PINGs are not kept until there is room");
+    // CLOSE is the last word, but not after half a frame.
+    was = after.length();
+    t.shutdown();
+    after = gone(wire: wire);
+    bool stopped = false;
+    borrow wire.lock().value() as w { stopped = w.isStopped(); }
+    failed = failed + check(ok: stopped && Sent.from(b: after.slice(from: was, count: after.length() - was)).shown() == "8=".concat(other: decodeLossy(bytes: hexed(text: "03e8").view())).concat(other: " "), what: "CLOSE 1000, and the socket is shut");
+    Locked<Wire> half = Locked.make(value: Wire.make());
+    WebSocketTransport h = overWire(wire: half, plain: true);
+    letThrough(wire: half, piece: 1000, room: 50, fails: false);
+    _ = pushed(t: h, all: body.view(), from: 0, failing: failing);
+    // It is full when the frame's rest is tried, and has room the next moment.
+    letThrough(wire: half, piece: 1000, room: 1000000, fails: false);
+    borrow half.lock().value() as w { w.refuse(times: 1); }
+    h.shutdown();
+    failed = failed + check(ok: gone(wire: half).length() == 50, what: "no CLOSE in the middle of a frame");
+
+    // A socket that fails after so many bytes. What was not taken is sent again over another connection, so none of it may be on this one.
+    isize room = 0;
+    int32 twice = 0;
+    int32 silent = 0;
+    while (room < 70000) {
+        Locked<Wire> w = Locked.make(value: Wire.make());
+        WebSocketTransport f = overWire(wire: w, plain: true);
+        letThrough(wire: w, piece: 30000, room: room, fails: true);
+        isize took = pushed(t: f, all: body.view(), from: 0, failing: failing);
+        if (!failing) { silent = silent + 1; }
+        Sent out = Sent.from(b: gone(wire: w).view());
+        if (out.data().length() + out.partOfNext() > took) { twice = twice + 1; }
+        room = room + 997;
+    }
+    return failed + check(ok: twice == 0 && silent == 0, what: "nothing that is on the wire is said not to be: ${twice}, and every failure is told: ${silent}");
+}
+
+// ---- Whole connections ----
+
+// The server's side of one, which says what it was sent: the request, each PONG and the CLOSE.
+type resource Host implements Sendable {
+    DynamicArray<TcpListener> door;
+    string mode;
+    Sender<string> told;
+    ctor make(TcpListener listener, string mode, Sender<string> told) { this.door = DynamicArray.empty(); this.door.add(item: give listener); this.mode = give mode; this.told = give told; }
+    friend host[make];
+    friend attend[run];
+
+    unsafe fn void put(ref TcpStream to, ConstView<uint8> bytes) {
+        isize at = 0;
+        while (at < bytes.length()) {
+            isize n = match (to.write(bytes: bytes.slice(from: at, count: bytes.length() - at))) { case Ok(value: x): x; case Err(error: e): 0; };
+            if (n <= 0) { return; }
+            at = at + n;
+        }
+    }
+    // These words as this server likes to cut them.
+    unsafe fn void say(ref TcpStream to, const ref string text, const ref string before) {
+        DynamicArray<uint8> all = bytesOf(text: before);
+        if (this.mode == "bytes") { foreach (uint8 c in text) { DynamicArray<uint8> one = DynamicArray.empty(); one.add(item: c); frameTo(into: all, first: 130ui8, payload: one.view()); } }
+        else if (this.mode == "between") {
+            frameTo(into: all, first: 2ui8, payload: text.bytes().slice(from: 0, count: 3));
+            frameTo(into: all, first: 137ui8, payload: "are you there".bytes());
+            frameTo(into: all, first: 128ui8, payload: text.bytes().slice(from: 3, count: text.length() - 3));
+        } else { frameTo(into: all, first: 130ui8, payload: text.bytes()); }
+        this.put(to: to, bytes: all.view());
+    }
+    unsafe fn void close(ref TcpStream to, uint8 low, const ref string words, const ref string error) {
+        DynamicArray<uint8> all = DynamicArray.empty();
+        if (error.length() > 0) { frameTo(into: all, first: 130ui8, payload: error.bytes()); }
+        frameTo(into: all, first: 136ui8, payload: textBytes(high: 3ui8, low: low, words: words).view());
+        this.put(to: to, bytes: all.view());
+    }
+    unsafe fn void run() {
+        TcpStream c = match (this.door[0].accept()) { case Ok(value: s): give s; case Err(error: e): { return; } };
+        this.door.clear();
+        FixedArray<uint8> buf = FixedArray.make(size: 65536);
+        string info = "INFO {\"server_id\":\"X\",\"version\":\"2.15.4\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n";
+        // What its port for NATS wants, and says here too.
+        if (this.mode == "tls") { info = info.replace(old: "\"proto\"", with: "\"tls_required\":true,\"tls_verify\":true,\"proto\""); }
+        if (this.mode == "nats") { this.put(to: c, bytes: info.bytes()); }
+        string head = "";
+        while (!head.contains(substring: "\r\n\r\n")) {
+            isize n = match (c.read(into: buf.viewMut())) { case Ok(value: x): x; case Err(error: e): 0; };
+            if (n <= 0) { return; }
+            head = head.concat(other: decodeLossy(bytes: buf.slice(from: 0, count: n)));
+        }
+        _ = this.told.send(item: copy head);
+        if (this.mode.startsWith(prefix: "HTTP/")) { string all = copy this.mode; this.put(to: c, bytes: all.bytes()); return; }
+        string key = "";
+        foreach (string line in head.split(separator: "\r\n")) { if (line.startsWith(prefix: "Sec-WebSocket-Key: ")) { key = line.substring(start: 19, end: line.length()); } }
+        string yes = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ".concat(other: acceptFor(key: key)).concat(other: "\r\n\r\n");
+        // One write for the answer and the first frame.
+        if (this.mode != "silent") { this.say(to: c, text: info, before: yes); }
+        DynamicArray<uint8> got = DynamicArray.empty();
+        string lines = "";
+        isize seen = 0;
+        while (true) {
+            isize n = match (c.read(into: buf.viewMut())) { case Ok(value: x): x; case Err(error: e): 0; };
+            if (n <= 0) { return; }
+            got.addAll(items: buf.slice(from: 0, count: n));
+            Sent s = Sent.from(b: got.view());
+            if (s.isWrong()) { _ = this.told.send(item: "wrong"); return; }
+            while (seen < s.count()) {
+                uint8 kind = s.kind(index: seen);
+                string text = decodeLossy(bytes: s.payload(index: seen).view());
+                if (kind == 10ui8) { _ = this.told.send(item: "pong=".concat(other: text)); }
+                if (kind == 8ui8) { int32 code = cast<int32>(s.payload(index: seen)[0]) * 256 + cast<int32>(s.payload(index: seen)[1]); _ = this.told.send(item: "close=${code}"); return; }
+                if (kind == 2ui8) { lines = lines.concat(other: text); }
+                seen = seen + 1;
+            }
+            Optional<isize> end = lines.find(substring: "\r\n");
+            isize to = match (end) { case Some(value: i): i; case None: -1; };
+            while (to >= 0) {
+                string line = lines.substring(start: 0, end: to);
+                lines = lines.substring(start: to + 2, end: lines.length());
+                if (line.startsWith(prefix: "CONNECT ") && this.mode == "error") { this.close(to: c, low: 240ui8, words: "Authorization Violation", error: "-ERR 'Authorization Violation'\r\n"); }
+                if (line.startsWith(prefix: "CONNECT ") && this.mode == "close") { this.close(to: c, low: 243ui8, words: "going under", error: ""); }
+                if (line == "PING" && this.mode != "error" && this.mode != "close") { this.say(to: c, text: "PONG\r\n", before: ""); }
+                if (line.startsWith(prefix: "SUB a ")) {
+                    if (this.mode == "leaves") { this.close(to: c, low: 233ui8, words: "", error: ""); }
+                    else { this.say(to: c, text: "MSG a ".concat(other: line.substring(start: 6, end: line.length())).concat(other: " 5\r\nhello\r\n"), before: ""); }
+                }
+                to = match (lines.find(substring: "\r\n")) { case Some(value: i): i; case None: -1; };
+            }
+        }
+    }
+}
+fn void attend(Host h) { h.run(); }
+// Start one: its address.
+unsafe fn string host(string mode, Sender<string> told, ref DynamicArray<Isolate> running) {
+    TcpListener l = match (TcpListener.bind(host: "127.0.0.1", port: 0ui16)) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "cannot listen on 127.0.0.1"); } };
+    uint16 port = match (l.localAddr()) { case Ok(value: a): a.port; case Err(error: e): 0ui16; };
+    Isolate i = spawn attend(h: Host.make(listener: give l, mode: give mode, told: give told));
+    running.add(item: give i);
+    return "127.0.0.1:${port}";
+}
+fn Config configOf(const ref string url) {
+    Config c = match (Config.parse(url: url)) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } };
+    c.setReconnect(on: false);
+    return give c;
+}
+fn string next(ref Receiver<string> from) { return match (from.recvTimeout(timeout: Duration.fromSecs(s: 5i64))) { case Ok(value: s): give s; case Err(error: e): "nothing"; }; }
+fn string whyNot(const ref Config config) { return match (Connection.connect(config: config)) { case Ok(value: c): "connected"; case Err(error: e): e.message(); }; }
+
+fn int32 connections() {
+    int32 failed = 0;
+    foreach (string mode in "glued,bytes,between,tls".split(separator: ",")) {
+        DynamicArray<Isolate> running = DynamicArray.empty();
+        Channel<string> ch = Channel.bounded(capacity: 64);
+        Receiver<string> told = ch.receiver();
+        string place = host(mode: copy mode, told: ch.sender(), running: running);
+        string what = "a server that sends its frames as \"".concat(other: mode).concat(other: "\": ");
+        Connection conn = match (Connection.connect(config: configOf(url: "ws://".concat(other: place).concat(other: "/a?b=c")))) { case Ok(value: c): give c; case Err(error: e): { failed = failed + check(ok: false, what: what.concat(other: e.message())); continue; } };
+        Client c = conn.client();
+        Subscription sub = match (c.subscribe(subject: "a")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
+        string heard = match (sub.next(timeout: Optional::Some(value: ms(n: 3000i64)))) {
+            case Ok(value: o): match (o) { case Some(value: m): match (m.text()) { case Ok(value: t): give t; case Err(error: e): "?"; }; case None: "nothing"; };
+            case Err(error: e): e.message();
+        };
+        failed = failed + same(got: copy heard, want: "hello", what: what.concat(other: "a message"));
+        conn.close();
+        string head = next(from: told);
+        failed = failed + check(ok: head.startsWith(prefix: "GET /a?b=c HTTP/1.1\r\nHost: ".concat(other: place).concat(other: "\r\n")) && head.contains(substring: "\r\nUser-Agent: kama-nats/"), what: what.concat(other: "the request: ").concat(other: head));
+        string rest = next(from: told);
+        int32 pongs = 0;
+        while (rest == "pong=are you there") { pongs = pongs + 1; rest = next(from: told); }
+        failed = failed + check(ok: (pongs > 0) == (mode == "between"), what: what.concat(other: "each PING between two fragments has its PONG"));
+        failed = failed + same(got: copy rest, want: "close=1000", what: what.concat(other: "its last word"));
+    }
+    return failed;
+}
+
+fn int32 refusal(string mode, const ref string want) {
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    Channel<string> ch = Channel.bounded(capacity: 8);
+    string place = host(mode: copy mode, told: ch.sender(), running: running);
+    Config config = configOf(url: "ws://me:mine@".concat(other: place).concat(other: "/secret?token=secret"));
+    _ = config.setWebSocketHeader(name: "Cookie", value: "secret");
+    _ = config.setConnectTimeout(timeout: ms(n: 400i64));
+    string said = whyNot(config: config);
+    return same(got: copy said, want: "could not connect: ".concat(other: place).concat(other: ": ").concat(other: want), what: "a server that answers \"".concat(other: mode).concat(other: "\""));
+}
+fn int32 refusals() {
+    int32 failed = refusal(mode: "nats", want: NONE.concat(other: "this is the server's port for NATS, not the one for WebSocket: connect with nats:// or tls://"));
+    failed = failed + refusal(mode: "HTTP/1.1 401 Unauthorized for /secret\r\nX-Path: /secret?token=secret\r\n\r\nsecret", want: NONE.concat(other: "the request was answered with HTTP 401, and not with a WebSocket: what stands before the server may want a header (Config.setWebSocketHeader)"));
+    failed = failed + refusal(mode: "HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAA\r\n\r\n", want: NONE.concat(other: "the answer to the request is not to this one: its Sec-WebSocket-Accept is wrong"));
+    failed = failed + refusal(mode: "silent", want: "timed out");
+    // The server's own words go before the CLOSE that follows them.
+    failed = failed + refusal(mode: "error", want: "the server says: Authorization Violation");
+    return failed + refusal(mode: "close", want: "the server closed the WebSocket with code 1011: going under");
+}
+
+fn int32 ends() {
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    Channel<string> ch = Channel.bounded(capacity: 8);
+    Connection conn = match (Connection.connect(config: configOf(url: "ws://".concat(other: host(mode: "leaves", told: ch.sender(), running: running))))) { case Ok(value: c): give c; case Err(error: e): { return check(ok: false, what: e.message()); } };
+    Client c = conn.client();
+    Events events = c.events();
+    Subscription sub = match (c.subscribe(subject: "a")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
+    string said = "";
+    Instant from = monotonicNow();
+    while (said.length() == 0 && from.elapsed().asMillis() < 3000i64) {
+        match (events.next(timeout: Optional::Some(value: ms(n: 200i64)))) { case Ok(value: o): { match (o) { case Some(value: e): { if (e.kind() == EventKind::Disconnected) { said = e.message(); } } case None: { } }; } case Err(error: e): { break; } };
+    }
+    int32 failed = check(ok: said.endsWith(suffix: "the server closed the connection"), what: "a CLOSE in good order is an end like any other: ${said}");
+    conn.close();
+    return failed;
+}
+
+// ---- Headers that something else gives ----
+
+// A token that is another at each connect; after the third it cannot be had.
+type resource Turnstile implements WebSocketHeaders, Sendable {
+    int32 number;
+    public ctor make(int32 number) { this.number = number; }
+    public fn Result<Headers, NatsError> headers() {
+        this.number = this.number + 1;
+        int32 n = this.number;
+        if (n == 3) { return Result::Err(error: NatsError::Credentials(detail: "no token to be had")); }
+        Headers h = Headers.empty();
+        _ = h.add(name: "authorization", value: "Bearer ${n}");
+        if (n == 4) { _ = h.add(name: "Host", value: "elsewhere"); }
+        return Result::Ok(value: give h);
+    }
+    public const fn Owned<WebSocketHeaders> fork() { Owned<WebSocketHeaders> t = new Turnstile.make(number: this.number); return give t; }
+}
+fn int32 sources() {
+    int32 failed = 0;
+    int32 n = 0;
+    while (n < 4) {
+        DynamicArray<Isolate> running = DynamicArray.empty();
+        Channel<string> ch = Channel.bounded(capacity: 8);
+        Receiver<string> told = ch.receiver();
+        Config config = configOf(url: "ws://".concat(other: host(mode: "HTTP/1.1 500 x\r\n\r\n", told: ch.sender(), running: running)));
+        _ = config.setWebSocketHeader(name: "Authorization", value: "fixed");
+        _ = config.setWebSocketHeader(name: "X-Fixed", value: "first");
+        _ = config.setWebSocketHeader(name: "x-fixed", value: "second");
+        Owned<WebSocketHeaders> source = new Turnstile.make(number: n);
+        config.setWebSocketHeaders(source: give source);
+        string said = whyNot(config: config);
+        n = n + 1;
+        if (n >= 3) {
+            string want = "no token to be had";
+            if (n == 4) { want = "the HTTP header Host is not one to set: opening a WebSocket needs its own"; }
+            failed = failed + check(ok: said.endsWith(suffix: want), what: "a source that fails or gives what may not be set: ${said}");
+            continue;
+        }
+        string head = next(from: told);
+        failed = failed + check(ok: head.contains(substring: "\r\nauthorization: Bearer ${n}\r\n") && !head.contains(substring: "fixed\r\n") && !head.contains(substring: "first") && head.contains(substring: "\r\nx-fixed: second\r\n"), what: "what a source gives, before what is fixed: ${head}");
+    }
+    return failed;
+}

@@ -1,7 +1,7 @@
 import { std::collections::DynamicArray, std::concurrent::Isolate, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::EventKind, nats::Message, nats::NatsError,
          nats::Status, nats::Stats,
-         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, freePort, freePorts, failureOf, eventually, echo };
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, freePort, freePorts, urlAt, failureOf, eventually, echo };
 export { reconnectTests, clusterTests };
 
 fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
@@ -119,7 +119,7 @@ fn int32 never() {
     failed = failed + check(ok: c.status() == Status::Closed, what: "and the status is Closed");
 
     uint16 port = freePort();
-    Config early = quick(url: "nats://127.0.0.1:${port}");
+    Config early = quick(url: urlAt(port: port));
     early.setRetryOnFailedConnect(on: true);
     Connection first = connectWith(config: early, what: "retry");
     Client e = first.client();
@@ -303,9 +303,7 @@ fn int32 hurried() {
     // An application that names servers and asks at every failure does not have it try without a pause. One of them takes a moment
     // to fail, so that they are named while a round is under way.
     DynamicArray<uint16> dead = freePorts(count: 2);
-    uint16 one = dead[0];
-    uint16 two = dead[1];
-    string three = "127.0.0.1:${one},".concat(other: server.address()).concat(other: ",127.0.0.1:${two}");
+    string three = urlAt(port: dead[0]).concat(other: ",").concat(other: server.url()).concat(other: ",").concat(other: urlAt(port: dead[1]));
     server.freeze();
     config = configFor(url: three);
     config.setOrdered(on: true);
@@ -335,7 +333,8 @@ fn int32 askedInVain() {
     Connection conn = connectWith(config: config, what: "in vain");
     Client c = conn.client();
     int32 failed = same(got: outcome(r: c.reconnect()), want: "this connection is not to be made again: reconnecting is off (setReconnect)", what: "another connection where none is to be made");
-    failed = failed + same(got: outcome(r: c.setServers(urls: "nats://a,ws://b")), want: "a WebSocket URL is not supported: connect with nats:// or tls://", what: "a list with a server that is none");
+    failed = failed + same(got: outcome(r: c.setServers(urls: "nats://a,http://b")), want: "a server's URL must start with nats://, tls://, ws:// or wss://", what: "a list with a server that is none");
+    failed = failed + same(got: outcome(r: c.setServers(urls: "nats://a,ws://b")), want: "ws:// and wss:// cannot be in one list with other servers", what: "a list of both kinds");
     failed = failed + same(got: outcome(r: c.setServers(urls: "")), want: "there is no server's URL", what: "a list of none");
     failed = failed + check(ok: c.status() == Status::Connected && outcome(r: c.flush(timeout: secs(n: 5i64))) == "ok", what: "and the connection stays as it is");
     conn.close();

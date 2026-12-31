@@ -1,6 +1,6 @@
 import { std::collections::DynamicArray, std::collections::ConstView, std::memory::Owned, std::time::Duration, nats::NatsError, nats::ServerUrl,
          nats::parseServers, nats::Credentials, nats::UserPassword, nats::Token, nats::NkeySeed, nats::Creds, nats::CredsFile, nats::Dialer,
-         nats::checkSubject, nats::nkeys::KeyPair };
+         nats::Headers, nats::mixedServers, nats::WebSocketHeaders, nats::checkUpgradeHeader, nats::checkSubject, nats::nkeys::KeyPair };
 export { Config, TlsVerify, TlsSettings };
 
 // Everything a connection is made from: where the servers are, who the client is, and how it behaves when a server goes.
@@ -22,6 +22,8 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
     DynamicArray<Owned<Credentials>> provider;     // none or one
     DynamicArray<Owned<Dialer>> dialing;           // none or one
     TlsSettings tlsChoice;
+    Headers upgradeHeaders;
+    DynamicArray<Owned<WebSocketHeaders>> headerSource;   // none or one
     Duration connectLimit;
     bool retryFirst = false;
     bool reconnecting = true;
@@ -45,6 +47,8 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
         this.provider = DynamicArray.empty();
         this.dialing = DynamicArray.empty();
         this.tlsChoice = TlsSettings.none();
+        this.upgradeHeaders = Headers.empty();
+        this.headerSource = DynamicArray.empty();
         this.connectLimit = Duration.fromSecs(s: 5i64);
         this.waitFrom = Duration.fromMillis(ms: 100i64);
         this.waitTo = Duration.fromSecs(s: 8i64);
@@ -59,7 +63,7 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
         return match (give read) { case Ok(value: s): Result::Ok(value: Config.of(servers: give s)); case Err(error: e): Result::Err(error: give e); };
     }
 
-    // A copy has its own `fork()` of the credentials provider and of the dialer.
+    // A copy has its own `fork()` of the credentials provider, of the dialer and of the source of HTTP headers.
     public ctor copy(ref Config source) {
         this.list = copy source.list;
         this.nameText = copy source.nameText;
@@ -69,6 +73,9 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
         this.dialing = DynamicArray.empty();
         if (source.dialing.length() > 0) { this.dialing.add(item: source.dialing[0].fork()); }
         this.tlsChoice = copy source.tlsChoice;
+        this.upgradeHeaders = copy source.upgradeHeaders;
+        this.headerSource = DynamicArray.empty();
+        if (source.headerSource.length() > 0) { this.headerSource.add(item: source.headerSource[0].fork()); }
         this.connectLimit = source.connectLimit; this.retryFirst = source.retryFirst; this.reconnecting = source.reconnecting;
         this.maxRounds = source.maxRounds; this.waitFrom = source.waitFrom; this.waitTo = source.waitTo;
         this.ordered = source.ordered; this.discover = source.discover; this.pingEvery = source.pingEvery; this.pingsOut = source.pingsOut;
@@ -82,7 +89,10 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
     public fn Result<Unit, NatsError> addServers(const ref string url) {
         Result<DynamicArray<ServerUrl>, NatsError> read = parseServers(text: url);
         match (give read) {
-            case Ok(value: more): { isize i = 0; while (i < more.length()) { this.list.add(item: copy more[i]); i = i + 1; } }
+            case Ok(value: more): {
+                if (more[0].webSocket() != this.list[0].webSocket()) { return Result::Err(error: mixedServers()); }
+                isize i = 0; while (i < more.length()) { this.list.add(item: copy more[i]); i = i + 1; }
+            }
             case Err(error: e): { return Result::Err(error: give e); }
         };
         return Result::Ok(value: Unit::Unit);
@@ -94,6 +104,15 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
     public fn void setDiscover(bool on) { this.discover = on; }
     // How to open the transport to a server, instead of TCP to its address.
     public fn void setDialer(Owned<Dialer> dialer) { this.dialing.clear(); this.dialing.add(item: give dialer); }
+
+    // ---- Over WebSocket (ws:// and wss://) ----
+
+    // A header of the HTTP request that opens the WebSocket, for a gateway or a proxy before the server. Set again, it is replaced;
+    // names are the same in any case, as HTTP has it. It goes to every server that is connected to, those that a server told of too.
+    public fn Result<Unit, NatsError> setWebSocketHeader(string name, string value) { return putHeader(into: this.upgradeHeaders, name: give name, value: give value); }
+    // The same from something that is asked at every connect, for what does not stay as it is, like a token that runs out. What it
+    // gives goes before a header of that name that is set.
+    public fn void setWebSocketHeaders(Owned<WebSocketHeaders> source) { this.headerSource.clear(); this.headerSource.add(item: give source); }
 
     // ---- Who ----
 
@@ -145,7 +164,7 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
 
     // ---- TLS ----
 
-    // TLS for every server, whatever its URL says, with these settings. A tls:// URL, or a server that requires TLS, uses
+    // TLS for every server, whatever its URL says, with these settings. A tls:// or wss:// URL, or a server that requires TLS, uses
     // it with the defaults: the system's roots, and the certificate's name checked.
     public fn void setTls(TlsSettings settings) { this.tlsChoice = give settings; }
 
@@ -239,8 +258,35 @@ type resource Config implements Sendable, Copyable<This>(bare: give) {
 
     fn ref DynamicArray<Owned<Credentials>> credentials() { return this.provider; }
     fn ref DynamicArray<Owned<Dialer>> dialer() { return this.dialing; }
+    // All the headers for one request.
+    fn Result<Headers, NatsError> webSocketHeaders() {
+        Headers all = copy this.upgradeHeaders;
+        if (this.headerSource.length() == 0) { return Result::Ok(value: give all); }
+        Result<Headers, NatsError> asked = this.headerSource[0].headers();
+        Headers more = match (give asked) { case Ok(value: h): give h; case Err(error: e): { return Result::Err(error: give e); } };
+        isize i = 0;
+        while (i < more.length()) {
+            Result<Unit, NatsError> put = putHeader(into: all, name: copy more.nameAt(index: i), value: copy more.valueAt(index: i));
+            match (give put) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+            i = i + 1;
+        }
+        return Result::Ok(value: give all);
+    }
     friend nats::wire::Opener::openOne[dialer];
     friend nats::wire::Opener::loginFor[credentials];
+    friend nats::wire::Opener::upgrade[webSocketHeaders];
+}
+
+// One HTTP header in place of any there is of that name.
+fn Result<Unit, NatsError> putHeader(ref Headers into, string name, string value) {
+    Optional<NatsError> wrong = checkUpgradeHeader(name: name, value: value);
+    match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+    isize i = 0;
+    while (i < into.length()) {
+        string there = copy into.nameAt(index: i);
+        if (there.equalsIgnoringAsciiCase(other: name)) { _ = into.remove(name: there); } else { i = i + 1; }
+    }
+    return into.add(name: give name, value: give value);
 }
 
 // What is checked of the server's certificate.
@@ -278,7 +324,8 @@ type resource TlsSettings implements Sendable, Copyable<This>(bare: give) {
         this.password = copy source.password; this.name = copy source.name;
     }
 
-    // The handshake before anything else, for a server with `handshake_first` on; otherwise it follows the server's INFO.
+    // The handshake before anything else, for a server with `handshake_first` on; otherwise it follows the server's INFO. Over
+    // WebSocket it always comes first.
     public fn void setFirst(bool on) { this.first = on; }
     public fn void setVerify(TlsVerify mode) { this.check = mode; }
     // The authorities to trust instead of the system's: a PEM file, or its contents.

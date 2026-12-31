@@ -255,7 +255,7 @@ fn int32 restarted() {
 // A user who may not listen to $SRV has a service that works, and that nobody finds.
 fn int32 unseen() {
     Server server = Server.start(config: "authorization { users: [ { user: \"u\", password: \"p\", permissions: { publish: \">\", subscribe: [\"_INBOX.>\", \"ok\"] } }, { user: \"root\", password: \"r\" } ] }\n");
-    Config config = configFor(url: "nats://u:p@".concat(other: server.address()));
+    Config config = configFor(url: server.urlWith(login: "u:p"));
     Connection conn = connectWith(config: config, what: "unseen");
     Client c = conn.client();
     Events events = c.events();
@@ -270,7 +270,7 @@ fn int32 unseen() {
     Channel<int64> ch = Channel.bounded(capacity: 1);
     Receiver<int64> done = ch.receiver();
     Isolate reader = spawn answering(requests: give e, tag: "", done: ch.sender());
-    Connection root = connectTo(url: "nats://root:r@".concat(other: server.address()));
+    Connection root = connectTo(url: server.urlWith(login: "root:r"));
     Client r = root.client();
     failed = failed + same(got: ask(c: r, subject: "ok", text: "1"), want: "1", what: "the other works");
     Discovery look = Discovery.of(client: copy r);

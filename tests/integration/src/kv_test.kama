@@ -320,7 +320,8 @@ fn int32 whileWritten(ref JetStream js) {
     }
     _ = halt.send(item: true);
     int32 writes = match (wrote.recvTimeout(timeout: secs(n: 10i64))) { case Ok(value: n): n; case Err(error: e): 0; };
-    int32 failed = check(ok: writes > 100, what: "the keys were written meanwhile: ${writes}");
+    // By the round, and not by the second: a build without optimization takes a quarter of one for a round over TLS.
+    int32 failed = check(ok: writes > rounds, what: "the keys were written meanwhile: ${writes}, in ${rounds} rounds");
     failed = failed + check(ok: missing == 0 && cut == 0, what: "${missing} values are missing and ${cut} are not whole, in ${rounds} rounds");
     Unit u = must::<Unit>(r: Bucket::destroy(js: js, bucket: "w"), what: "destroy");
     return failed;

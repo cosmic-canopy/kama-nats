@@ -1,11 +1,13 @@
 import { std::collections::DynamicArray, nats::NatsError, nats::ServerUrl, nats::parseServers, check, same };
 export { urlTests };
 
-// host:port, then "+tls", and the login as user/password.
+// host:port, then "+tls", what a WebSocket is asked for, and the login as user/password.
 fn string shown(Result<ServerUrl, NatsError> r) {
     ServerUrl u = match (give r) { case Ok(value: x): give x; case Err(error: e): { return "! ".concat(other: e.message()); } };
     string s = u.address();
     if (u.tls()) { s = s.concat(other: "+tls"); }
+    if (u.webSocket() != (u.path().length() > 0)) { return "! a path without a WebSocket, or a WebSocket without"; }
+    if (u.webSocket()) { s = s.concat(other: "+ws").concat(other: u.path()); }
     string user = match (u.user()) { case Some(value: x): " ".concat(other: x); case None: ""; };
     string pass = match (u.password()) { case Some(value: x): "/".concat(other: x); case None: ""; };
     return s.concat(other: user).concat(other: pass);
@@ -14,6 +16,10 @@ fn int32 reads(string text, string want) { return same(got: shown(r: ServerUrl.p
 fn int32 refuses(string text, string part) {
     string got = shown(r: ServerUrl.parse(text: text));
     return check(ok: got.startsWith(prefix: "! ") && got.contains(substring: part), what: "the URL ".concat(other: text).concat(other: " is refused for its ").concat(other: part).concat(other: ": ").concat(other: got));
+}
+fn int32 mixes(string text) {
+    string got = match (parseServers(text: text)) { case Ok(value: x): "taken"; case Err(error: e): e.message(); };
+    return same(got: give got, want: "ws:// and wss:// cannot be in one list with other servers", what: "a list of both kinds: ".concat(other: text));
 }
 
 fn int32 urlTests() {
@@ -34,8 +40,7 @@ fn int32 urlTests() {
     failed = failed + refuses(text: "", part: "no host");
     failed = failed + refuses(text: "nats://", part: "no host");
     failed = failed + refuses(text: "nats://:4222", part: "no host");
-    failed = failed + refuses(text: "http://h", part: "nats:// or tls://");
-    failed = failed + refuses(text: "ws://h", part: "WebSocket");
+    failed = failed + refuses(text: "http://h", part: "nats://, tls://, ws:// or wss://");
     failed = failed + refuses(text: "nats://h:0", part: "port");
     failed = failed + refuses(text: "nats://h:65536", part: "port");
     failed = failed + refuses(text: "nats://h:99999999999999999999", part: "port");
@@ -46,13 +51,38 @@ fn int32 urlTests() {
     failed = failed + refuses(text: "nats://@h", part: "no user");
     failed = failed + refuses(text: "nats://[::1", part: "bracket");
     failed = failed + refuses(text: "nats://[::1]x", part: "not a port");
-    // An error never shows a password.
+    // A WebSocket.
+    failed = failed + reads(text: "ws://h", want: "h:80+ws/");
+    failed = failed + reads(text: "WSS://h", want: "h:443+tls+ws/");
+    failed = failed + reads(text: "ws://h:", want: "h:80+ws/");
+    failed = failed + reads(text: "wss://h:9222/", want: "h:9222+tls+ws/");
+    failed = failed + reads(text: " ws://h/a/b/?c=d@e:f/#", want: "! a WebSocket's URL has no part after a '#'");
+    failed = failed + reads(text: " ws://h/a/b/?c=d@e:f/ ", want: "h:80+ws/a/b/?c=d@e:f/");
+    failed = failed + reads(text: "wss://u:p@h:1?token=a%20b", want: "h:1+tls+ws/?token=a%20b u/p");
+    failed = failed + reads(text: "ws://token@[::1]:7/x", want: "[::1]:7+ws/x token");
+    failed = failed + reads(text: "ws://[::1]", want: "[::1]:80+ws/");
+    failed = failed + refuses(text: "ws://", part: "no host");
+    failed = failed + refuses(text: "ws:///path", part: "no host");
+    failed = failed + refuses(text: "wss://?a", part: "no host");
+    failed = failed + refuses(text: "ws://h:0/", part: "port");
+    failed = failed + refuses(text: "ws://h:x/", part: "port");
+    failed = failed + refuses(text: "ws://h/a b", part: "path");
+    failed = failed + refuses(text: "ws://h/a\r\nb: c", part: "path");
+    failed = failed + refuses(text: "ws://h/\u{e9}", part: "path");
+    // An error never shows a password, nor a path.
     string secret = shown(r: ServerUrl.parse(text: "nats://u:hunter2@h:bad"));
     failed = failed + check(ok: !secret.contains(substring: "hunter2"), what: "a password in an error: ${secret}");
+    secret = shown(r: ServerUrl.parse(text: "ws://h/?token=hunter2 "));
+    failed = failed + check(ok: secret.contains(substring: "hunter2"), what: "this one has nothing wrong: ${secret}");
+    secret = shown(r: ServerUrl.parse(text: "ws://h/?token=hunter2#"));
+    failed = failed + check(ok: secret.startsWith(prefix: "! ") && !secret.contains(substring: "hunter2"), what: "a token in an error: ${secret}");
 
     DynamicArray<ServerUrl> some = match (parseServers(text: "nats://a, tls://b:2 ,c")) { case Ok(value: x): give x; case Err(error: e): DynamicArray.empty(); };
     failed = failed + check(ok: some.length() == 3 && some[1].address() == "b:2" && some[1].tls() && some[2].address() == "c:4222", what: "servers between commas");
     failed = failed + check(ok: match (parseServers(text: "a,b:x")) { case Ok(value: x): false; case Err(error: e): true; }, what: "one bad server among them");
+    some = match (parseServers(text: "ws://a/x,wss://b?y=1")) { case Ok(value: x): give x; case Err(error: e): DynamicArray.empty(); };
+    failed = failed + check(ok: some.length() == 2 && some[0].path() == "/x" && some[1].path() == "/?y=1", what: "WebSockets between commas");
+    failed = failed + mixes(text: "ws://a,nats://b") + mixes(text: "a,wss://b") + mixes(text: "wss://a,wss://b,tls://c");
 
     // Another server of the cluster.
     ServerUrl by = match (ServerUrl.parse(text: "tls://u:p@nats.example.com:4222")) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
@@ -60,5 +90,10 @@ fn int32 urlTests() {
     failed = failed + check(ok: found.address() == "10.0.0.2:4223" && found.tls() && found.hasLogin() && found.tlsName() == "nats.example.com", what: "a discovered address keeps the name its certificate has");
     found = match (ServerUrl.discovered(address: "n2.example.com:4222", by: by)) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
     failed = failed + check(ok: found.tlsName() == "n2.example.com", what: "a discovered name is its own");
+    by = match (ServerUrl.parse(text: "wss://u:p@gate.example.com/nats?region=1")) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
+    found = match (ServerUrl.discovered(address: "10.0.0.2:8443", by: by)) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
+    failed = failed + check(ok: found.address() == "10.0.0.2:8443" && found.tls() && found.webSocket() && found.path() == "/nats?region=1" && found.hasLogin() && found.tlsName() == "gate.example.com", what: "what a WebSocket's server tells of is one, and is asked for the same");
+    found = copy found;
+    failed = failed + check(ok: found.webSocket() && found.path() == "/nats?region=1", what: "and so is a copy");
     return failed;
 }

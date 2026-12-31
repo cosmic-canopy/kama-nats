@@ -320,7 +320,7 @@ fn int32 scheduleClusterTests() {
     DynamicArray<Server> servers = DynamicArray.empty();
     isize i = 0;
     while (i < 3) { Server s = Server.startAt(port: ports[i + 3], config: memberConfig(self: ports[i], a: ports[0], b: ports[1], c: ports[2])); servers.add(item: give s); i = i + 1; }
-    Config config = configFor(url: servers[0].address().concat(other: ",").concat(other: servers[1].address()).concat(other: ",").concat(other: servers[2].address()));
+    Config config = configFor(url: servers[0].url().concat(other: ",").concat(other: servers[1].url()).concat(other: ",").concat(other: servers[2].url()));
     _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 200i64));
     Connection conn = connectWith(config: config, what: "schedule cluster");
     JetStream js = JetStream.of(client: conn.client());

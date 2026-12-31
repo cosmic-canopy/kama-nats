@@ -1,0 +1,154 @@
+import { std::collections::View, std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::io::IoError, std::io::IoErrorKind,
+         std::memory::Owned, std::random::entropy, nats::Transport, nats::NatsError,
+         nats::websocket::FrameReader, nats::websocket::FrameKind, nats::websocket::writeFrame, nats::websocket::HEAD_BYTES };
+export { WebSocketTransport };
+
+// How much goes into one frame. A client must change every byte it sends, and what it is given to write is not its own: so it is
+// copied, in pieces of this size.
+comptime isize PIECE_BYTES = 65536;
+comptime isize CHANCE_BYTES = 1024;
+
+// A WebSocket over any transport, once it is open (`Upgrade`). As with TLS a write may leave bytes here: `flush` sends them on.
+type resource WebSocketTransport implements Transport, Sendable {
+    Owned<Transport> link;
+    bool plain;                  // whether nothing is between it and the socket, so that a short read took all there was
+    bool drained = false;        // whether the last read was such a one
+    FrameReader frames;
+    DynamicArray<uint8> early;   // what came right behind the answer to the request
+    isize earlyAt = 0;
+    FixedArray<uint8> out;       // one frame, of which `outAt` bytes are gone
+    isize outAt = 0;
+    isize outEnd = 0;
+    FixedArray<uint8> chance;    // random bytes for the masks, and how many were used
+    isize used = 1024;
+
+    public ctor over(Owned<Transport> link, bool plain, DynamicArray<uint8> early) {
+        this.link = give link; this.plain = plain; this.early = give early;
+        this.frames = FrameReader.make();
+        this.out = FixedArray.make(size: PIECE_BYTES + HEAD_BYTES);
+        this.chance = FixedArray.make(size: CHANCE_BYTES);
+    }
+
+    // ---- What comes ----
+
+    public unsafe fn Result<isize, IoError> read(View<uint8> into) {
+        // The read before this one took all there was. To ask the socket again would say so once more, for one call to the kernel at each wake.
+        if (this.drained) { this.drained = false; if (!this.frames.isOver()) { return Result::Err(error: IoError.make(kind: IoErrorKind::WouldBlock)); } }
+        while (true) {
+            if (this.frames.isOver()) { return this.ending(); }
+            isize n = 0;
+            bool all = false;
+            if (this.earlyAt < this.early.length()) {
+                n = this.early.length() - this.earlyAt;
+                if (n > into.length()) { n = into.length(); }
+                into.slice(from: 0, count: n).copyFrom(source: this.early.slice(from: this.earlyAt, count: n));
+                this.earlyAt = this.earlyAt + n;
+                if (this.earlyAt == this.early.length()) { this.early = DynamicArray.empty(); this.earlyAt = 0; }
+            } else {
+                Result<isize, IoError> r = this.link.read(into: into);
+                match (r) { case Ok(value: x): { n = x; } case Err(error: e): { return r; } };
+                if (n == 0) { return r; }
+                all = this.plain && n < into.length() && !this.link.hasBufferedInput();
+            }
+            isize got = this.frames.take(bytes: into.slice(from: 0, count: n));
+            // What came before a CLOSE or a broken frame is handed out first: it is often the server's reason.
+            if (got > 0) { this.drained = all; return Result::Ok(value: got); }
+            if (all && !this.frames.isOver()) { return Result::Err(error: IoError.make(kind: IoErrorKind::WouldBlock)); }
+        }
+    }
+
+    public unsafe fn bool hasBufferedInput() { return this.earlyAt < this.early.length() || this.frames.isOver() || this.link.hasBufferedInput(); }
+
+    // After the last frame: an end like any other, unless the server said that something was wrong, or did something wrong.
+    fn Result<isize, IoError> ending() {
+        if (this.frames.broken().length() == 0) {
+            int32 code = this.frames.closeCode();
+            if (code == 1000 || code == 1001 || code == 1005) { return Result::Ok(value: 0); }
+        }
+        return Result::Err(error: IoError.make(kind: IoErrorKind::Other));
+    }
+
+    public unsafe fn Optional<NatsError> explain(IoError error) {
+        bool ours = match (error.kind()) { case Other: this.frames.isOver(); case _: false; };
+        if (!ours) { return this.link.explain(error: error); }
+        if (this.frames.broken().length() > 0) { return Optional::Some(value: NatsError::WebSocket(detail: "the server broke the rules of the WebSocket: ".concat(other: this.frames.broken()))); }
+        int32 code = this.frames.closeCode();
+        string what = "the server closed the WebSocket with code ${code}";
+        if (this.frames.closeWords().length() > 0) { what = what.concat(other: ": ").concat(other: this.frames.closeWords()); }
+        return Optional::Some(value: NatsError::WebSocket(detail: give what));
+    }
+
+    // ---- What goes ----
+
+    // The next frame, which is held: nothing else is.
+    unsafe fn void hold(FrameKind kind, ConstView<uint8> payload) {
+        if (this.used + 4 > CHANCE_BYTES) { entropy(into: this.chance.viewMut()); this.used = 0; }
+        this.outEnd = writeFrame(into: this.out.viewMut(), kind: kind, payload: payload, key: this.chance.slice(from: this.used, count: 4));
+        this.outAt = 0;
+        this.used = this.used + 4;
+    }
+
+    // Send on what is held, and then the PONG that is owed: whether nothing is left. So a PONG is never in the middle of a frame.
+    unsafe fn Result<bool, IoError> drain() {
+        while (true) {
+            if (this.outAt == this.outEnd) {
+                DynamicArray<uint8> pinged = DynamicArray.empty();
+                if (!this.frames.takePing(into: pinged)) { return Result::Ok(value: true); }
+                this.hold(kind: FrameKind::Pong, payload: pinged.view());
+            }
+            Result<isize, IoError> w = this.link.write(bytes: this.out.slice(from: this.outAt, count: this.outEnd - this.outAt));
+            match (w) {
+                case Ok(value: n): { if (n == 0) { return Result::Ok(value: false); } this.outAt = this.outAt + n; }
+                case Err(error: e): {
+                    match (e.kind()) { case WouldBlock: { return Result::Ok(value: false); } case Interrupted: { } case _: { return Result::Err(error: e); } };
+                }
+            };
+        }
+    }
+
+    // As much as goes into one frame, once the one before is gone.
+    public unsafe fn Result<isize, IoError> write(ConstView<uint8> bytes) {
+        Result<bool, IoError> before = this.drain();
+        bool clear = match (before) { case Ok(value: b): b; case Err(error: e): { return Result::Err(error: e); } };
+        if (!clear) { return Result::Err(error: IoError.make(kind: IoErrorKind::WouldBlock)); }
+        isize n = bytes.length();
+        if (n == 0) { return Result::Ok(value: 0); }
+        if (n > PIECE_BYTES) { n = PIECE_BYTES; }
+        this.hold(kind: FrameKind::Binary, payload: bytes.slice(from: 0, count: n));
+        // Once, and no more. An error is then about a frame of which nothing went out, and whoever is told of it may send the bytes
+        // again over another connection. After a second try it could be about one that is half there.
+        Result<isize, IoError> w = this.link.write(bytes: this.out.slice(from: 0, count: this.outEnd));
+        match (w) {
+            case Ok(value: x): { this.outAt = x; }
+            case Err(error: e): {
+                match (e.kind()) { case WouldBlock: { } case Interrupted: { } case _: { this.outAt = 0; this.outEnd = 0; return Result::Err(error: e); } };
+            }
+        };
+        return Result::Ok(value: n);
+    }
+
+    public unsafe fn Result<bool, IoError> flush() {
+        Result<bool, IoError> held = this.drain();
+        bool clear = match (held) { case Ok(value: b): b; case Err(error: e): false; };
+        if (!clear) { return held; }
+        return this.link.flush();
+    }
+
+    public unsafe const fn isize handle() { return this.link.handle(); }
+
+    // CLOSE, as far as the transport takes it now, then the transport itself. Not after half a frame: it would be taken for its rest.
+    public unsafe fn void shutdown() {
+        Result<bool, IoError> held = this.drain();
+        bool clear = match (held) { case Ok(value: b): b; case Err(error: e): false; };
+        if (clear) {
+            DynamicArray<uint8> code = DynamicArray.empty();
+            code.add(item: 3ui8);
+            // 1000 is an end in good order, and 1002 one for a side that broke the rules.
+            if (this.frames.broken().length() > 0) { code.add(item: 234ui8); } else { code.add(item: 232ui8); }
+            this.hold(kind: FrameKind::Close, payload: code.view());
+            _ = this.drain();
+            _ = this.link.flush();
+        }
+        this.link.shutdown();
+    }
+}

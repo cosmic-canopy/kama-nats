@@ -1,0 +1,156 @@
+import { std::collections::View, std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::digest::sha1::sha1,
+         std::encoding::base64::encode, std::encoding::utf8::decodeLossy, std::random::entropy, nats::NatsError, nats::Headers };
+export { Upgrade, acceptFor };
+
+// nats::websocket — the HTTP request that opens a WebSocket, and its answer (RFC 6455, 4.1). Internal.
+//
+// The answer's words are in no error, only its number: a proxy that refuses a request likes to repeat its path, which may have a
+// token in it.
+
+// The answer's lines, all of them.
+comptime isize ANSWER_BYTES = 65536;
+comptime string ACCEPT_SALT = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// What a server answers to a key, to show that it knows what a WebSocket is.
+fn string acceptFor(const ref string key) {
+    string both = key.concat(other: ACCEPT_SALT);
+    InlineArray<uint8>#(20) digest = sha1(bytes: both.bytes());
+    return encode(bytes: digest.view());
+}
+
+type resource Upgrade {
+    string key;
+    bool secure;
+    DynamicArray<uint8> answer;
+    isize scanned = 0;
+
+    // `secure` says whether it runs over TLS, for what the errors advise.
+    public unsafe ctor make(bool secure) {
+        FixedArray<uint8> nonce = FixedArray.make(size: 16);
+        entropy(into: nonce.viewMut());
+        this.key = encode(bytes: nonce.view());
+        this.secure = secure;
+        this.answer = DynamicArray.empty();
+    }
+    // With a key that is known.
+    public ctor withKey(string key, bool secure) { this.key = give key; this.secure = secure; this.answer = DynamicArray.empty(); }
+
+    // The request. `host` has the port unless it is the scheme's own; `path` begins with a slash. Both were checked, and so were the headers.
+    public fn string request(const ref string host, const ref string path, const ref string agent, const ref Headers headers) {
+        string r = "GET ".concat(other: path).concat(other: " HTTP/1.1\r\nHost: ").concat(other: host).concat(other: "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+            .concat(other: this.key).concat(other: "\r\nSec-WebSocket-Version: 13\r\n");
+        bool named = false;
+        isize i = 0;
+        while (i < headers.length()) {
+            if (headers.nameAt(index: i).equalsIgnoringAsciiCase(other: "User-Agent")) { named = true; }
+            r = r.concat(other: headers.nameAt(index: i)).concat(other: ": ").concat(other: headers.valueAt(index: i)).concat(other: "\r\n");
+            i = i + 1;
+        }
+        // Some gateways refuse who does not say what they are.
+        if (!named) { r = r.concat(other: "User-Agent: ").concat(other: agent).concat(other: "\r\n"); }
+        return r.concat(other: "\r\n");
+    }
+
+    // More of the answer: whether the WebSocket is open. What came after the answer is then in `rest`, and is the first of the frames.
+    public fn Result<bool, NatsError> feed(ConstView<uint8> bytes, ref DynamicArray<uint8> rest) {
+        this.answer.addAll(items: bytes);
+        isize n = this.answer.length();
+        // Who speaks first, or not HTTP, will never say what is waited for.
+        if (n >= 5 && !this.begins(with: "HTTP/")) {
+            if (this.begins(with: "INFO ")) { return refused(why: "this is the server's port for NATS, not the one for WebSocket: connect with nats:// or tls://"); }
+            return refused(why: "what answered is no HTTP server");
+        }
+        isize end = this.end();
+        if (end < 0) {
+            if (n > ANSWER_BYTES) { return refused(why: "the answer to the request has no end after 64 KiB"); }
+            return Result::Ok(value: false);
+        }
+        if (end > ANSWER_BYTES) { return refused(why: "the answer to the request is longer than 64 KiB"); }
+        Optional<string> wrong = this.judge(end: end);
+        match (give wrong) { case Some(value: w): { return refused(why: w); } case None: { } };
+        rest.addAll(items: this.answer.slice(from: end, count: n - end));
+        this.answer.clear();
+        return Result::Ok(value: true);
+    }
+
+    fn bool begins(const ref string with) {
+        isize i = 0;
+        while (i < with.length()) { if (i >= this.answer.length() || this.answer[i] != with[i]) { return false; } i = i + 1; }
+        return true;
+    }
+
+    // Where the empty line ends that ends the answer; -1 while it has not come.
+    fn isize end() {
+        isize i = this.scanned;
+        while (i < this.answer.length()) {
+            if (this.answer[i] == 10ui8) {
+                if (i >= 1 && this.answer[i - 1] == 10ui8) { return i + 1; }
+                if (i >= 2 && this.answer[i - 1] == 13ui8 && this.answer[i - 2] == 10ui8) { return i + 1; }
+            }
+            i = i + 1;
+        }
+        this.scanned = i;
+        return -1;
+    }
+
+    // What is wrong with the answer, if anything.
+    fn Optional<string> judge(isize end) {
+        string text = decodeLossy(bytes: this.answer.slice(from: 0, count: end));
+        bool first = true;
+        bool upgrade = false;
+        bool connection = false;
+        string accept = "";
+        string extra = "";
+        foreach (string raw in text.split(separator: "\n")) {
+            string line = raw.trim();
+            if (first) {
+                first = false;
+                int32 status = statusOf(line: line);
+                if (status != 101) { return Optional::Some(value: this.explain(status: status)); }
+                continue;
+            }
+            Optional<isize> colon = line.find(substring: ":");
+            isize at = match (colon) { case Some(value: i): i; case None: -1; };
+            if (at < 0) { continue; }
+            string name = line.substring(start: 0, end: at).toLower();
+            string value = line.substring(start: at + 1, end: line.length()).trim();
+            if (name == "upgrade" && value.equalsIgnoringAsciiCase(other: "websocket")) { upgrade = true; }
+            if (name == "connection") { foreach (string part in value.split(separator: ",")) { if (part.trim().equalsIgnoringAsciiCase(other: "upgrade")) { connection = true; } } }
+            if (name == "sec-websocket-accept") { accept = give value; continue; }
+            if (name == "sec-websocket-extensions" && value.length() > 0) { extra = "an extension"; }
+            if (name == "sec-websocket-protocol" && value.length() > 0) { extra = "a protocol"; }
+        }
+        if (!upgrade || !connection) { return Optional::Some(value: "the answer to the request says 101, but not that this is a WebSocket now"); }
+        if (accept != acceptFor(key: this.key)) { return Optional::Some(value: "the answer to the request is not to this one: its Sec-WebSocket-Accept is wrong"); }
+        if (extra.length() > 0) { return Optional::Some(value: "the server chose ".concat(other: extra).concat(other: " for the WebSocket that was not asked for")); }
+        return Optional::None;
+    }
+
+    fn string explain(int32 status) {
+        if (status < 0) { return "the answer to the request is not HTTP"; }
+        string what = "the request was answered with HTTP ${status}, and not with a WebSocket";
+        if (status == 400 && !this.secure) { return what.concat(other: ": a port that takes only TLS says so too, and is connected to with wss://"); }
+        if (status == 401 || status == 403 || status == 407) { return what.concat(other: ": what stands before the server may want a header (Config.setWebSocketHeader)"); }
+        if (status >= 300 && status < 400) { return what.concat(other: ": it points to another address, which is not followed"); }
+        if (status == 404) { return what.concat(other: ": the URL may need another path"); }
+        return give what;
+    }
+}
+
+fn Result<bool, NatsError> refused(const ref string why) { return Result::Err(error: NatsError::WebSocket(detail: "no WebSocket could be opened: ".concat(other: why))); }
+
+// "HTTP/1.1 101 …": its number, or -1.
+fn int32 statusOf(const ref string line) {
+    if (!line.startsWith(prefix: "HTTP/1.")) { return -1; }
+    Optional<isize> gap = line.find(substring: " ");
+    isize at = match (gap) { case Some(value: i): i + 1; case None: -1; };
+    if (at < 0 || at + 3 > line.length() || (at + 3 < line.length() && line[at + 3] != 32ui8)) { return -1; }
+    int32 n = 0;
+    isize i = at;
+    while (i < at + 3) {
+        if (line[i] < 48ui8 || line[i] > 57ui8) { return -1; }
+        n = n * 10 + cast<int32>(line[i] - 48ui8);
+        i = i + 1;
+    }
+    return n;
+}

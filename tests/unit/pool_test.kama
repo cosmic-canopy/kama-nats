@@ -9,7 +9,7 @@ fn Pool poolOf(const ref string text, bool ordered) {
     c.setOrdered(on: ordered);
     return Pool.make(config: c);
 }
-// One round: each server, "+" for one that takes TLS only.
+// One round: each server, "+" for one that takes TLS only, and what a WebSocket is asked for.
 fn string round(ref Pool p) {
     string all = "";
     isize i = 0;
@@ -17,7 +17,7 @@ fn string round(ref Pool p) {
         ServerUrl u = p.next();
         string mark = "";
         if (u.tls()) { mark = "+"; }
-        all = all.concat(other: u.address()).concat(other: mark).concat(other: " ");
+        all = all.concat(other: u.address()).concat(other: mark).concat(other: u.path()).concat(other: " ");
         i = i + 1;
     }
     return give all;
@@ -57,6 +57,18 @@ fn int32 poolTests() {
     p.replace(urls: named, present: "e:1");
     failed = failed + same(got: round(p: p), want: "a:1+ b:1 c:1+ e:1 ", what: "nor when others were named between");
     failed = failed + check(ok: p.takes(address: "a:1", secure: true) && !p.takes(address: "a:1", secure: false) && p.takes(address: "b:1", secure: false) && !p.takes(address: "d:1", secure: true), what: "which connections may be used");
+
+    // From one kind to the other, and what a server of a kind tells of is of that kind.
+    p = poolOf(text: "a:1", ordered: true);
+    named = servers(text: "ws://w:1/x,wss://v:1/y");
+    p.replace(urls: named, present: "a:1");
+    a = p.next();
+    info = infoOf(json: "{\"connect_urls\":[\"w:1\",\"u:1\"]}");
+    p.learn(info: info, by: a);
+    failed = failed + same(got: round(p: p), want: "v:1+/y u:1/x w:1/x ", what: "a cluster behind a proxy is asked for as the server was that told of it");
+    named = servers(text: "a:1");
+    p.replace(urls: named, present: "w:1");
+    failed = failed + same(got: round(p: p), want: "a:1 ", what: "and back");
 
     // In no order they are shuffled, but the present one is still last.
     p = poolOf(text: "a:1", ordered: false);

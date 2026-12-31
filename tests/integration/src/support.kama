@@ -1,8 +1,9 @@
 import { core::println, core::env::env, std::collections::DynamicArray, std::fs::createDirAll, std::fs::removeDirAll, std::fs::rename, std::fs::readText, std::fs::writeText, std::io::IoError,
          std::net::TcpListener, std::net::TcpStream, std::net::SocketAddr, std::process::Command, std::process::Process, std::process::Stdio,
          std::process::ExitStatus, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
-         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, nats::Message, nats::NatsError };
-export { check, same, setting, certDir, ms, secs, Server, freePort, freePorts, configFor, connectWith, connectTo, subscribeTo, said, heard, failureOf, awaitEvent, nextEvent, eventually, versionAtLeast };
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, nats::Message, nats::NatsError,
+         nats::TlsSettings };
+export { check, same, setting, certDir, ms, secs, Server, freePort, freePorts, urlAt, configFor, connectWith, connectTo, subscribeTo, said, heard, failureOf, awaitEvent, nextEvent, eventually, versionAtLeast };
 
 // What every live test uses: servers this program starts, stops and restarts itself, and short ways to say what a call
 // answered.
@@ -37,6 +38,24 @@ fn bool versionAtLeast(int32 minor) {
     }
     return n >= minor;
 }
+
+// What the servers here are reached over: "" for their ports for NATS, "ws" or "wss" for those for WebSocket. See
+// tools/test-integration.sh, --over.
+unsafe fn string over() { return match (env(name: "NATSTEST_OVER")) { case Some(value: s): give s; case None: ""; }; }
+
+// A server's port for WebSocket, by its other one. That is chosen by the system, which chooses none of these, nor is one the same as
+// another's: so nobody has to hold it while the servers of a cluster are started one by one.
+fn uint16 webPort(uint16 port) { if (port > 31023ui16) { return port - 30000ui16; } return port + 30000ui16; }
+// Where a server that is started with this port is reached, with a login or "".
+fn string placeOf(const ref string kind, uint16 port, const ref string login) {
+    string scheme = "nats";
+    uint16 p = port;
+    if (kind != "") { scheme = copy kind; p = webPort(port: port); }
+    string who = "";
+    if (login != "") { who = login.concat(other: "@"); }
+    return "${scheme}://${who}127.0.0.1:${p}";
+}
+unsafe fn string urlAt(uint16 port) { return placeOf(kind: over(), port: port, login: ""); }
 
 // A port nobody listens on now.
 unsafe fn uint16 freePort() {
@@ -79,12 +98,16 @@ fn int32 sigCont() { return 18; }
 type resource Server {
     string dir;
     uint16 at;
+    string kind;        // what `url` is: "" for NATS, "ws", "wss". Not for "" alone it listens for WebSocket too
+    string webMore;     // more of its configuration for that
     DynamicArray<Process> running;
 
     // Start one with this configuration, beside its port and address.
-    public unsafe ctor start(string config) { this.at = freePort(); this.dir = ""; this.running = DynamicArray.empty(); this.prepare(config: config); this.launch(); }
+    public unsafe ctor start(string config) { this.at = freePort(); this.kind = over(); this.webMore = ""; this.dir = ""; this.running = DynamicArray.empty(); this.prepare(config: config); this.launch(); }
     // One on a port chosen before, for a cluster whose members name each other.
-    public unsafe ctor startAt(uint16 port, string config) { this.at = port; this.dir = ""; this.running = DynamicArray.empty(); this.prepare(config: config); this.launch(); }
+    public unsafe ctor startAt(uint16 port, string config) { this.at = port; this.kind = over(); this.webMore = ""; this.dir = ""; this.running = DynamicArray.empty(); this.prepare(config: config); this.launch(); }
+    // One that listens for WebSocket ("ws" or "wss") whatever the others do, with more in that block of its configuration.
+    public unsafe ctor startWeb(string kind, uint16 port, string more, string config) { this.at = port; this.kind = give kind; this.webMore = give more; this.dir = ""; this.running = DynamicArray.empty(); this.prepare(config: config); this.launch(); }
 
     unsafe fn void prepare(const ref string config) {
         uint16 p = this.at;
@@ -96,14 +119,27 @@ type resource Server {
     // Replace the configuration, for the next `launch` or `reload`.
     public unsafe fn void configure(const ref string config) {
         uint16 p = this.at;
-        string all = "listen: \"127.0.0.1:${p}\"\nserver_name: \"s${p}\"\n".concat(other: config).concat(other: "\n");
+        string all = "listen: \"127.0.0.1:${p}\"\nserver_name: \"s${p}\"\n".concat(other: this.webBlock()).concat(other: config).concat(other: "\n");
         Result<isize, IoError> wrote = writeText(path: this.dir.concat(other: "/nats.conf"), text: all);
         bool ok = match (wrote) { case Ok(value: n): true; case Err(error: e): false; };
         if (!ok) { panic(msg: "cannot write a server's configuration"); }
     }
+    unsafe fn string webBlock() {
+        if (this.kind == "") { return ""; }
+        uint16 p = webPort(port: this.at);
+        string more = copy this.webMore;
+        if (this.kind == "ws") { return "websocket { listen: \"127.0.0.1:${p}\", no_tls: true, ${more} }\n"; }
+        string certs = certDir();
+        return "websocket { listen: \"127.0.0.1:${p}\", tls { cert_file: \"${certs}/server.crt\", key_file: \"${certs}/server.key\", timeout: 5 }, ${more} }\n";
+    }
+    // Its port for NATS, which its name has too.
     public const fn uint16 port() { return this.at; }
-    public const fn string url() { uint16 p = this.at; return "nats://127.0.0.1:${p}"; }
-    public const fn string address() { uint16 p = this.at; return "127.0.0.1:${p}"; }
+    // Where these tests reach it, and as a client says where it is.
+    public const fn string url() { return placeOf(kind: this.kind, port: this.at, login: ""); }
+    public const fn string urlWith(const ref string login) { return placeOf(kind: this.kind, port: this.at, login: login); }
+    public const fn string address() { uint16 p = this.at; if (this.kind != "") { p = webPort(port: this.at); } return "127.0.0.1:${p}"; }
+    // Its port for NATS, whatever `url` is.
+    public const fn string natsUrl() { return placeOf(kind: "", port: this.at, login: ""); }
     // Where JetStream keeps its streams, to name in a configuration.
     public const fn const ref string home() { return this.dir; }
 
@@ -183,9 +219,12 @@ type resource Server {
     unsafe ~Server() { this.kill(); }
 }
 
+// For wss:// it trusts the tests' own CA. TLS on a server's port for NATS is set by the tests that are about it.
 fn Config configFor(const ref string url) {
     Result<Config, NatsError> parsed = Config.parse(url: url);
-    return match (give parsed) { case Ok(value: c): give c; case Err(error: e): { string w = e.message(); panic(msg: "bad url: ${w}"); } };
+    Config c = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { string w = e.message(); panic(msg: "bad url: ${w}"); } };
+    if (url.startsWith(prefix: "wss://")) { TlsSettings t = TlsSettings.required(); t.setTrustFile(path: certDir().concat(other: "/ca.crt")); c.setTls(settings: give t); }
+    return give c;
 }
 // A connection that must succeed.
 fn Connection connectWith(const ref Config config, string what) {

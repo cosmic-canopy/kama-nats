@@ -1,0 +1,41 @@
+import { std::memory::Owned, nats::NatsError, nats::Headers };
+export { WebSocketHeaders, checkUpgradeHeader };
+
+// The HTTP headers of the request that opens a WebSocket, for what stands before the server and asks for them: a gateway that
+// wants a token, a proxy that goes by a cookie. Set with `Config.setWebSocketHeaders`. It is asked at every connect and every
+// reconnect, so what it answers with may change while the connection lives. An error is that attempt's, and a reconnect tries again.
+type contract WebSocketHeaders for resource implements Sendable {
+    fn Result<Headers, NatsError> headers();
+    // Another like this one, for another connection made from a copy of the configuration. It only reads this one: a copy's
+    // source is read-only.
+    const fn Owned<WebSocketHeaders> fork();
+}
+
+// What the request says itself, or what would change how the two sides speak. With Nats-No-Masking the server would take our
+// masked frames as they are.
+fn bool isOurs(const ref string name) {
+    string n = name.toLower();
+    return n == "host" || n == "upgrade" || n == "connection" || n == "content-length" || n == "transfer-encoding" || n == "nats-no-masking"
+        || n.startsWith(prefix: "sec-websocket-");
+}
+
+// A token, as HTTP has them (RFC 9110, 5.6.2).
+fn bool isTokenByte(uint8 c) {
+    if ((c >= 48ui8 && c <= 57ui8) || (c >= 65ui8 && c <= 90ui8) || (c >= 97ui8 && c <= 122ui8)) { return true; }
+    return c == 33ui8 || (c >= 35ui8 && c <= 39ui8) || c == 42ui8 || c == 43ui8 || c == 45ui8 || c == 46ui8 || (c >= 94ui8 && c <= 96ui8) || c == 124ui8 || c == 126ui8;
+}
+
+// What is wrong with such a header, if anything. The value is never repeated: it may be a login.
+fn Optional<NatsError> checkUpgradeHeader(const ref string name, const ref string value) {
+    if (name.length() == 0) { return Optional::Some(value: NatsError::Config(detail: "an HTTP header's name cannot be empty")); }
+    foreach (uint8 c in name) {
+        if (!isTokenByte(c: c)) { return Optional::Some(value: NatsError::Config(detail: "an HTTP header's name has only letters, digits and a few signs: no spaces, no colon")); }
+    }
+    if (isOurs(name: name)) { return Optional::Some(value: NatsError::Config(detail: "the HTTP header ".concat(other: name).concat(other: " is not one to set: opening a WebSocket needs its own"))); }
+    foreach (uint8 c in value) {
+        if ((c < 32ui8 && c != 9ui8) || c == 127ui8) {
+            return Optional::Some(value: NatsError::Config(detail: "the value of the HTTP header ".concat(other: name).concat(other: " has a line break or another control character")));
+        }
+    }
+    return Optional::None;
+}

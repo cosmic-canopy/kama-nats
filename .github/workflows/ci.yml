@@ -1,8 +1,8 @@
 # CI for @kama/nats, in the shape of @kama/redis's.
 #
 #   - unit: tools/test.sh, the hermetic tests, debug and release, on linux-x64 and macos-arm64.
-#   - integration: the live tests, debug and release, for each nats-server version, then the README's programs and the
-#     examples. The servers are pinned release binaries (tools/nats.sh); there is no container.
+#   - integration: the live tests, debug and release, for each nats-server version, some of them again over WebSocket, then the
+#     README's programs and the examples. The servers are pinned release binaries (tools/nats.sh); there is no container.
 # Windows is not in the matrix; the package has never been built there. All here is pinned, the compiler and, by kama.lock,
 # the dependencies; newest.yml has the newest of both.
 
@@ -70,6 +70,11 @@ jobs:
 
       - name: Live tests (debug and release)
         run: tools/test-integration.sh --server ${{ matrix.server }} --jobs 3
+
+      # The group `websocket` is among those above. This is the rest of the client over it, by three groups that have between them the
+      # core, a cluster that loses its servers, and much at once.
+      - name: Live tests over WebSocket with TLS (release)
+        run: tools/test-integration.sh --server ${{ matrix.server }} --mode release --over wss --jobs 3 core cluster object
 
       - name: README programs, live
         run: tools/check-readme.sh --server ${{ matrix.server }}

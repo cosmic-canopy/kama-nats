@@ -1,9 +1,10 @@
-import { std::collections::ConstView, std::collections::DynamicArray, std::io::IoError, std::io::IoErrorKind, std::memory::Owned, std::memory::swap, std::net::Interest,
-         std::random::Rng, std::random::shuffle, std::time::Duration, tls::TlsConfig,
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::io::IoError, std::io::IoErrorKind,
+         std::memory::Owned, std::memory::swap, std::net::Interest, std::random::Rng, std::random::shuffle, std::time::Duration, tls::TlsConfig,
          nats::Config, nats::NatsError, nats::ServerUrl, nats::ServerInfo, nats::Transport, nats::SystemDialer, nats::Dialer, nats::Watch, nats::Ready,
-         nats::Login, nats::ConnectError, nats::ConnectAttempt, nats::secure::prepareTls, nats::secure::TlsTransport,
+         nats::Login, nats::ConnectError, nats::ConnectAttempt, nats::secure::prepareTls, nats::secure::TlsTransport, nats::Headers,
+         nats::websocket::Upgrade, nats::websocket::WebSocketTransport,
          nats::wire::Reader, nats::wire::Frame, nats::wire::Deadline, nats::wire::Halt, nats::wire::JsonObject };
-export { Opener, Link, Pool, connectLine };
+export { Opener, Link, Pool, connectLine, hostLine };
 
 // nats::wire — getting to a server: which one, and everything from its name to the first PONG. Internal.
 //
@@ -23,8 +24,9 @@ type resource Link implements Sendable {
     Reader reader;
     ServerInfo info;
     bool secure;
+    bool pieces;
     bool dry = false;
-    public ctor make(Owned<Transport> transport, Reader reader, ServerInfo info, bool secure) { this.transport = give transport; this.reader = give reader; this.info = give info; this.secure = secure; }
+    public ctor make(Owned<Transport> transport, Reader reader, ServerInfo info, bool secure, bool pieces) { this.transport = give transport; this.reader = give reader; this.info = give info; this.secure = secure; this.pieces = pieces; }
     // Whether it runs over TLS.
     public const fn bool isSecure() { return this.secure; }
     public const fn ServerInfo server() { return copy this.info; }
@@ -39,10 +41,11 @@ type resource Link implements Sendable {
         isize most = 0;
         Result<isize, IoError> r = Result::Ok(value: 0);
         borrow this.reader.spare(minimum: READ_BYTES) as into { most = into.length(); r = this.transport.read(into: into); }
-        match (r) { case Ok(value: n): { this.reader.commit(count: n); this.dry = n < most && !this.secure; } case Err(error: e): { } };
+        match (r) { case Ok(value: n): { this.reader.commit(count: n); this.dry = n < most && !this.pieces; } case Err(error: e): { } };
         return r;
     }
-    // Whether the last read took all there was, so that another would find nothing; TLS gives one record at a time and does not say.
+    // Whether the last read took all there was, so that another would find nothing. What comes in pieces does not say: TLS gives one
+    // record at a time, and of a WebSocket what its frames had.
     public const fn bool isDry() { return this.dry; }
     public unsafe fn Frame next() { return this.reader.next(); }
 }
@@ -173,18 +176,26 @@ type resource Opener implements Sendable {
     }
 
     unsafe fn Result<Link, NatsError> greet(const ref ServerUrl url, Owned<Transport> stream, ref Watch watch, Deadline deadline, ref Halt halt) {
-        bool first = this.config.tls().isFirst();
+        bool wanted = url.tls() || this.config.tls().isRequired();
+        bool web = url.webSocket();
+        bool first = this.config.tls().isFirst() || (web && wanted);
         Owned<Transport> plain = give stream;
         if (first) {
             Result<Owned<Transport>, NatsError> up = this.secure(url: url, stream: give plain, watch: watch, deadline: deadline, halt: halt);
             Owned<Transport> safe = match (give up) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
             plain = give safe;
         }
+        if (web) {
+            Result<Owned<Transport>, NatsError> up = this.upgrade(url: url, stream: give plain, secure: first, watch: watch, deadline: deadline, halt: halt);
+            Owned<Transport> framed = match (give up) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: give e); } };
+            plain = give framed;
+        }
         Reader reader = Reader.make(largest: this.config.maxMessage());
         Result<ServerInfo, NatsError> said = awaitInfo(stream: plain, reader: reader, watch: watch, deadline: deadline, halt: halt);
         ServerInfo info = match (give said) { case Ok(value: i): give i; case Err(error: e): { return Result::Err(error: give e); } };
-        bool wanted = url.tls() || this.config.tls().isRequired();
-        if (!first && (wanted || info.tlsRequired())) {
+        // To a WebSocket too it says what its port for NATS requires, which is nothing to go by there: TLS, if any, is under it already.
+        bool needed = !web && (wanted || info.tlsRequired());
+        if (!first && needed) {
             if (!info.tlsRequired() && !info.tlsAvailable()) { return Result::Err(error: NatsError::Config(detail: "TLS was asked for, and this server does not offer it")); }
             // The server says nothing more until the handshake. What came with INFO was put there by someone between, to be
             // taken for the server's own words once the connection is trusted.
@@ -195,7 +206,7 @@ type resource Opener implements Sendable {
         }
         Result<Login, NatsError> who = this.loginFor(url: url, nonce: nonceOf(info: info));
         Login login = match (give who) { case Ok(value: l): give l; case Err(error: e): { return Result::Err(error: give e); } };
-        bool secured = first || wanted || info.tlsRequired();
+        bool secured = first || needed;
         string hello = connectLine(config: this.config, info: info, login: login, tls: secured);
         Result<Unit, NatsError> sent = writeAll(stream: plain, bytes: hello.bytes(), watch: watch, deadline: deadline, halt: halt);
         match (give sent) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: this.refusalOr(stream: plain, reader: reader, deadline: deadline, error: give e)); } };
@@ -203,7 +214,7 @@ type resource Opener implements Sendable {
             Result<Frame, NatsError> got = nextFrame(stream: plain, reader: reader, watch: watch, deadline: deadline, halt: halt);
             Frame f = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
             match (give f) {
-                case Pong: { return Result::Ok(value: Link.make(transport: give plain, reader: give reader, info: give info, secure: secured)); }
+                case Pong: { return Result::Ok(value: Link.make(transport: give plain, reader: give reader, info: give info, secure: secured, pieces: secured || web)); }
                 case Refused(error: e): { return Result::Err(error: NatsError::Server(error: give e)); }
                 case Info(info: i): { info = give i; }
                 case Ping: {
@@ -237,10 +248,49 @@ type resource Opener implements Sendable {
         if (name.length() == 0) { name = copy url.tlsName(); }
         Result<Owned<TlsTransport>, NatsError> started = new TlsTransport.start(link: give stream, config: tls, name: name);
         Owned<TlsTransport> t = match (give started) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
-        Result<Unit, NatsError> shaken = t.handshake(watch: watch, deadline: deadline, halt: halt);
+        // A port without TLS answers a handshake with HTTP.
+        string hint = "";
+        if (url.webSocket()) { hint = " (a port without TLS is connected to with ws://)"; }
+        Result<Unit, NatsError> shaken = t.handshake(watch: watch, deadline: deadline, halt: halt, hint: hint);
         match (give shaken) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
         Owned<Transport> up = give t;
         return Result::Ok(value: give up);
+    }
+
+    // Ask for a WebSocket, and go on in its frames.
+    unsafe fn Result<Owned<Transport>, NatsError> upgrade(const ref ServerUrl url, Owned<Transport> stream, bool secure, ref Watch watch, Deadline deadline, ref Halt halt) {
+        Result<Headers, NatsError> asked = this.config.webSocketHeaders();
+        Headers headers = match (give asked) { case Ok(value: h): give h; case Err(error: e): { return Result::Err(error: give e); } };
+        Upgrade up = Upgrade.make(secure: secure);
+        string request = up.request(host: hostLine(url: url, secure: secure), path: url.path(), agent: "kama-nats/".concat(other: VERSION), headers: headers);
+        Result<Unit, NatsError> sent = writeAll(stream: stream, bytes: request.bytes(), watch: watch, deadline: deadline, halt: halt);
+        match (give sent) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        FixedArray<uint8> buf = FixedArray.make(size: 4096);
+        DynamicArray<uint8> early = DynamicArray.empty();
+        while (true) {
+            if (halt.raised()) { return Result::Err(error: NatsError::Closed); }
+            if (deadline.hasPassed()) { return Result::Err(error: NatsError::Timeout); }
+            Result<isize, IoError> r = stream.read(into: buf.viewMut());
+            isize n = match (r) {
+                case Ok(value: x): x;
+                case Err(error: e): {
+                    match (e.kind()) { case WouldBlock: { } case Interrupted: { continue; } case _: { return Result::Err(error: failure(stream: stream, error: e)); } };
+                    := -1;
+                }
+            };
+            if (n == 0) { return Result::Err(error: NatsError::Io(error: IoError.make(kind: IoErrorKind::UnexpectedEof))); }
+            if (n < 0) {
+                Optional<NatsError> stop = pause(watch: watch, want: Interest::Read, deadline: deadline, halt: halt);
+                match (give stop) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+                continue;
+            }
+            Result<bool, NatsError> fed = up.feed(bytes: buf.slice(from: 0, count: n), rest: early);
+            bool open = match (give fed) { case Ok(value: b): b; case Err(error: e): { return Result::Err(error: give e); } };
+            if (open) {
+                Owned<Transport> framed = new WebSocketTransport.over(link: give stream, plain: !secure, early: give early);
+                return Result::Ok(value: give framed);
+            }
+        }
     }
 
     unsafe fn Result<Login, NatsError> loginFor(const ref ServerUrl url, const ref string nonce) {
@@ -255,6 +305,15 @@ type resource Opener implements Sendable {
         if (this.config.credentials().length() > 0) { return this.config.credentials()[0].login(nonce: nonce); }
         return Result::Ok(value: Login.none());
     }
+}
+
+// The address as HTTP's Host has it: without the port when it is the one that everybody takes, over TLS or not.
+fn string hostLine(const ref ServerUrl url, bool secure) {
+    string a = url.address();
+    string own = ":80";
+    if (secure) { own = ":443"; }
+    if (a.endsWith(suffix: own)) { return a.substring(start: 0, end: a.length() - own.length()); }
+    return give a;
 }
 
 // CONNECT, and the PING whose PONG says that the server took it.

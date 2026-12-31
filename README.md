@@ -6,7 +6,7 @@ kama, over `std::net`, so there is no C client to install. TLS comes from [`@kam
 and nkey signatures from [`@kama/sodium`](https://github.com/cosmic-canopy/kama-sodium).
 
 > **Status: 0.3.0.** Tested live on nats-server 2.11, 2.12, 2.14 and 2.15, alone and as a cluster of three, on macOS and
-> Linux. WebSocket connections are not written yet: see the
+> Linux; Windows has not been tried yet. What comes next is in the
 > [roadmap](https://github.com/cosmic-canopy/kama-nats/blob/main/docs/ROADMAP.md). In 0.x, a minor version may break the
 > API. Needs **kama ≥ 0.9.1392**.
 
@@ -234,6 +234,65 @@ fn uint8 main() {
 `tls://` refuses a server without TLS. `nats://` turns to TLS when the server requires it, and is then not used without it again. The server's certificate and
 its name are verified unless `setVerify` says otherwise, and `setFirst(on: true)` is for servers with `handshake_first`.
 `nats::nkeys::KeyPair` makes and uses keys.
+
+## Over WebSocket
+
+`ws://` and `wss://` connect to a server's port for WebSocket (`websocket { … }` in its configuration), for where only HTTP gets
+through: behind a gateway, or out of a network that lets nothing pass but port 443. All that this page describes is the same over it.
+
+```kama
+import { core::println, std::io::IoError, std::fs::readText, std::memory::Owned, std::time::Duration,
+         nats::Connection, nats::Client, nats::Config, nats::Headers, nats::WebSocketHeaders, nats::NatsError };
+
+// The HTTP headers of each connect and reconnect, for a gateway whose tokens run out. One that stays as it is needs only
+// `config.setWebSocketHeader(name:, value:)`.
+type resource GatewayToken implements WebSocketHeaders, Sendable {
+    string path;
+    public ctor at(string path) { this.path = give path; }
+    public fn Result<Headers, NatsError> headers() {
+        Result<string, IoError> read = readText(path: this.path);
+        string token = match (give read) { case Ok(value: t): give t; case Err(error: e): { return Result::Err(error: NatsError::Local(error: e)); } };
+        Headers all = Headers.empty();
+        Result<Unit, NatsError> added = all.add(name: "Authorization", value: "Bearer ".concat(other: token.trim()));
+        match (give added) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return Result::Ok(value: give all);
+    }
+    public const fn Owned<WebSocketHeaders> fork() { Owned<WebSocketHeaders> other = new GatewayToken.at(path: copy this.path); return give other; }
+}
+
+fn Result<Unit, NatsError> run() {
+    Result<Config, NatsError> parsed = Config.parse(url: "ws://127.0.0.1:8080/nats?region=eu");
+    Config config = match (give parsed) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Owned<WebSocketHeaders> token = new GatewayToken.at(path: "/etc/nats/gateway-token");
+    config.setWebSocketHeaders(source: give token);
+    // A gateway ends a connection that is silent, often after a minute. NATS itself says something every two.
+    Result<Unit, NatsError> pings = config.setPing(interval: Duration.fromSecs(s: 30i64), outstanding: 2);
+    match (give pings) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    // The servers tell of each other by addresses that may be good only behind the gateway.
+    config.setDiscover(on: false);
+
+    Result<Connection, NatsError> made = Connection.connect(config: config);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    Client client = conn.client();
+    return client.flush(timeout: Duration.fromSecs(s: 2i64));
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run();
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+- **The port is 80, and 443 for `wss://`,** when the URL has none; for these two it may have a path and a query. Neither those nor any
+  header's value is ever in an error or an event, as they may have a token in them.
+- **TLS is set as for `tls://`**, with `setTls`: whom to trust, and a client certificate.
+- **The servers of one list are all WebSocket or none is.** A running connection can go from one kind to the other: `setServers`, then
+  `reconnect`.
+- **When the servers of a cluster can be reached one by one**, leave discovery on, and give each the address by which it is known outside
+  (`websocket { advertise: "n1.example.com:443" }`). They are asked for with the same path and headers.
+- **An error says what is wrong with a port** where that can be known: `ws://` to the one for NATS, or to one that takes only TLS, or
+  `wss://` to one that has none. But `nats://` to a port for WebSocket only times out, since such a server waits to be spoken to.
+- **Nothing is compressed**, whatever the server offers.
 
 ## JetStream
 
@@ -563,7 +622,7 @@ Everything that can fail answers `Result<…, NatsError>`, and `message()` puts 
 | `Api` | JetStream refused; `apiCode()`, `isNotFound()`, `isConflict()` and `isDuplicate()` to match on |
 | `Connect` | no server could be reached; it has the reason for each |
 | `Local` | a file or a reader of yours failed, not the connection |
-| `Tls`, `Credentials`, `Io`, `Protocol`, `Unresponsive` | the connection, or making it, failed |
+| `Tls`, `WebSocket`, `Credentials`, `Io`, `Protocol`, `Unresponsive` | the connection, or making it, failed |
 
 A connection closes for good when you close it, or when reconnecting is off or used up (`setReconnect`,
 `setMaxReconnects`). A login that is refused while reconnecting does not end it, since credentials are renewed: each refusal is
@@ -596,7 +655,8 @@ tools/check-examples.sh
 ```
 
 The live tests need no Docker. They kill servers under load, end a stream's leader twice, and check that nothing is lost,
-doubled or out of order. `tools/test-integration.sh --server 2.11.17` picks a server version.
+doubled or out of order. `tools/test-integration.sh --server 2.11.17` picks a server version, and `--over wss` has them all
+go over WebSocket.
 
 ## License
 

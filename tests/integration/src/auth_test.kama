@@ -18,7 +18,7 @@ fn int32 authTests() {
 }
 
 // The URL of `server` with a login in it.
-fn string withLogin(const ref Server server, string login) { return "nats://".concat(other: login).concat(other: "@").concat(other: server.address()); }
+fn string withLogin(const ref Server server, string login) { return server.urlWith(login: login); }
 
 fn bool isLoginRefused(Optional<Event> event) {
     Event e = match (give event) { case Some(value: x): give x; case None: { return false; } };

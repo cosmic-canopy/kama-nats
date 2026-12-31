@@ -3,7 +3,7 @@
 #
 #   tools/with-server.sh [--server VERSION] [--tls] command [argument…]
 #
-# NATS_URL is a server with JetStream on. With --tls, NATS_TLS_URL is a second one, with JetStream too, that takes only TLS, wants a client
+# NATS_URL is a server with JetStream on, and NATS_WS_URL its port for WebSocket. With --tls, NATS_TLS_URL is a second one, with JetStream too, that takes only TLS, wants a client
 # certificate (out/test-certs) and the login app/secret. Both listen on free ports of 127.0.0.1, keep what they store in a
 # temporary directory, and are stopped when the command ends.
 set -eu
@@ -38,8 +38,11 @@ start() {
     done
 }
 
-start plain -js -sd "$dir/js"
+echo 'websocket { listen: "127.0.0.1:-1", no_tls: true }' >"$dir/plain.conf"
+start plain -c "$dir/plain.conf" -js -sd "$dir/js"
 NATS_URL=nats://127.0.0.1:$port; export NATS_URL
+NATS_WS_URL=$(sed -n 's/.*"websocket":\["\([^"]*\)".*/\1/p' "$dir/plain"/*.ports); export NATS_WS_URL
+[ -n "$NATS_WS_URL" ] || { echo "with-server.sh: the server has no port for WebSocket" >&2; exit 1; }
 if [ "$tls" = 1 ]; then
     "$ROOT/tools/gen-test-certs.sh" >/dev/null
     certs=$ROOT/out/test-certs

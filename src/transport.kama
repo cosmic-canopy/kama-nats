@@ -28,7 +28,7 @@ type contract Transport for resource implements Sendable {
 // Opens the transport to a server, for a connection that goes through something else than TCP to the server's own
 // address: a tunnel, a proxy. Set with `Config.setDialer`. It is asked for each server tried, at the first connect
 // and at every reconnect, and is given the server as its URL or INFO names it: resolving the name is the dialer's.
-// TLS, when it is used, runs over the transport it returns.
+// TLS and WebSocket, when they are used, run over the transport it returns.
 type contract Dialer for resource implements Sendable {
     fn Result<Owned<Transport>, NatsError> dial(const ref string host, uint16 port, Duration timeout);
     // Another dialer like this one, for another connection made from a copy of the configuration. It only reads this

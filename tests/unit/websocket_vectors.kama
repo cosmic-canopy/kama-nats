@@ -1,0 +1,17 @@
+// Written by tools/gen-websocket-vectors.py: the examples of RFC 6455, in hex. Do not edit.
+export { rfcKey, rfcAccept, rfcFrame };
+
+fn string rfcKey() { return "dGhlIHNhbXBsZSBub25jZQ=="; }
+fn string rfcAccept() { return "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="; }
+// The frames of 5.7. The last two are headers alone.
+fn string rfcFrame(const ref string name) {
+    if (name == "text") { return "810548656c6c6f"; }
+    if (name == "masked") { return "818537fa213d7f9f4d5158"; }
+    if (name == "firstPart") { return "010348656c"; }
+    if (name == "lastPart") { return "80026c6f"; }
+    if (name == "ping") { return "890548656c6c6f"; }
+    if (name == "maskedPong") { return "8a8537fa213d7f9f4d5158"; }
+    if (name == "head256") { return "827e0100"; }
+    if (name == "head65536") { return "827f0000000000010000"; }
+    panic(msg: "no such frame");
+}

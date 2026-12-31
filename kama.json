@@ -25,6 +25,7 @@
     "object": { "visibility": "public" },
     "service": { "visibility": "public" },
     "secure": { "visibility": "internal" },
+    "websocket": { "visibility": "internal" },
     "wire": { "visibility": "internal" }
   },
   "publish": {

@@ -41,8 +41,9 @@ type resource TlsTransport implements Transport, Sendable {
         };
     }
 
-    // The handshake, waiting on `watch`, which watches this transport already.
-    public unsafe fn Result<Unit, NatsError> handshake(ref Watch watch, Deadline deadline, ref Halt halt) {
+    // The handshake, waiting on `watch`, which watches this transport already. `hint` follows the words of one that failed for
+    // another reason than a certificate: what it may be.
+    public unsafe fn Result<Unit, NatsError> handshake(ref Watch watch, Deadline deadline, ref Halt halt, const ref string hint) {
         while (true) {
             Result<Progress, TlsError> step = this.engine.handshake();
             Interest want = Interest::Read;
@@ -53,7 +54,7 @@ type resource TlsTransport implements Transport, Sendable {
                     bool writing = match (p) { case WantWrite: true; case _: false; };
                     if (writing) { want = Interest::Write; }
                 }
-                case Err(error: e): { return Result::Err(error: this.handshakeFailure(e: give e)); }
+                case Err(error: e): { return Result::Err(error: this.handshakeFailure(e: give e, hint: hint)); }
             };
             Result<Ready, IoError> waited = watch.wait(interest: want, timeoutMs: deadline.remainingMs());
             Ready r = match (waited) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: NatsError::Io(error: e)); } };
@@ -63,9 +64,11 @@ type resource TlsTransport implements Transport, Sendable {
     }
 
     // What a failed handshake means, with what to do about it when the server asked for a certificate and got none.
-    unsafe fn NatsError handshakeFailure(TlsError e) {
+    unsafe fn NatsError handshakeFailure(TlsError e, const ref string hint) {
         string what = "the TLS handshake failed: ";
         if (this.engine.certificateRequested()) { what = "the TLS handshake failed (the server asked for a client certificate): "; }
+        bool other = match (e) { case Handshake(code: c, detail: d): true; case _: false; };
+        if (other && hint.length() > 0) { string all = what.concat(other: e.reason()).concat(other: hint); return NatsError::Tls(detail: give all, cause: give e); }
         return tlsFailure(what: what, e: give e);
     }
 

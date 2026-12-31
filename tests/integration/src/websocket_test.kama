@@ -1,0 +1,365 @@
+import { std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::concurrent::Channel, std::concurrent::Isolate, std::concurrent::Receiver, std::concurrent::Sender,
+         std::encoding::utf8::decodeLossy, std::io::Descriptor, std::io::IoError, std::memory::Owned, std::net::Shutdown, std::net::TcpListener, std::net::TcpStream, std::time::Instant, std::time::monotonicNow, std::time::sleep,
+         nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::EventKind, nats::Message, nats::NatsError, nats::Headers, nats::WebSocketHeaders, nats::TlsSettings,
+         check, same, ms, secs, Server, freePort, freePorts, configFor, connectWith, connectTo, subscribeTo, said, heard, awaitEvent, failureOf, certDir, eventually, echo };
+export { websocketTests };
+
+// What is WebSocket's own. That everything else goes over it as it does over TCP is seen by the other groups, with
+// tools/test-integration.sh --over.
+
+fn string outcome(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+fn string tlsBlock() {
+    string certs = certDir();
+    return "tls { cert_file: \"${certs}/server.crt\", key_file: \"${certs}/server.key\", timeout: 5 }\n";
+}
+fn TlsSettings trusting() { TlsSettings t = TlsSettings.required(); t.setTrustFile(path: certDir().concat(other: "/ca.crt")); return give t; }
+fn Config quick(const ref string url) {
+    Config c = configFor(url: url);
+    _ = c.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    return give c;
+}
+// The scheme and the port, and then this.
+fn string swapped(const ref string url, const ref string scheme) {
+    isize at = match (url.find(substring: "://")) { case Some(value: i): i; case None: 0; };
+    return scheme.concat(other: url.substring(start: at, end: url.length()));
+}
+
+fn int32 websocketTests() {
+    int32 failed = 0;
+    failed = failed + volume(kind: "ws");
+    failed = failed + volume(kind: "wss");
+    failed = failed + wrongPorts();
+    failed = failed + besideTls();
+    failed = failed + fromOneToTheOther();
+    failed = failed + cookies();
+    failed = failed + ofACluster();
+    failed = failed + throughAProxy();
+    return failed;
+}
+
+// ---- What goes through ----
+
+fn DynamicArray<uint8> pattern(isize n, int32 seed) {
+    DynamicArray<uint8> b = DynamicArray.empty();
+    uint32 x = cast<uint32>(seed) * 7919ui32 + 1ui32;
+    isize i = 0;
+    while (i < n) { x = (x * 1103ui32 + 12345ui32) % 65521ui32; b.add(item: cast<uint8>(x % 251ui32)); i = i + 1; }
+    return give b;
+}
+fn bool equal(ConstView<uint8> a, ConstView<uint8> b) {
+    if (a.length() != b.length()) { return false; }
+    isize i = 0;
+    while (i < a.length()) { if (a[i] != b[i]) { return false; } i = i + 1; }
+    return true;
+}
+
+// Frames of every size, and of many messages at once, to a server that takes only small ones: its limit is for a message, and not for
+// a frame. What it sends is cut by itself. And messages as large as they may be, each way.
+fn int32 volume(string kind) {
+    int32 failed = 0;
+    string over = " over ".concat(other: kind);
+    Server small = Server.startWeb(kind: copy kind, port: freePort(), more: "", config: "max_payload: 1024\n");
+    Connection conn = connectTo(url: small.url());
+    Client c = conn.client();
+    Subscription sub = subscribeTo(client: c, subject: "v");
+    int32 n = 0;
+    while (n < 20000) { DynamicArray<uint8> b = pattern(n: cast<isize>(n % 1025), seed: n); _ = c.publish(subject: "v", data: b.view()); n = n + 1; }
+    int32 came = 0;
+    int32 wrong = 0;
+    while (came < 20000) {
+        Optional<Message> one = match (sub.next(timeout: Optional::Some(value: secs(n: 5i64)))) { case Ok(value: o): give o; case Err(error: e): Optional::None; };
+        match (give one) {
+            case Some(value: m): { DynamicArray<uint8> b = pattern(n: cast<isize>(came % 1025), seed: came); if (!equal(a: m.data(), b: b.view())) { wrong = wrong + 1; } came = came + 1; }
+            case None: { break; }
+        };
+    }
+    failed = failed + check(ok: came == 20000 && wrong == 0, what: "20,000 messages, each as it was and in order".concat(other: over).concat(other: ": ${came}, ${wrong} wrong"));
+    conn.close();
+
+    Server large = Server.startWeb(kind: copy kind, port: freePort(), more: "", config: "max_payload: 8M\n");
+    Connection far = connectTo(url: large.url());
+    Client f = far.client();
+    Subscription work = subscribeTo(client: f, subject: "big");
+    Isolate worker = spawn echo(client: copy f, sub: give work);
+    n = 0;
+    while (n < 3) {
+        DynamicArray<uint8> b = pattern(n: 8000000, seed: n);
+        string got = match (f.request(subject: "big", data: b.view(), timeout: secs(n: 20i64))) { case Ok(value: m): equal(a: m.data(), b: b.view()) ? "the same" : "another"; case Err(error: e): e.message(); };
+        failed = failed + same(got: give got, want: "the same", what: "8 MB there and back".concat(other: over));
+        n = n + 1;
+    }
+    far.close();
+    return failed;
+}
+
+// ---- The wrong port ----
+
+fn int32 wrongPorts() {
+    int32 failed = 0;
+    Server ws = Server.startWeb(kind: "ws", port: freePort(), more: "", config: "");
+    Server wss = Server.startWeb(kind: "wss", port: freePort(), more: "", config: tlsBlock());
+    string none = "no WebSocket could be opened: ";
+    string got = failureOf(config: configFor(url: swapped(url: ws.natsUrl(), scheme: "ws")));
+    failed = failed + check(ok: got.endsWith(suffix: none.concat(other: "this is the server's port for NATS, not the one for WebSocket: connect with nats:// or tls://")), what: "ws:// to a port for NATS: ".concat(other: got));
+    got = failureOf(config: configFor(url: swapped(url: wss.url(), scheme: "ws")));
+    failed = failed + check(ok: got.endsWith(suffix: none.concat(other: "the request was answered with HTTP 400, and not with a WebSocket: a port that takes only TLS says so too, and is connected to with wss://")), what: "ws:// to a port that wants TLS: ".concat(other: got));
+    string hint = " (a port without TLS is connected to with ws://)";
+    got = failureOf(config: configFor(url: swapped(url: ws.url(), scheme: "wss")));
+    failed = failed + check(ok: got.endsWith(suffix: hint), what: "wss:// to a port without TLS: ".concat(other: got));
+    got = failureOf(config: configFor(url: swapped(url: ws.natsUrl(), scheme: "wss")));
+    failed = failed + check(ok: got.endsWith(suffix: hint), what: "wss:// to a port for NATS: ".concat(other: got));
+    // The other way round: such a server waits for a request, and says nothing.
+    Config waits = configFor(url: swapped(url: ws.url(), scheme: "nats"));
+    _ = waits.setConnectTimeout(timeout: ms(n: 300i64));
+    got = failureOf(config: waits);
+    failed = failed + check(ok: got.endsWith(suffix: ": timed out"), what: "nats:// to a port for WebSocket: ".concat(other: got));
+
+    // A certificate that is not trusted is said to be that, and no hint sends anybody to where there is no TLS.
+    Config stranger = match (Config.parse(url: wss.url())) { case Ok(value: x): give x; case Err(error: e): { return failed + 1; } };
+    got = failureOf(config: stranger);
+    failed = failed + check(ok: got.contains(substring: "certificate verify failed") && !got.contains(substring: "ws://"), what: "a certificate nobody trusts: ".concat(other: got));
+    // TLS that was asked for by the settings is TLS here too.
+    Config asked = configFor(url: ws.url());
+    asked.setTls(settings: trusting());
+    got = failureOf(config: asked);
+    failed = failed + check(ok: got.endsWith(suffix: hint), what: "ws:// with setTls, to a port without TLS: ".concat(other: got));
+    asked = configFor(url: swapped(url: wss.url(), scheme: "ws"));
+    asked.setTls(settings: trusting());
+    return failed + same(got: failureOf(config: asked), want: "connected", what: "ws:// with setTls, to a port with TLS");
+}
+
+// A server whose port for NATS wants TLS says so over WebSocket too, where it wants none.
+fn int32 besideTls() {
+    Server server = Server.startWeb(kind: "ws", port: freePort(), more: "", config: tlsBlock());
+    Connection conn = connectTo(url: server.url());
+    Client c = conn.client();
+    int32 failed = check(ok: outcome(r: c.flush(timeout: secs(n: 5i64))) == "ok" && c.server() == server.address(), what: "ws:// to a server whose port for NATS wants TLS");
+    conn.close();
+    return failed;
+}
+
+// ---- Moving ----
+
+// One connection, over TCP and over WebSocket and back, and its subscription with it.
+fn int32 fromOneToTheOther() {
+    int32 failed = 0;
+    foreach (string kind in "ws wss".split(separator: " ")) {
+        string more = "";
+        if (kind == "wss") { more = tlsBlock(); }
+        Server server = Server.startWeb(kind: copy kind, port: freePort(), more: "", config: give more);
+        Config config = quick(url: server.natsUrl());
+        if (kind == "wss") { config.setTls(settings: trusting()); }
+        Connection conn = connectWith(config: config, what: "from one to the other");
+        Client c = conn.client();
+        Subscription sub = subscribeTo(client: c, subject: "m");
+        int32 i = 0;
+        while (i < 6) {
+            string to = i % 2 == 0 ? server.url() : server.natsUrl();
+            failed = failed + same(got: outcome(r: c.setServers(urls: to)), want: "ok", what: "setServers ".concat(other: to));
+            _ = c.publishText(subject: "m", text: "before ${i}");
+            _ = c.reconnect();
+            _ = c.publishText(subject: "m", text: "after ${i}");
+            string ok = outcome(r: c.flush(timeout: secs(n: 5i64)));
+            string is = c.server();
+            failed = failed + check(ok: ok == "ok" && to.endsWith(suffix: "://".concat(other: is)), what: "from one to the other: ${ok}, ${is}");
+            failed = failed + same(got: heard(sub: sub, wait: secs(n: 5i64)), want: "before ${i}", what: "what was published before");
+            failed = failed + same(got: heard(sub: sub, wait: secs(n: 5i64)), want: "after ${i}", what: "what was published meanwhile");
+            i = i + 1;
+        }
+        conn.close();
+    }
+    return failed;
+}
+
+// ---- What a server makes of headers ----
+
+// It may take a login from a cookie, and look at who asks.
+fn int32 cookies() {
+    Server server = Server.startWeb(kind: "ws", port: freePort(), more: "token_cookie: \"login\", allowed_origins: [\"https://app.example.com\"]", config: "authorization { token: \"s3cr3t\" }\n");
+    Config none = configFor(url: server.url());
+    int32 failed = check(ok: failureOf(config: none).endsWith(suffix: ": the server says: Authorization Violation"), what: "without a login: ".concat(other: failureOf(config: none)));
+    Config set = configFor(url: server.url());
+    _ = set.setWebSocketHeader(name: "Cookie", value: "theme=dark; login=s3cr3t");
+    failed = failed + same(got: failureOf(config: set), want: "connected", what: "a login in a cookie");
+    _ = set.setWebSocketHeader(name: "cookie", value: "login=other");
+    string got = failureOf(config: set);
+    failed = failed + check(ok: got.endsWith(suffix: ": the server says: Authorization Violation"), what: "a wrong one: ".concat(other: got));
+    Config usual = configFor(url: server.url());
+    _ = usual.setToken(token: "s3cr3t");
+    _ = usual.setWebSocketHeader(name: "Origin", value: "https://app.example.com");
+    failed = failed + same(got: failureOf(config: usual), want: "connected", what: "an origin that is allowed");
+    _ = usual.setWebSocketHeader(name: "Origin", value: "https://elsewhere.example.com");
+    got = failureOf(config: usual);
+    return failed + check(ok: got.contains(substring: "answered with HTTP 403") && !got.contains(substring: "elsewhere"), what: "one that is not: ".concat(other: got));
+}
+
+// ---- A cluster ----
+
+fn string clusterConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
+    return "cluster { name: test, listen: \"127.0.0.1:${self}\", routes: [\"nats://127.0.0.1:${a}\", \"nats://127.0.0.1:${b}\", \"nats://127.0.0.1:${c}\"] }\nlame_duck_duration: \"30s\"\nlame_duck_grace_period: \"1s\"\n";
+}
+
+// Named one server for WebSocket a client learns of the others' ports for that, and not of those for NATS.
+fn int32 ofACluster() {
+    DynamicArray<uint16> ports = freePorts(count: 6);
+    uint16 ra = ports[0];
+    uint16 rb = ports[1];
+    uint16 rc = ports[2];
+    Server a = Server.startWeb(kind: "ws", port: ports[3], more: "", config: clusterConfig(self: ra, a: ra, b: rb, c: rc));
+    Server b = Server.startWeb(kind: "ws", port: ports[4], more: "", config: clusterConfig(self: rb, a: ra, b: rb, c: rc));
+    Server d = Server.startWeb(kind: "ws", port: ports[5], more: "", config: clusterConfig(self: rc, a: ra, b: rb, c: rc));
+    Connection conn = connectWith(config: quick(url: a.url()), what: "cluster");
+    Client c = conn.client();
+    Instant from = monotonicNow();
+    while (c.serverInfo().connectUrls().length() < 3 && from.elapsed().asMillis() < 10000i64) { sleep(d: ms(n: 50i64)); }
+    DynamicArray<string> told = c.serverInfo().connectUrls();
+    int32 failed = check(ok: told.length() == 3 && told.contains(item: a.address()) && told.contains(item: b.address()) && told.contains(item: d.address()), what: "a server tells of the ports for WebSocket");
+    // Somebody who is there over TCP, at the last one.
+    Connection far = connectWith(config: quick(url: d.natsUrl()), what: "over TCP");
+    Client f = far.client();
+    Subscription work = subscribeTo(client: f, subject: "cl.echo");
+    Isolate worker = spawn echo(client: copy f, sub: give work);
+    failed = failed + check(ok: eventually(client: c, subject: "cl.echo"), what: "a request from a WebSocket to TCP");
+    Events events = c.events();
+    a.kill();
+    string back = awaitEvent(events: events, kind: EventKind::Reconnected);
+    failed = failed + check(ok: back == "reconnected to ".concat(other: b.address()) || back == "reconnected to ".concat(other: d.address()), what: "another server is found: ${back}");
+    // To b, if it is not there: then that one leaves.
+    _ = c.setServers(urls: b.url());
+    _ = c.reconnect();
+    failed = failed + check(ok: outcome(r: c.flush(timeout: secs(n: 10i64))) == "ok" && c.server() == b.address(), what: "to the one that will leave");
+    b.lameDuck();
+    failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::LameDuck) != "-", what: "lame duck mode is an event");
+    b.kill();
+    back = awaitEvent(events: events, kind: EventKind::Reconnected);
+    failed = failed + same(got: copy back, want: "reconnected to ".concat(other: d.address()), what: "and the last is found");
+    failed = failed + check(ok: eventually(client: c, subject: "cl.echo"), what: "and requests go on");
+    conn.close();
+    far.close();
+    return failed;
+}
+
+// ---- A proxy ----
+
+// What a gateway does: it wants a path, and a token that it takes once, one that is newer than the last. It says what it was asked for.
+// Behind it is the server, or nobody.
+fn void copying(TcpStream from, TcpStream to) {
+    FixedArray<uint8> buf = FixedArray.make(size: 65536);
+    while (true) {
+        isize n = match (from.read(into: buf.viewMut())) { case Ok(value: x): x; case Err(error: e): 0; };
+        if (n <= 0) { break; }
+        if (!whole(to: to, bytes: buf.slice(from: 0, count: n))) { break; }
+    }
+    _ = from.shutdown(how: Shutdown::Both);
+    _ = to.shutdown(how: Shutdown::Both);
+}
+fn bool whole(ref TcpStream to, ConstView<uint8> bytes) {
+    isize at = 0;
+    while (at < bytes.length()) {
+        isize n = match (to.write(bytes: bytes.slice(from: at, count: bytes.length() - at))) { case Ok(value: x): x; case Err(error: e): 0; };
+        if (n <= 0) { return false; }
+        at = at + n;
+    }
+    return true;
+}
+unsafe fn TcpStream twin(ref TcpStream of) {
+    Descriptor d = match (of.duplicateDescriptor()) { case Ok(value: x): give x; case Err(error: e): { panic(msg: "a socket cannot be shared"); } };
+    return match (TcpStream.adopt(descriptor: give d)) { case Ok(value: s): give s; case Err(error: e): { panic(msg: "a socket cannot be shared"); } };
+}
+fn void gateway(TcpListener door, uint16 behind, Sender<string> told, Receiver<int64> stop) {
+    int32 last = 0;
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    while (true) {
+        bool on = match (stop.tryRecv()) { case Ok(value: x): false; case Err(error: e): true; };
+        if (!on) { return; }
+        door.setAcceptDeadline(at: Optional::Some(value: monotonicNow() + ms(n: 50i64)));
+        TcpStream c = match (door.accept()) { case Ok(value: s): give s; case Err(error: e): { continue; } };
+        FixedArray<uint8> buf = FixedArray.make(size: 8192);
+        string head = "";
+        while (!head.contains(substring: "\r\n\r\n")) {
+            isize n = match (c.read(into: buf.viewMut())) { case Ok(value: x): x; case Err(error: e): 0; };
+            if (n <= 0) { break; }
+            head = head.concat(other: decodeLossy(bytes: buf.slice(from: 0, count: n)));
+        }
+        int32 token = 0;
+        foreach (string line in head.split(separator: "\r\n")) { if (line.startsWith(prefix: "Authorization: Bearer t")) { token = cast<int32>(line[23] - 48ui8); } }
+        if (!head.startsWith(prefix: "GET /nats?region=1 HTTP/1.1\r\n")) { _ = told.send(item: "404"); _ = whole(to: c, bytes: "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".bytes()); continue; }
+        if (token <= last) { _ = told.send(item: "401 for ${token}"); _ = whole(to: c, bytes: "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".bytes()); continue; }
+        last = token;
+        TcpStream up = match (TcpStream.connect(host: "127.0.0.1", port: behind)) { case Ok(value: s): give s; case Err(error: e): { _ = told.send(item: "502 for ${token}"); _ = whole(to: c, bytes: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".bytes()); continue; } };
+        _ = whole(to: up, bytes: head.bytes());
+        TcpStream c2 = twin(of: c);
+        TcpStream up2 = twin(of: up);
+        Isolate there = spawn copying(from: give c, to: give up);
+        Isolate back = spawn copying(from: give up2, to: give c2);
+        running.add(item: give there);
+        running.add(item: give back);
+        _ = told.send(item: "in with ${token}");
+    }
+}
+// A token for each connect; the third is an old one.
+type resource Tokens implements WebSocketHeaders, Sendable {
+    int32 given;
+    public ctor make(int32 given) { this.given = given; }
+    public fn Result<Headers, NatsError> headers() {
+        this.given = this.given + 1;
+        int32 n = this.given;
+        if (n == 3) { n = 1; }
+        Headers h = Headers.empty();
+        _ = h.add(name: "Authorization", value: "Bearer t${n}");
+        return Result::Ok(value: give h);
+    }
+    public const fn Owned<WebSocketHeaders> fork() { Owned<WebSocketHeaders> t = new Tokens.make(given: this.given); return give t; }
+}
+fn string next(ref Receiver<string> from) { return match (from.recvTimeout(timeout: secs(n: 5i64))) { case Ok(value: s): give s; case Err(error: e): "-"; }; }
+
+fn int32 throughAProxy() {
+    Server server = Server.startWeb(kind: "ws", port: freePort(), more: "", config: "");
+    TcpListener door = match (TcpListener.bind(host: "127.0.0.1", port: 0ui16)) { case Ok(value: l): give l; case Err(error: e): { return check(ok: false, what: "a proxy cannot listen"); } };
+    uint16 at = match (door.localAddr()) { case Ok(value: a): a.port; case Err(error: e): 0ui16; };
+    string address = server.address();
+    uint16 behind = cast<uint16>(numberIn(text: address.substring(start: 10, end: address.length())));
+    Channel<string> ch = Channel.bounded(capacity: 64);
+    Receiver<string> told = ch.receiver();
+    Channel<int64> end = Channel.bounded(capacity: 1);
+    Sender<int64> stop = end.sender();
+    Isolate proxy = spawn gateway(door: give door, behind: behind, told: ch.sender(), stop: end.receiver());
+
+    int32 failed = 0;
+    Config lost = configFor(url: "ws://127.0.0.1:${at}/other?key=hush");
+    string got = failureOf(config: lost);
+    failed = failed + check(ok: got.endsWith(suffix: "answered with HTTP 404, and not with a WebSocket: the URL may need another path") && !got.contains(substring: "hush"), what: "a path the proxy does not have: ".concat(other: got));
+    failed = failed + same(got: next(from: told), want: "404", what: "which it was asked for");
+    Config bare = configFor(url: "ws://127.0.0.1:${at}/nats?region=1");
+    got = failureOf(config: bare);
+    failed = failed + check(ok: got.endsWith(suffix: "answered with HTTP 401, and not with a WebSocket: what stands before the server may want a header (Config.setWebSocketHeader)"), what: "without a token: ".concat(other: got));
+    failed = failed + same(got: next(from: told), want: "401 for 0", what: "which it had not");
+
+    // The server would name its own address, which here can be reached and elsewhere cannot.
+    Config config = quick(url: "ws://127.0.0.1:${at}/nats?region=1");
+    config.setDiscover(on: false);
+    Owned<WebSocketHeaders> source = new Tokens.make(given: 0);
+    config.setWebSocketHeaders(source: give source);
+    Connection conn = connectWith(config: config, what: "through a proxy");
+    Client c = conn.client();
+    Events events = c.events();
+    failed = failed + same(got: next(from: told), want: "in with 1", what: "the first token");
+    Subscription sub = subscribeTo(client: c, subject: "p");
+    _ = c.publishText(subject: "p", text: "one");
+    failed = failed + same(got: heard(sub: sub, wait: secs(n: 5i64)), want: "one", what: "a message through a proxy");
+    server.kill();
+    _ = awaitEvent(events: events, kind: EventKind::Disconnected);
+    failed = failed + same(got: next(from: told), want: "502 for 2", what: "a new token, though nobody is behind the proxy");
+    string why = awaitEvent(events: events, kind: EventKind::ConnectFailed);
+    failed = failed + check(ok: why.contains(substring: "answered with HTTP 502") && !why.contains(substring: "region") && !why.contains(substring: "t2"), what: "it is an event, and tells neither path nor token: ".concat(other: why));
+    failed = failed + same(got: next(from: told), want: "401 for 1", what: "a token from before is refused");
+    server.launch();
+    string back = awaitEvent(events: events, kind: EventKind::Reconnected);
+    failed = failed + same(got: copy back, want: "reconnected to 127.0.0.1:${at}", what: "and with a newer one it is there again");
+    _ = c.publishText(subject: "p", text: "two");
+    failed = failed + same(got: heard(sub: sub, wait: secs(n: 5i64)), want: "two", what: "with its subscription");
+    conn.close();
+    _ = stop.send(item: 1i64);
+    return failed;
+}
+fn int32 numberIn(const ref string text) { int32 n = 0; foreach (uint8 c in text) { n = n * 10 + cast<int32>(c - 48ui8); } return n; }

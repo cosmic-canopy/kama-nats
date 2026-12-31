@@ -18,6 +18,7 @@ kind of package; read how they did it, and do not depend on them.
 | `src/*.kama` | the public core: `Connection`, `Client`, `Subscription`, `Answers`, `Message`, `Config`, `NatsError` |
 | `src/wire/` (internal) | `core.kama` is the state everyone shares, behind one lock; `driver.kama`, the isolate that owns the socket; `opener.kama`, one connect; `reader.kama`, the protocol parser; `api.kama` and `pull.kama`, JetStream's requests; `renewals.kama`, whether the connection is still the one that was asked over |
 | `src/secure/` (internal) | TLS over any `Transport` |
+| `src/websocket/` (internal) | WebSocket over any `Transport`: `upgrade.kama`, the HTTP request that opens one and its answer; `frames.kama`, frames both ways; `transport.kama`, the two as a `Transport` |
 | `src/jetstream/`, `src/kv/`, `src/object/`, `src/service/`, `src/nkeys/` | public modules of their own. `src/jetstream/direct.kama` reads stored messages in pages, `atomic.kama` sends batches that are kept whole, `schedule.kama` has what a stream sends later, and `turn.kama` says how readers take turns; `src/kv/origin.kama` finds where a mirrored bucket is written; what KV and object stores share is in `src/wire/`: `feed.kama`, `naming.kama`, `upload.kama`. `board.kama` there is a service's state, and the isolate that answers `$SRV` |
 
 ## Rules of this code
@@ -32,7 +33,8 @@ kind of package; read how they did it, and do not depend on them.
   waiting and did not wake it.
 - **Whatever comes from the server is checked before it is used**: sizes before allocating, numbers with `try cast`.
 - **A subject, a header or a name is checked before it reaches the wire**: a line break in one would be a command.
-- **A login never appears in an error or an event.**
+- **A login never appears in an error or an event**, nor does a WebSocket's path, its query or a header's value.
+- **A `Transport`'s `write` never fails after a part of what it was given went out**: `Core.lose` would have it sent twice. It says how much it took, and fails at the next call.
 - An isolate that reads a subscription must end before its `Connection` is dropped, and one that reads an endpoint before its
   `Service` is. In a test or an example, call `close`, `drain` or `Service.stop` on every path, or it hangs.
 
@@ -52,8 +54,11 @@ tools/bench.sh --rust                    # and beside async-nats, about 70 s; CA
   last release's tag; `ci` has what is pinned. `main` red: something is to be changed here, or it is kama's and goes in KAMA_GAPS.md. Only
   `last release` red: a version is due. What it tested is in its annotation. Nothing here runs by the clock, and nothing is to: the
   owner does not want it.
-- The whole live matrix is 168 runs, and takes about 5 minutes with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
+- The whole live matrix is 176 runs, and takes about 5 minutes with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
+- `--over ws` and `--over wss` have all groups but `websocket`, `tls` and `tls-cluster` reach their servers over WebSocket (152 runs, in directories that end in
+  `-ws` and `-wss`); `tools/soak.sh` takes it too. So a test names a server by `url()`, `urlWith(login:)`, `address()` or `urlAt(port:)` of `support.kama`,
+  and never puts `nats://` before a port itself.
 - CI runs the README's programs and the examples on every server, and the two scripts take 2.15.4 unless told: after a change to either,
   run them with `--server 2.11.17` too. What needs a newer server asks first whether it can.
 - **A fix comes with a test that fails without it**: undo the fix in a copy, and see the test fail.

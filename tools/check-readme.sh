@@ -1,8 +1,8 @@
 #!/bin/sh
 # check-readme.sh — build every complete program in README.md (each ```kama block with a `fn uint8 main()`) against this
 # package, and run it against live servers (tools/with-server.sh --tls). Only addresses are changed: the test server's for
-# nats://127.0.0.1:4222, its TLS server's for tls://localhost:4223, and the test certificates' directory for /etc/nats/.
-# One that does not build, or exits other than 0, fails.
+# nats://127.0.0.1:4222 and ws://127.0.0.1:8080, its TLS server's for tls://localhost:4223, and the test certificates' directory for
+# /etc/nats/, where there is a token for a gateway too. One that does not build, or exits other than 0, fails.
 #
 #   tools/check-readme.sh [--server VERSION]
 #
@@ -17,6 +17,7 @@ if [ -z "${NATS_TLS_URL:-}" ]; then
 fi
 work=$ROOT/out/readme
 rm -rf "$work"; mkdir -p "$work"
+echo a-token >"$ROOT/out/test-certs/gateway-token"
 CERTS=$ROOT/out/test-certs perl -e '
     my ($readme, $dir) = @ARGV;
     open my $f, "<", $readme or die "$readme: $!\n";
@@ -26,6 +27,7 @@ CERTS=$ROOT/out/test-certs perl -e '
         next unless $code =~ /fn uint8 main\(\)/;
         $n++; mkdir "$dir/ex$n"; mkdir "$dir/ex$n/src";
         $code =~ s{nats://127\.0\.0\.1:4222}{$ENV{NATS_URL}}g;
+        $code =~ s{ws://127\.0\.0\.1:8080}{$ENV{NATS_WS_URL}}g;
         $code =~ s{tls://localhost:4223}{$ENV{NATS_TLS_URL}}g;
         $code =~ s{/etc/nats/}{$ENV{CERTS}/}g;
         open my $o, ">", "$dir/ex$n/src/main.kama" or die; print $o $code; close $o;

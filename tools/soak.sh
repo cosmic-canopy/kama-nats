@@ -2,7 +2,7 @@
 # soak.sh — the live test `soak` (tests/integration/src/soak_test.kama) for hours: a cluster of three and everything at once,
 # while one server after another is killed, frozen or told to leave. By hand only.
 #
-#   tools/soak.sh [--hours N | --minutes N] [--pause SECONDS] [--server VERSION]     8 hours, 300 s, 2.15.4
+#   tools/soak.sh [--hours N | --minutes N] [--pause SECONDS] [--server VERSION] [--over ws|wss]     8 hours, 300 s, 2.15.4
 #   tools/soak.sh --stop               end the one that runs, in good order, with its verdict
 #   tools/soak.sh --verdict DIR        say again what became of one
 #
@@ -57,13 +57,14 @@ verdict() {
 
 # The whole of it is read before it begins, so that this file may be changed while one runs.
 main() {
-minutes=480; pause=300; version=2.15.4
+minutes=480; pause=300; version=2.15.4; over=
 while [ $# -gt 0 ]; do
     case "$1" in
     --hours) minutes=$((${2:?} * 60)); shift 2 ;;
     --minutes) minutes=${2:?}; shift 2 ;;
     --pause) pause=${2:?}; shift 2 ;;
     --server) version=${2:?}; shift 2 ;;
+    --over) case "${2:-}" in ws|wss) over=$2 ;; *) echo "soak.sh: --over is ws or wss" >&2; exit 2 ;; esac; shift 2 ;;
     --stop) [ -f "$base/last/running" ] || { echo "soak.sh: none runs" >&2; exit 1; }; touch "$base/last/stop"; echo "soak.sh: it ends within 2 minutes, and its verdict is in $base/last/verdict"; exit 0 ;;
     --verdict) verdict "${2:?}" "$(cat "$2/code" 2>/dev/null || echo "no word")"; exit 0 ;;
     *) echo "soak.sh: unknown option $1" >&2; exit 2 ;;
@@ -76,9 +77,10 @@ mkdir -p "$dir"; rm -f "$base/last"; ln -s "$dir" "$base/last"
 "$KAMA" pkg install "$ROOT/tests/integration/kama.json" >/dev/null
 "$KAMA" build "$ROOT/tests/integration/kama.json" --release -o "$dir/soak" >"$dir/build.log" 2>&1 || { cat "$dir/build.log" >&2; exit 1; }
 server=$("$ROOT/tools/nats.sh" "$version")
+"$ROOT/tools/gen-test-certs.sh" >/dev/null
 
 # Go's own collector keeps each server near this; three of them and the program are to leave the machine usable.
-GOMEMLIMIT=512MiB NATSTEST_GROUP=soak NATSTEST_VERSION=$version NATSTEST_DIR=$dir NATSTEST_SERVER=$server NATSTEST_CERTDIR=$dir \
+GOMEMLIMIT=512MiB NATSTEST_GROUP=soak NATSTEST_VERSION=$version NATSTEST_DIR=$dir NATSTEST_SERVER=$server NATSTEST_CERTDIR=$ROOT/out/test-certs NATSTEST_OVER=$over \
     NATSTEST_SOAK_SECONDS=$((minutes * 60)) NATSTEST_SOAK_PAUSE=$pause NATSTEST_SOAK_EVERY=60 "$dir/soak" >"$dir/output" 2>&1 &
 program=$!
 echo "$program" >"$dir/running"
@@ -94,7 +96,7 @@ end() {
 }
 trap 'end "stopped by a signal"' INT TERM
 
-echo "soak.sh: $minutes min on nats-server $version, in $dir"
+echo "soak.sh: $minutes min on nats-server $version${over:+ over $over}, in $dir"
 began=$(date +%s)
 while kill -0 "$program" 2>/dev/null; do
     sleep 10

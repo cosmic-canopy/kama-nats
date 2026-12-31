@@ -1,7 +1,7 @@
 // The live tests: one program, run against each nats-server in the matrix by tools/test-integration.sh. It starts the
 // servers it needs itself, so a test can restart one, or run a cluster. NATSTEST_GROUP picks one group, so that the
 // script can run them side by side.
-import { core::println, setting, coreTests, reconnectTests, clusterTests, authTests, tlsTests, tlsClusterTests, streamTests, consumeTests, streamRestartTests, kvTests, mirrorTests, objectTests, streamClusterTests, serviceTests, batchTests, batchClusterTests, priorityTests, priorityClusterTests, scheduleTests, scheduleClusterTests, soakTests };
+import { core::println, setting, coreTests, reconnectTests, clusterTests, authTests, tlsTests, tlsClusterTests, streamTests, consumeTests, streamRestartTests, kvTests, mirrorTests, objectTests, streamClusterTests, serviceTests, batchTests, batchClusterTests, priorityTests, priorityClusterTests, scheduleTests, scheduleClusterTests, soakTests, websocketTests };
 
 fn uint8 main() {
     string group = setting(name: "NATSTEST_GROUP");
@@ -11,6 +11,7 @@ fn uint8 main() {
     else if (group == "reconnect") { failed = reconnectTests(); }
     else if (group == "cluster") { failed = clusterTests(); }
     else if (group == "auth") { failed = authTests(); }
+    else if (group == "websocket") { failed = websocketTests(); }
     else if (group == "tls") { failed = tlsTests(); }
     else if (group == "tls-cluster") { failed = tlsClusterTests(); }
     else if (group == "streams") { failed = streamTests(); }

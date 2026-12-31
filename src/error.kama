@@ -47,6 +47,8 @@ type enum NatsError implements Error, Sendable {
     Connect(ConnectError error),
     // TLS failed: its settings would not load, or the handshake or the session failed. `cause` is @kama/tls's account.
     Tls(string detail, TlsError cause),
+    // A WebSocket could not be opened, or the server closed one with a reason. Neither the URL's path nor a header is in it.
+    WebSocket(string detail),
     // The credentials could not be had: a .creds file that cannot be read, or a `Credentials` provider that failed.
     Credentials(string detail),
     // A payload, a header or an answer that does not read as what was asked for.
@@ -73,6 +75,7 @@ type enum NatsError implements Error, Sendable {
             case Server(error: e): e.message();
             case Connect(error: e): e.message();
             case Tls(detail: d, cause: c): copy d;
+            case WebSocket(detail: d): copy d;
             case Credentials(detail: d): copy d;
             case Value(detail: d): copy d;
             case Api(error: e): e.message();

@@ -44,7 +44,7 @@ fn int32 basics(const ref string url) {
     ServerInfo info = c.serverInfo();
     failed = failed + same(got: copy info.version(), want: setting(name: "NATSTEST_VERSION"), what: "INFO's version");
     failed = failed + check(ok: info.maxPayload() == 100000i64, what: "INFO's max_payload");
-    failed = failed + check(ok: "nats://".concat(other: c.server()) == url, what: "server() is where it connected");
+    failed = failed + check(ok: url.endsWith(suffix: "://".concat(other: c.server())), what: "server() is where it connected");
     Subscription sub = subscribeTo(client: c, subject: "a.b");
     failed = failed + same(got: heard(sub: sub, wait: ms(n: 50i64)), want: "-", what: "nothing published, nothing heard");
     _ = c.publishText(subject: "a.b", text: "one");
