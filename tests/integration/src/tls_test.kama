@@ -156,6 +156,15 @@ fn int32 tlsClusterTests() {
     failed = failed + check(ok: refused.endsWith(suffix: "TLS was asked for, and this server does not offer it"), what: "a server learnt over TLS is not used without: ${refused}");
     safe.launch();
     failed = failed + same(got: awaitEvent(events: events, kind: EventKind::Reconnected), want: "reconnected to ".concat(other: safe.address()), what: "the first is used again");
+    // Named again, as nats://, it is still not reached without TLS.
+    failed = failed + check(ok: match (c.setServers(urls: safe.url())) { case Ok(value: u): true; case Err(error: e): false; }, what: "the same server named again");
+    safe.kill();
+    safe.configure(config: "");
+    safe.launch();
+    refused = "";
+    from = monotonicNow();
+    while (!refused.endsWith(suffix: "TLS was asked for, and this server does not offer it") && from.elapsed().asMillis() < 5000i64) { refused = awaitEvent(events: events, kind: EventKind::ConnectFailed); }
+    failed = failed + check(ok: refused.contains(substring: safe.address()) && refused.endsWith(suffix: "TLS was asked for, and this server does not offer it"), what: "a server named again without TLS is not used without: ${refused}");
     conn.close();
     return failed;
 }

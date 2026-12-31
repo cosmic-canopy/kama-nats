@@ -1,4 +1,4 @@
-import { std::collections::ConstView, std::collections::DynamicArray, std::io::IoError, std::io::IoErrorKind, std::memory::Owned, std::net::Interest,
+import { std::collections::ConstView, std::collections::DynamicArray, std::io::IoError, std::io::IoErrorKind, std::memory::Owned, std::memory::swap, std::net::Interest,
          std::random::Rng, std::random::shuffle, std::time::Duration, tls::TlsConfig,
          nats::Config, nats::NatsError, nats::ServerUrl, nats::ServerInfo, nats::Transport, nats::SystemDialer, nats::Dialer, nats::Watch, nats::Ready,
          nats::Login, nats::ConnectError, nats::ConnectAttempt, nats::secure::prepareTls, nats::secure::TlsTransport,
@@ -47,11 +47,12 @@ type resource Link implements Sendable {
 type resource Pool implements Sendable {
     DynamicArray<ServerUrl> urls;
     DynamicArray<bool> told;        // whether a server told of it, rather than the configuration
+    DynamicArray<string> safe;      // addresses that are reached over TLS or not at all, though they are not among those now
     bool ordered;
     Rng rng;
 
     public unsafe ctor make(const ref Config config) {
-        this.urls = DynamicArray.empty(); this.told = DynamicArray.empty();
+        this.urls = DynamicArray.empty(); this.told = DynamicArray.empty(); this.safe = DynamicArray.empty();
         this.ordered = config.isOrdered();
         this.rng = Rng.fromEntropy();
         isize i = 0;
@@ -100,10 +101,44 @@ type resource Pool implements Sendable {
             };
         }
     }
-    const fn bool has(const ref string address) {
+    const fn bool has(const ref string address) { return this.find(address: address) >= 0; }
+    // Whether a connection to this one, over TLS or not, is one that may be used.
+    public const fn bool takes(const ref string address, bool secure) {
+        isize at = this.find(address: address);
+        return at >= 0 && (secure || !this.urls[at].tls());
+    }
+    // Where it is, or -1.
+    const fn isize find(const ref string address) {
         isize i = 0;
-        while (i < this.urls.length()) { if (this.urls[i].address() == address) { return true; } i = i + 1; }
-        return false;
+        while (i < this.urls.length()) { if (this.urls[i].address() == address) { return i; } i = i + 1; }
+        return -1;
+    }
+
+    // This one was reached over TLS: from here on it is reached in no other way.
+    public fn void secured(const ref string address) {
+        isize i = 0;
+        while (i < this.urls.length()) { if (this.urls[i].address() == address) { this.urls[i].demandTls(); } i = i + 1; }
+    }
+    // Go to these from here on, which are moved out of `urls`, and to none of the others. `present`, the server there was
+    // last, is the last of them to be tried. One that was ever to be reached over TLS stays so though it is named without now,
+    // or its login would go out in the clear.
+    public fn void replace(ref DynamicArray<ServerUrl> urls, const ref string present) {
+        DynamicArray<ServerUrl> fresh = DynamicArray.empty();
+        swap(a: fresh, b: urls);
+        isize i = 0;
+        while (i < this.urls.length()) {
+            string a = this.urls[i].address();
+            if (this.urls[i].tls() && !this.safe.contains(item: a)) { this.safe.add(item: copy a); }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < fresh.length()) { if (this.safe.contains(item: fresh[i].address())) { fresh[i].demandTls(); } i = i + 1; }
+        this.urls = give fresh;
+        if (!this.ordered) { shuffle(items: this.urls.viewMut(), rng: this.rng); }
+        isize at = this.find(address: present);
+        if (at >= 0) { ServerUrl last = this.urls.remove(index: at); this.urls.add(item: give last); }
+        this.told.clear();
+        while (this.told.length() < this.urls.length()) { this.told.add(item: false); }
     }
 }
 

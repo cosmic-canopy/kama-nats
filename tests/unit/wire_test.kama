@@ -1,6 +1,6 @@
 import { std::collections::ConstView, std::collections::DynamicArray, std::collections::FixedArray, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver, std::concurrent::Isolate,
          std::encoding::utf8::decodeLossy, std::io::IoError, std::net::TcpListener, std::net::TcpStream, std::net::SocketAddr, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
-         nats::NatsError, nats::Message, nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, check, same };
+         nats::NatsError, nats::Message, nats::Connection, nats::Client, nats::PendingReply, nats::Headers, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, check, same };
 export { wireTests };
 
 // A connection against a server played by an isolate, on this machine's loopback: what a real one does seldom, or never.
@@ -18,6 +18,8 @@ type resource Peer implements Sendable {
     // Whom it answers each of those with a message of 1,000 bytes, in the mode "answering".
     string reader = "";
     string kilobyte = "";
+    // Where the request to "q" is to be answered, in the mode "tardy".
+    string asked = "";
     ctor make(TcpListener listener, string mode, Optional<Receiver<int64>> gate, Sender<int64> done) { this.listener = give listener; this.mode = give mode; this.gate = give gate; this.done = give done; }
     friend startHeld[make];
     friend serve[run];
@@ -34,6 +36,7 @@ type resource Peer implements Sendable {
     unsafe fn void run() {
         TcpStream c = match (this.listener.accept()) { case Ok(value: s): give s; case Err(error: e): { return; } };
         string info = "INFO {\"server_id\":\"X\",\"version\":\"2.15.4\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n";
+        if (this.mode == "slowly") { sleep(d: ms(n: 500i64)); }
         _ = this.say(to: c, text: info);
         if (this.mode == "endless") { while (this.say(to: c, text: "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n")) { } return; }
         FixedArray<uint8> buf = FixedArray.make(size: 65536);
@@ -48,7 +51,12 @@ type resource Peer implements Sendable {
                 if (b != 10ui8) { if (line.length() < 64) { line.add(item: b); } continue; }
                 string words = decodeLossy(bytes: line.view()).trim();
                 line.clear();
-                if (words == "PING") { _ = this.say(to: c, text: this.pong()); this.wait(); }
+                if (words == "PING") {
+                    _ = this.say(to: c, text: this.pong());
+                    this.wait();
+                    if (this.asked.length() > 0) { sleep(d: ms(n: 100i64)); string to = copy this.asked; this.asked = ""; _ = this.say(to: c, text: "MSG ${to} 1 3\r\nyes\r\n"); }
+                }
+                if (this.mode == "tardy" && words.startsWith(prefix: "PUB q ")) { this.asked = words.substring(start: 6, end: words.length() - 2); }
                 if (words.startsWith(prefix: "PUB p ")) {
                     this.count = this.count + 1i64;
                     // As much for the subscription as it was sent, before it reads on.
@@ -100,6 +108,8 @@ fn int32 wireTests() {
     int32 failed = floods();
     failed = failed + closes();
     failed = failed + leaves();
+    failed = failed + moves();
+    failed = failed + movesLate();
     failed = failed + drains();
     failed = failed + odd();
     failed = failed + narrow();
@@ -207,6 +217,166 @@ fn int32 leaves() {
     int64 took = from.elapsed().asMillis();
     int64 came = told(from: total);
     failed = failed + check(ok: came == 1i64 && took >= 1900i64 && took < 4000i64, what: "closing gives a server that says nothing 2 seconds: ${took} ms, ${came} arrived");
+    return failed;
+}
+
+fn string eventIn(ref Events events) {
+    return match (events.next(timeout: Optional::Some(value: Duration.fromSecs(s: 10i64)))) { case Ok(value: o): match (give o) { case Some(value: e): e.message(); case None: "nothing"; }; case Err(error: e): e.message(); };
+}
+
+// One server is left for another, as a client asked, while messages come in: each has what was published while it was the
+// one, and what the first had sent is there to be read.
+fn int32 moves() {
+    int32 failed = 0;
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    DynamicArray<uint8> data = many(n: 1000);
+    int32 round = 0;
+    while (round < 4) {
+        Channel<int64> one = Channel.bounded(capacity: 1);
+        Channel<int64> two = Channel.bounded(capacity: 1);
+        Receiver<int64> first = one.receiver();
+        Receiver<int64> second = two.receiver();
+        string from = start(mode: "answering", done: one.sender(), running: running);
+        string to = start(mode: "", done: two.sender(), running: running);
+        Connection conn = connected(config: configOf(url: from));
+        Client c = conn.client();
+        Events events = c.events();
+        Subscription sub = match (c.subscribe(subject: "a")) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } };
+        failed = failed + check(ok: outcomeOf(r: c.setServers(urls: to.concat(other: ",http://x"))) != "ok", what: "a list with a server that is none is refused");
+        failed = failed + same(got: outcomeOf(r: c.setServers(urls: to)), want: "ok", what: "another server is named");
+        int32 i = 0;
+        while (i < 2000) { _ = c.publish(subject: "p", data: data.view()); i = i + 1; }
+        failed = failed + same(got: outcomeOf(r: c.reconnect()), want: "ok", what: "another connection is asked for");
+        while (i < 2500) { _ = c.publish(subject: "p", data: data.view()); i = i + 1; }
+        failed = failed + same(got: outcomeOf(r: c.flush(timeout: Duration.fromSecs(s: 10i64))), want: "ok", what: "a flush waits for it");
+        int64 held = sub.pending();
+        failed = failed + same(got: eventIn(events: events).concat(other: "; ").concat(other: eventIn(events: events)),
+                               want: "disconnected from ".concat(other: from.substring(start: 7, end: from.length())).concat(other: ": another connection was asked for; reconnected to ").concat(other: to.substring(start: 7, end: to.length())), what: "events say so");
+        conn.close();
+        int64 a = told(from: first);
+        int64 b = told(from: second);
+        failed = failed + check(ok: a == 2000i64 && b == 500i64 && held == 2000i64, what: "to another server while messages come in: ${a} of 2000 and ${b} of 500 arrived, ${held} of 2000 came");
+        round = round + 1;
+    }
+    return failed;
+}
+
+// What a server that is left may keep another waiting for, and for how long.
+fn int32 movesLate() {
+    int32 failed = 0;
+    DynamicArray<Isolate> running = DynamicArray.empty();
+    Channel<int64> ends = Channel.bounded(capacity: 16);
+
+    // A request that is answered after the last PONG. One that is not is waited for a quarter of a second.
+    string to = start(mode: "", done: ends.sender(), running: running);
+    Connection conn = connected(config: configOf(url: start(mode: "tardy", done: ends.sender(), running: running)));
+    Client c = conn.client();
+    PendingReply asked = match (c.startRequest(subject: "q", headers: Headers.empty(), data: "?".bytes())) { case Ok(value: p): give p; case Err(error: e): { panic(msg: e.message()); } };
+    _ = c.setServers(urls: to);
+    _ = c.reconnect();
+    string got = match (asked.wait(timeout: Duration.fromSecs(s: 5i64))) { case Ok(value: m): decodeLossy(bytes: m.data()); case Err(error: e): e.message(); };
+    failed = failed + check(ok: got == "yes" && outcomeOf(r: c.flush(timeout: Duration.fromSecs(s: 5i64))) == "ok", what: "a request on its way has its answer: ${got}");
+    PendingReply vain = match (c.startRequest(subject: "x", headers: Headers.empty(), data: "?".bytes())) { case Ok(value: p): give p; case Err(error: e): { panic(msg: e.message()); } };
+    string third = start(mode: "", done: ends.sender(), running: running);
+    _ = c.setServers(urls: third);
+    Instant from = monotonicNow();
+    _ = c.reconnect();
+    got = outcomeOf(r: c.flush(timeout: Duration.fromSecs(s: 5i64)));
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: got == "ok" && took >= 240i64 && took < 1500i64, what: "one that nobody answers holds it up for a quarter of a second: ${got} after ${took} ms");
+    conn.close();
+
+    // A server that says nothing: 2 seconds, and an event that says what is not known.
+    Channel<int64> one = Channel.bounded(capacity: 1);
+    Channel<int64> two = Channel.bounded(capacity: 1);
+    Receiver<int64> first = one.receiver();
+    Receiver<int64> second = two.receiver();
+    to = start(mode: "", done: two.sender(), running: running);
+    Connection silent = connected(config: configOf(url: start(mode: "mute", done: one.sender(), running: running)));
+    Client s = silent.client();
+    Events events = s.events();
+    _ = s.publishText(subject: "p", text: "1");
+    _ = s.setServers(urls: to);
+    from = monotonicNow();
+    _ = s.reconnect();
+    _ = s.publishText(subject: "p", text: "2");
+    got = outcomeOf(r: s.flush(timeout: Duration.fromSecs(s: 10i64)));
+    took = from.elapsed().asMillis();
+    string word = eventIn(events: events);
+    silent.close();
+    int64 a = told(from: first);
+    int64 b = told(from: second);
+    failed = failed + check(ok: got == "ok" && took >= 1900i64 && took < 5000i64 && a == 1i64 && b == 1i64 && word.endsWith(suffix: "did not say in time that it had everything"),
+                            what: "a server that says nothing is left after 2 seconds: ${got} after ${took} ms, ${a} and ${b} arrived; ${word}");
+
+    // One that no longer reads: what it could not be given goes to the other, all but what had begun to go to it.
+    Channel<int64> slows = Channel.bounded(capacity: 1);
+    Channel<int64> nexts = Channel.bounded(capacity: 1);
+    Receiver<int64> slowly = slows.receiver();
+    Receiver<int64> next = nexts.receiver();
+    Channel<int64> gate = Channel.bounded(capacity: 1);
+    Sender<int64> open = gate.sender();
+    to = start(mode: "", done: nexts.sender(), running: running);
+    Connection stuck = connected(config: configOf(url: startHeld(mode: "", gate: Optional::Some(value: gate.receiver()), done: slows.sender(), running: running)));
+    Client k = stuck.client();
+    DynamicArray<uint8> data = many(n: 1000);
+    int32 i = 0;
+    while (i < 5000) { _ = k.publish(subject: "p", data: data.view()); i = i + 1; }
+    _ = k.setServers(urls: to);
+    _ = k.reconnect();
+    while (i < 5100) { _ = k.publish(subject: "p", data: data.view()); i = i + 1; }
+    got = outcomeOf(r: k.flush(timeout: Duration.fromSecs(s: 10i64)));
+    _ = open.send(item: 1i64);
+    stuck.close();
+    a = told(from: slowly);
+    b = told(from: next);
+    failed = failed + check(ok: got == "ok" && b > 100i64 && (a + b == 5100i64 || a + b == 5099i64), what: "a server that no longer reads: ${got}, ${a} and ${b} of 5100");
+
+    // There is no other: then who finds no room is told, and does not wait as long as for a server that is there.
+    Config small = configOf(url: start(mode: "", done: ends.sender(), running: running));
+    _ = small.setPendingLimit(bytes: 1000i64, timeout: Duration.fromSecs(s: 8i64));
+    Connection lonely = connected(config: small);
+    Client l = lonely.client();
+    _ = l.reconnect();
+    from = monotonicNow();
+    i = 0;
+    got = "ok";
+    while (got == "ok" && i < 1000) { got = outcomeOf(r: l.publish(subject: "p", data: data.slice(from: 0, count: 500))); i = i + 1; }
+    took = from.elapsed().asMillis();
+    failed = failed + check(ok: got.contains(substring: "too much is waiting") && took < 4000i64, what: "no room, and no other server: ${got} after ${took} ms");
+    lonely.close();
+
+    // Closed while one is being left: it has what came since, for there will be no other.
+    Channel<int64> three = Channel.bounded(capacity: 1);
+    Receiver<int64> last = three.receiver();
+    Connection closing = connected(config: configOf(url: start(mode: "mute", done: three.sender(), running: running)));
+    Client d = closing.client();
+    _ = d.publishText(subject: "p", text: "1");
+    _ = d.reconnect();
+    sleep(d: ms(n: 100i64));
+    _ = d.publishText(subject: "p", text: "2");
+    from = monotonicNow();
+    closing.close();
+    took = from.elapsed().asMillis();
+    a = told(from: last);
+    failed = failed + check(ok: a == 2i64 && took >= 1900i64 && took < 4000i64, what: "closing meanwhile: ${a} of 2 arrived, after ${took} ms");
+
+    // A server that is no longer wanted once it answers.
+    string slow = start(mode: "slowly", done: ends.sender(), running: running);
+    to = start(mode: "", done: ends.sender(), running: running);
+    Connection fickle = connected(config: configOf(url: start(mode: "", done: ends.sender(), running: running)));
+    Client f = fickle.client();
+    _ = f.setServers(urls: slow);
+    _ = f.reconnect();
+    sleep(d: ms(n: 200i64));
+    _ = f.setServers(urls: to);
+    got = outcomeOf(r: f.flush(timeout: Duration.fromSecs(s: 10i64)));
+    string there = f.server();
+    int64 times = f.stats().reconnects;
+    failed = failed + check(ok: got == "ok" && "nats://".concat(other: there) == to && times == 1i64, what: "servers named while another is being connected to: ${got}, ${there} after ${times}");
+    fickle.close();
+    // The one that nobody came to waits, and so would the end of this test.
+    if ("nats://".concat(other: there) != to) { Connection late = connected(config: configOf(url: to)); late.close(); }
     return failed;
 }
 

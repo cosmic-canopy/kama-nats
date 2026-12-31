@@ -93,6 +93,7 @@ fn void trickle(Client client, int32 count) {
 }
 fn int32 streamRestartTests() {
     int32 failed = cut();
+    failed = failed + renewed();
     return failed + restarted();
 }
 
@@ -811,6 +812,76 @@ fn int32 smallRequests() {
 
 // The connection is lost and the server is not: what it sent to the old one after that is gone, and it does not know.
 // Frozen, it is given messages by another connection, and only when it goes on does it find that this one has left.
+// Publishes in lots of 100, and says how many were not acknowledged.
+fn void publishLots(JetStream js, int32 lots, Sender<int32> done) {
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    int32 lost = 0;
+    int32 lot = 0;
+    while (lot < lots) {
+        DynamicArray<PendingAck> waiting = DynamicArray.empty();
+        int32 i = 0;
+        while (i < 100) {
+            match (js.startPublish(subject: "rn.x", headers: none, options: plain, data: "0123456789".bytes())) { case Ok(value: p): { waiting.add(item: give p); } case Err(error: e): { lost = lost + 1; } };
+            i = i + 1;
+        }
+        isize k = 0;
+        while (k < waiting.length()) { if (match (waiting[k].wait(timeout: secs(n: 5i64))) { case Ok(value: a): false; case Err(error: e): true; }) { lost = lost + 1; } k = k + 1; }
+        lot = lot + 1;
+    }
+    _ = done.send(item: lost);
+}
+// Another connection, asked for again and again under those who publish to a stream and read it: every publish has its
+// acknowledgement, though the server had it when it was left, and every message comes without waiting for the ack wait.
+fn int32 renewed() {
+    Server server = Server.start(config: JS_CONFIG);
+    Connection conn = connectTo(url: server.url());
+    Client c = conn.client();
+    JetStream js = JetStream.of(client: copy c);
+    StreamConfig disk = streamOf(name: "RN", subject: "rn.>");
+    disk.setStorage(storage: Storage::File);
+    _ = must(r: js.createStream(config: disk), what: "rn");
+    ConsumerConfig config = ConsumerConfig.durable(name: "c");
+    config.setMaxAckPending(count: 100000);
+    _ = must(r: js.createConsumer(stream: "RN", config: config), what: "rn c");
+    Messages all = must(r: js.consumer(stream: "RN", name: "c").messages(), what: "rn messages");
+    Channel<int32> ends = Channel.bounded(capacity: 1);
+    Receiver<int32> end = ends.receiver();
+    DynamicArray<uint8> seen = DynamicArray.empty();
+    while (seen.length() < 20000) { seen.add(item: 0ui8); }
+    int32 left = 20000;
+    int32 again = 0;
+    int32 lost = -1;
+    int64 took = 0i64;
+    scope {
+        spawn publishLots(js: copy js, lots: 200, done: ends.sender());
+        spawn askOften(client: copy c, times: 15);
+        Instant from = monotonicNow();
+        while (left > 0 && from.elapsed().asSecs() < 20i64) {
+            Optional<Delivery> got = must(r: all.next(timeout: Optional::Some(value: secs(n: 1i64))), what: "rn next");
+            match (give got) {
+                case Some(value: d): {
+                    _ = d.ack();
+                    isize k = cast<isize>(d.sequence() - 1ui64);
+                    if (k < 20000 && seen[k] == 0ui8) { left = left - 1; seen[k] = 1ui8; } else { again = again + 1; }
+                }
+                case None: { }
+            };
+        }
+        took = from.elapsed().asMillis();
+        lost = match (end.recvTimeout(timeout: secs(n: 20i64))) { case Ok(value: n): n; case Err(error: e): -1; };
+    }
+    int64 times = c.stats().reconnects;
+    int32 failed = check(ok: lost == 0 && times == 15i64, what: "publishes on their way are acknowledged: ${lost} of 20000 were not, over ${times} connections");
+    failed = failed + check(ok: left == 0 && took < 15000i64, what: "a reader has every message, and soon: ${left} missing, ${again} twice, after ${took} ms");
+    conn.close();
+    return failed;
+}
+fn void askOften(Client client, int32 times) {
+    int32 i = 0;
+    while (i < times) { sleep(d: ms(n: 40i64)); _ = client.reconnect(); _ = client.flush(timeout: secs(n: 10i64)); i = i + 1; }
+}
+
 fn int32 cut() {
     int32 failed = 0;
     Server server = Server.start(config: JS_CONFIG);

@@ -15,6 +15,13 @@ export { Driver, drive };
 comptime int32 READS = 8;
 // How long a closing connection has to have the server's word that everything arrived.
 comptime int64 LAST_WORDS_MS = 2000i64;
+// The same for a server that is left because a client asked for another connection. Nobody waits for that, so a slow link has
+// more time: as long as anything moves, up to the second of the two.
+comptime int64 STILL_MS = 2000i64;
+comptime int64 PARTING_MS = 10000i64;
+// How long after its word it may be silent while it still owes answers to requests. JetStream's acknowledgements come after
+// the PONG: 17 ms was the longest silence among 60,000 of them. All this time no subscription receives anything.
+comptime int64 ANSWERS_MS = 250i64;
 
 type resource Driver implements Sendable {
     Locked<Core> core;
@@ -27,8 +34,11 @@ type resource Driver implements Sendable {
     DynamicArray<ServerUrl> current;  // the server of that link
     DynamicArray<uint8> writing;
     isize written = 0;
+    int64 moved = 0i64;               // bytes read and written, ever
+    string farewell = "";             // why the server was left, when it was not lost
 
     public unsafe ctor make(Locked<Core> core, Halt halt, Watch watch, Config config) {
+        borrow core.lock().value() as c { c.setRenews(on: config.reconnect()); }
         this.core = give core; this.halt = give halt; this.watch = give watch;
         this.pool = Pool.make(config: config);
         this.opener = Opener.make(config: give config);
@@ -61,7 +71,7 @@ type resource Driver implements Sendable {
 
     unsafe fn void adopt(Link link, ServerUrl url) {
         // The servers it names are to be reached as safely as it was, whatever they offer.
-        if (link.isSecure()) { url.demandTls(); }
+        if (link.isSecure()) { url.demandTls(); this.pool.secured(address: url.address()); }
         if (this.opener.settings().discovers()) { ServerInfo info = link.server(); this.pool.learn(info: info, by: url); }
         this.link.clear(); this.link.add(item: give link);
         this.current.clear(); this.current.add(item: give url);
@@ -84,6 +94,7 @@ type resource Driver implements Sendable {
             this.link.clear();
             if (this.halt.raised()) { why = "closed by the application"; break; }
             why = lost.message();
+            if (this.farewell.length() > 0) { why = copy this.farewell; this.farewell = ""; }
             borrow this.core.lock().value() as c { c.lose(taken: this.writing.view(), written: this.written, why: why, error: lost.serverError()); }
             this.writing.clear();
             this.written = 0;
@@ -101,6 +112,12 @@ type resource Driver implements Sendable {
         int32 most = this.opener.settings().maxPingsOut();
         Deadline ping = Deadline.after(span: every);
         Deadline last = Deadline.none();
+        // While the server is being left for another: until when something must move, until when in all, and the next answer.
+        Deadline still = Deadline.none();
+        Deadline parting = Deadline.none();
+        Deadline answers = Deadline.none();
+        int64 seen = 0i64;
+        int64 owed = 0i64;
         // What came right behind the server's greeting is here already: often a second INFO, with this client's own limits.
         Optional<NatsError> early = this.parse(batch: batch);
         match (give early) { case Some(value: e): { return give e; } case None: { } };
@@ -108,7 +125,9 @@ type resource Driver implements Sendable {
             // What to write: the rest of the last batch, or everything left since. Nothing is published after a stop, so what
             // is said then is the last.
             bool stopping = false;
+            bool leaving = false;
             bool left = false;
+            int64 owes = 0i64;
             bool said = last.isBounded();
             if (this.written == this.writing.length()) {
                 this.writing.clear();
@@ -117,7 +136,7 @@ type resource Driver implements Sendable {
                     stopping = c.isStopping();
                     if (stopping && !said) { c.leave(); }
                     c.takeOut(into: this.writing);
-                    left = c.hasLeft();
+                    leaving = c.isLeaving(); left = c.hasLeft(); owes = c.owes();
                 }
             } else {
                 int64 rest = cast<int64>(this.writing.length() - this.written);
@@ -125,10 +144,27 @@ type resource Driver implements Sendable {
                     stopping = c.isStopping();
                     if (stopping && !said) { c.leave(); }
                     c.setWriting(left: rest);
+                    leaving = c.isLeaving();
                 }
             }
-            if (left || last.hasPassed()) { return NatsError::Closed; }
-            if (stopping && !said) { last = Deadline.after(span: Duration.fromMillis(ms: LAST_WORDS_MS)); }
+            if (stopping) {
+                if (left || last.hasPassed()) { return NatsError::Closed; }
+                if (!said) {
+                    last = Deadline.after(span: Duration.fromMillis(ms: LAST_WORDS_MS));
+                    still = Deadline.none(); parting = Deadline.none(); answers = Deadline.none();
+                }
+            } else if (leaving) {
+                if (!parting.isBounded()) { parting = Deadline.after(span: Duration.fromMillis(ms: PARTING_MS)); }
+                if (left) {
+                    if (!answers.isBounded() || owes != owed) { owed = owes; answers = Deadline.after(span: Duration.fromMillis(ms: ANSWERS_MS)); }
+                    if (owes == 0i64 || answers.hasPassed() || parting.hasPassed()) { this.farewell = "another connection was asked for"; return NatsError::Closed; }
+                }
+                if (!still.isBounded() || this.moved != seen) { seen = this.moved; still = Deadline.after(span: Duration.fromMillis(ms: STILL_MS)); }
+                if (still.hasPassed() || parting.hasPassed()) {
+                    this.farewell = "another connection was asked for, and this server did not say in time that it had everything";
+                    return NatsError::Closed;
+                }
+            }
 
             Result<bool, IoError> wrote = this.push();
             bool clear = match (wrote) { case Ok(value: b): b; case Err(error: e): { return this.lossOf(error: e, batch: batch); } };
@@ -143,7 +179,7 @@ type resource Driver implements Sendable {
 
             Interest want = Interest::Read;
             if (!clear) { want = Interest::ReadWrite; }
-            int32 ms = ping.earlier(than: last).remainingMs();
+            int32 ms = ping.earlier(than: last).earlier(than: still).earlier(than: parting).earlier(than: answers).remainingMs();
             bool buffered = this.link[0].hasBufferedInput();
             if (buffered || more) { ms = 0; }
             Result<Ready, IoError> waited = this.watch.wait(interest: want, timeoutMs: ms);
@@ -167,7 +203,7 @@ type resource Driver implements Sendable {
         while (this.written < this.writing.length()) {
             Result<isize, IoError> w = this.link[0].write(bytes: this.writing.slice(from: this.written, count: this.writing.length() - this.written));
             match (w) {
-                case Ok(value: n): { if (n == 0) { return Result::Ok(value: false); } this.written = this.written + n; }
+                case Ok(value: n): { if (n == 0) { return Result::Ok(value: false); } this.written = this.written + n; this.moved = this.moved + cast<int64>(n); }
                 case Err(error: e): {
                     match (e.kind()) { case WouldBlock: { return Result::Ok(value: false); } case Interrupted: { } case _: { return Result::Err(error: e); } };
                 }
@@ -190,7 +226,7 @@ type resource Driver implements Sendable {
             bool dry = false;
             Optional<NatsError> end = Optional::None;
             match (got) {
-                case Ok(value: n): { if (n == 0) { end = Optional::Some(value: NatsError::Io(error: IoError.make(kind: IoErrorKind::UnexpectedEof))); } }
+                case Ok(value: n): { this.moved = this.moved + cast<int64>(n); if (n == 0) { end = Optional::Some(value: NatsError::Io(error: IoError.make(kind: IoErrorKind::UnexpectedEof))); } }
                 case Err(error: e): {
                     match (e.kind()) { case WouldBlock: { dry = true; } case Interrupted: { } case _: { end = Optional::Some(value: this.link[0].failure(error: e)); } };
                 }
@@ -255,6 +291,18 @@ type resource Driver implements Sendable {
 
     // ---- While there is none ----
 
+    // Go to the servers a client has named meanwhile, if any.
+    unsafe fn bool takeServers() {
+        DynamicArray<ServerUrl> named = DynamicArray.empty();
+        bool any = false;
+        borrow this.core.lock().value() as c { any = c.takeServers(into: named); }
+        if (!any) { return false; }
+        string present = "";
+        if (this.current.length() > 0) { present = this.current[0].address(); }
+        this.pool.replace(urls: named, present: present);
+        return true;
+    }
+
     // Try every server, round after round. None once there is one; else why it stopped trying.
     unsafe fn Optional<string> reconnect() {
         Duration wait = this.opener.settings().reconnectWaitFrom();
@@ -262,34 +310,59 @@ type resource Driver implements Sendable {
         int64 round = 0i64;
         while (true) {
             isize i = 0;
+            // Named while a round is under way they are all tried in it: once, or whoever names some at each failure would have
+            // it go on without a pause.
+            bool begun = false;
+            this.takeServers();
             isize n = this.pool.length();
             while (i < n) {
+                if (this.takeServers()) {
+                    n = this.pool.length();
+                    if (!begun) { begun = true; i = 0; }
+                    if (i >= n) { break; }
+                }
                 ServerUrl url = this.pool.next();
                 string place = url.address();
                 Result<Link, NatsError> opened = this.opener.openOne(url: url, watch: this.watch, halt: this.halt);
                 if (this.halt.raised()) { return Optional::Some(value: "closed by the application"); }
                 match (give opened) {
                     case Ok(value: l): {
-                        ServerInfo info = l.server();
-                        this.adopt(link: give l, url: give url);
-                        borrow this.core.lock().value() as c { c.open(info: give info, place: place); }
-                        return Optional::None;
+                        // It is asked under one lock whether this server is still among those to go to, and said that it is there.
+                        bool up = false;
+                        bool wanted = true;
+                        while (wanted && !up) {
+                            DynamicArray<ServerUrl> named = DynamicArray.empty();
+                            borrow this.core.lock().value() as c { if (!c.takeServers(into: named)) { c.open(info: l.server(), place: place); up = true; } }
+                            if (!up) { this.pool.replace(urls: named, present: place); wanted = this.pool.takes(address: place, secure: l.isSecure()); }
+                        }
+                        if (up) { this.adopt(link: give l, url: give url); return Optional::None; }
+                        this.watch.detach();
+                        l.shutdown();
+                        n = this.pool.length();
+                        if (!begun) { begun = true; i = -1; }
                     }
                     case Err(error: e): {
                         string why = e.message();
-                        borrow this.core.lock().value() as c { c.tell(kind: EventKind::ConnectFailed, detail: give why, server: give place, error: e.serverError()); }
+                        borrow this.core.lock().value() as c { c.tell(kind: EventKind::ConnectFailed, detail: give why, server: copy place, error: e.serverError()); }
                     }
                 };
                 i = i + 1;
             }
             round = round + 1i64;
+            borrow this.core.lock().value() as c { c.foundNone(); }
             if (limit > 0i64 && round >= limit) { return Optional::Some(value: "no server could be reached in ${round} rounds"); }
             // Between half the wait and all of it.
             int64 half = wait.asMicros() / 2i64;
             int64 jitter = cast<int64>(this.rng.next() % cast<uint64>(half + 1i64));
             Deadline until = Deadline.after(span: Duration.fromMicros(us: half + jitter));
-            while (!until.hasPassed()) {
-                Result<Ready, IoError> r = this.watch.wait(interest: Interest::Read, timeoutMs: until.remainingMs());
+            // Who asks for a connection meanwhile has it sooner, but not without any pause.
+            Deadline soonest = Deadline.after(span: this.opener.settings().reconnectWaitFrom());
+            bool hurried = false;
+            while (!until.hasPassed() && !(hurried && soonest.hasPassed())) {
+                if (!hurried) { borrow this.core.lock().value() as c { hurried = c.takeHurry(); } }
+                Deadline next = until;
+                if (hurried) { next = until.earlier(than: soonest); }
+                Result<Ready, IoError> r = this.watch.wait(interest: Interest::Read, timeoutMs: next.remainingMs());
                 if (this.halt.raised()) { return Optional::Some(value: "closed by the application"); }
             }
             Duration longest = this.opener.settings().reconnectWaitTo();

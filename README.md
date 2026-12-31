@@ -151,6 +151,44 @@ made again.
 answer at any time. [examples/resilient](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/resilient/src/main.kama) sets up a service that starts before its server
 does and logs every event.
 
+## Moving to another server
+
+`client.reconnect()` leaves the server and connects again: to have a renewed login used, to spread clients over a cluster that has
+grown, or to move to another cluster, whose servers `client.setServers(urls:)` names.
+
+```kama
+import { core::println, std::time::Duration, nats::Connection, nats::Client, nats::NatsError };
+
+fn Result<Unit, NatsError> move(ref Client client, const ref string servers) {
+    // From the next connect on: these, those that their cluster tells of, and none of the ones before.
+    Result<Unit, NatsError> named = client.setServers(urls: servers);
+    match (give named) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    Result<Unit, NatsError> asked = client.reconnect();
+    match (give asked) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    // It has begun; a flush waits until the next server is there.
+    return client.flush(timeout: Duration.fromSecs(s: 10i64));
+}
+
+fn uint8 main() {
+    Result<Connection, NatsError> made = Connection.open(url: "nats://127.0.0.1:4222");
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { println(s: e.message()); return 1; } };
+    Client client = conn.client();
+    Result<Unit, NatsError> done = move(client: client, servers: "nats://127.0.0.1:4222");
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}
+```
+
+- **Nothing published is lost.** The server says that it has everything before it is left, and what is published from then on goes
+  to the next one. Should it say nothing for 2 seconds, it is left all the same, and the event `Disconnected` says so.
+- **A queue group loses no message**: what had come is there to be read, and the rest goes to the group's others. A subscription
+  that is in none misses what is published while there is no connection, as after any loss.
+- **Requests go on waiting.** The server that is left has a quarter of a second after its last word, and more while answers come, so
+  that JetStream's acknowledgements are not lost.
+- **Another server is tried first**, and the present one last. While there is no connection, `reconnect()` has the next attempt come
+  sooner.
+- **Do not call it at every `LameDuck`.** A server that is about to stop sends its clients away a few at a time, over minutes; so all
+  of them would come to the others at once.
+
 ## Logging in, and TLS
 
 ```kama
@@ -190,7 +228,7 @@ fn uint8 main() {
 | something that changes | your own `Credentials`, with `setCredentials(provider:)`: it is asked at every connect |
 | client certificate | `TlsSettings.setIdentityFiles` or `setIdentityPem` |
 
-`tls://` refuses a server without TLS. `nats://` turns to TLS when the server requires it. The server's certificate and
+`tls://` refuses a server without TLS. `nats://` turns to TLS when the server requires it, and is then not used without it again. The server's certificate and
 its name are verified unless `setVerify` says otherwise, and `setFirst(on: true)` is for servers with `handshake_first`.
 `nats::nkeys::KeyPair` makes and uses keys.
 

@@ -1,7 +1,7 @@
 import { std::collections::ConstView, std::collections::DynamicArray, std::concurrent::Locked, std::concurrent::Waker, std::concurrent::Channel,
          std::concurrent::Receiver, std::concurrent::RecvError, std::time::Duration,
          nats::NatsError, nats::Message, nats::Headers, nats::encodeHeaders, nats::checkSubject, nats::checkPattern, nats::checkQueue,
-         nats::ServerInfo, nats::Event, nats::Status, nats::Stats, nats::Subscription, nats::Events, nats::Answers, nats::ManyOptions,
+         nats::ServerInfo, nats::ServerUrl, nats::parseServers, nats::Event, nats::Status, nats::Stats, nats::Subscription, nats::Events, nats::Answers, nats::ManyOptions,
          nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Deadline, nats::wire::Renewals };
 export { Client, PendingReply };
 
@@ -216,6 +216,33 @@ type resource Client implements Sendable, Copyable<This>(bare: give) {
     public unsafe fn void drain() {
         borrow this.core.lock().value() as c { c.drain(); }
         this.waker.wake();
+    }
+
+    // Leave this server and connect again: for a login that was renewed, or to move to another server, which is tried first when
+    // there is one. It returns at once; a `flush` after it waits until there is a server again. `Usage` when reconnecting is off.
+    //
+    // Nothing that was published is lost: this server says that it has everything from before, and what is published from now on
+    // goes to the next one. Requests that wait go on waiting. A subscription that is not in a queue group misses what is
+    // published while there is no connection. An event says that it was asked for (`Disconnected`), and whether the server
+    // did not say in time that it had everything; another says that it is done (`Reconnected`).
+    //
+    // While there is no connection this only has the next attempt come sooner.
+    public unsafe fn Result<Unit, NatsError> reconnect() {
+        Result<Unit, NatsError> asked = Result::Ok(value: Unit::Unit);
+        borrow this.core.lock().value() as c { asked = c.renew(); }
+        this.waker.wake();
+        return give asked;
+    }
+    // Go to these servers from the next connect on, and those that their cluster tells of, but to none that were known before;
+    // written as for `Config.parse`. When one of them is wrong nothing is changed. The connection there is stays; `reconnect` after this goes to one of them now.
+    //
+    // A server that was reached over TLS once is not reached without by this connection, though it is named with nats:// here.
+    public unsafe fn Result<Unit, NatsError> setServers(const ref string urls) {
+        Result<DynamicArray<ServerUrl>, NatsError> read = parseServers(text: urls);
+        DynamicArray<ServerUrl> servers = match (give read) { case Ok(value: s): give s; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<Unit, NatsError> taken = Result::Ok(value: Unit::Unit);
+        borrow this.core.lock().value() as c { taken = c.setServers(servers: give servers); }
+        return give taken;
     }
 
     // What happens to the connection from now on: lost, made again, refused something.

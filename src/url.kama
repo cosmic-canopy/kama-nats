@@ -115,6 +115,8 @@ type resource ServerUrl implements Sendable, Copyable<This>(bare: give) {
     // Take no connection without TLS from here on.
     fn void demandTls() { this.secure = true; }
     friend nats::wire::Driver::adopt[demandTls];
+    friend nats::wire::Pool::secured[demandTls];
+    friend nats::wire::Pool::replace[demandTls];
 
     public const fn const ref string host() { return this.hostText; }
     public const fn uint16 port() { return this.portNumber; }

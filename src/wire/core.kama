@@ -1,7 +1,7 @@
 import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Deque, std::collections::Map, std::concurrent::Sender,
          std::memory::swap, std::random::Rng, std::concurrent::Waker,
          nats::NatsError, nats::ServerError, nats::ServerErrorKind, nats::Message, nats::ServerInfo, nats::Event, nats::EventKind, nats::Status,
-         nats::Stats, nats::Nuid, nats::newInbox, nats::wire::Frame };
+         nats::Stats, nats::Nuid, nats::ServerUrl, nats::newInbox, nats::wire::Frame };
 export { Core, Bell, Answer, Flushed, Put, Taken, keepPublishes };
 
 // nats::wire — what a connection's isolates share, behind one lock. Internal.
@@ -12,7 +12,8 @@ export { Core, Bell, Answer, Flushed, Put, Taken, keepPublishes };
 // messages, never for the network, and one publisher's wake carries every publisher's frames.
 //
 // While there is no server (`phase` is not Open) only publishes go into `out`: the subscriptions are in `subs`, and the
-// driver writes a SUB for each when it connects.
+// driver writes a SUB for each when it connects. So it is too while a server is being left (`Leaving`): what it is still to
+// be told is in `words` then, and `out` is for the next one.
 
 // A token in a subscription's or a waiter's channel: look again.
 type enum Bell implements Sendable { Ring }
@@ -29,7 +30,7 @@ type enum Put implements Sendable { Quiet, Wake, Full }
 // What a subscription's `take` found beside messages.
 type enum Taken implements Sendable { Open, Over }
 
-type enum Phase implements Sendable { Connecting, Open, Closed }
+type enum Phase implements Sendable { Connecting, Open, Leaving, Closed }
 
 // What a PONG answers, in the order the PINGs were sent.
 type enum Ping implements Sendable {
@@ -130,8 +131,12 @@ type enum Pushed implements Sendable { Kept, BeganDropping, Dropped }
 type resource Waiter implements Sendable {
     string subject;
     Sender<Answer> done;
+    // How many requests were published until this one was; 0 until it is.
+    int64 number = 0i64;
     public ctor make(string subject, Sender<Answer> done) { this.subject = give subject; this.done = give done; }
     public const fn const ref string on() { return this.subject; }
+    public const fn int64 place() { return this.number; }
+    public fn void sent(int64 number) { this.number = number; }
     public fn void answer(Answer a) { _ = this.done.trySend(item: give a); }
 }
 
@@ -140,7 +145,16 @@ type resource Core implements Sendable {
     bool ever = false;                    // whether a server was ever reached
     bool stopping = false;
     bool draining = false;
-    bool left = false;                    // whether the server has answered the last there was to say to it
+    bool renews = true;                   // whether a lost connection is made again
+    bool asked = false;                   // whether this server is left, or was, because a client asked for another connection
+    bool hurried = false;                 // whether one was asked for while there was none
+    int32 goodbyes = 0;                   // how often the server was told the last there is to say, and has not answered
+    int64 requests = 0i64;                // how many were published
+    int64 unanswered = 0i64;              // of those, the ones that wait for an answer
+    int64 before = 0i64;                  // how many were published to the server that is being left; 0 when none is
+    int64 owed = 0i64;                    // of those, the ones that wait for an answer
+    DynamicArray<uint8> words;            // what a server that is being left is still to be told
+    DynamicArray<ServerUrl> servers;      // those to go to from the next connect on, when they are to be others
     DynamicArray<uint8> out;
     int64 writing = 0i64;                 // bytes the driver has taken and not written
     int64 limit;
@@ -167,7 +181,7 @@ type resource Core implements Sendable {
     string inbox;
 
     public unsafe ctor make(int64 limit, string inbox) {
-        this.out = DynamicArray.empty(); this.subs = Map.empty(); this.pings = Deque.empty(); this.later = DynamicArray.empty();
+        this.out = DynamicArray.empty(); this.words = DynamicArray.empty(); this.servers = DynamicArray.empty(); this.subs = Map.empty(); this.pings = Deque.empty(); this.later = DynamicArray.empty();
         this.waiters = Map.empty(); this.room = DynamicArray.empty(); this.roomAt = DynamicArray.empty(); this.empty = DynamicArray.empty(); this.ears = DynamicArray.empty();
         this.info = ServerInfo.none(); this.counts = Stats.zero(); this.names = Nuid.make(); this.rng = Rng.fromEntropy();
         this.limit = limit; this.inbox = give inbox;
@@ -182,9 +196,9 @@ type resource Core implements Sendable {
         isize total = h + data.length();
         if (cast<int64>(total) > this.info.maxPayload()) { return Result::Err(error: NatsError::MaxPayload(size: cast<int64>(total), limit: this.info.maxPayload())); }
         if (h > 0 && this.ever && !this.info.headers()) { return Result::Err(error: NatsError::Usage(detail: "this server does not take headers: they came with nats-server 2.2")); }
-        int64 waiting = cast<int64>(this.out.length()) + this.writing;
+        int64 waiting = this.pending();
         if (waiting > 0i64 && waiting + cast<int64>(total) > this.limit) {
-            if (this.phase == Phase::Open) { return Result::Ok(value: Put::Full); }
+            if (this.isPatient()) { return Result::Ok(value: Put::Full); }
             return Result::Err(error: NatsError::PendingFull);
         }
         bool wake = this.out.length() == 0 && this.phase == Phase::Open;
@@ -199,6 +213,7 @@ type resource Core implements Sendable {
         if (h > 0) { this.out.addAll(items: headers); }
         this.out.addAll(items: data);
         this.line();
+        if (reply.length() > 0 && this.muxSid != 0i64 && reply.startsWith(prefix: this.muxPrefix)) { this.wasAsked(reply: reply); }
         this.counts.messagesOut = this.counts.messagesOut + 1i64;
         this.counts.bytesOut = this.counts.bytesOut + cast<int64>(total);
         if (wake) { return Result::Ok(value: Put::Wake); }
@@ -211,10 +226,13 @@ type resource Core implements Sendable {
         if (most > this.limit / 2i64) { most = this.limit / 2i64; }
         // One larger than the limit goes alone.
         if (most < 0i64) { most = 0i64; }
-        if (this.phase != Phase::Open || this.pending() <= most) { _ = bell.trySend(item: Bell::Ring); return; }
+        if (!this.isPatient() || this.pending() <= most) { _ = bell.trySend(item: Bell::Ring); return; }
         this.room.add(item: give bell);
         this.roomAt.add(item: most);
     }
+
+    // Whether there will be room soon: there is a server, or one was left for another that has not been looked for in vain yet.
+    const fn bool isPatient() { return this.phase == Phase::Open || this.phase == Phase::Leaving || this.phase == Phase::Connecting && this.asked; }
 
     fn void line() { this.out.add(item: 13ui8); this.out.add(item: 10ui8); }
     fn void digits(int64 n) {
@@ -273,8 +291,10 @@ type resource Core implements Sendable {
     public fn void drainOne(int64 sid) {
         if (!this.subs.contains(key: sid)) { return; }
         if (!this.subs.getRef(key: sid).isLive()) { return; }
-        if (this.phase != Phase::Open) { this.subs.getRefMut(key: sid).finish(); return; }
+        if (this.phase == Phase::Connecting || this.phase == Phase::Closed) { this.subs.getRefMut(key: sid).finish(); return; }
         this.subs.getRefMut(key: sid).leave();
+        // A server that is being left was told already, and its last answer is this one's end too.
+        if (this.phase == Phase::Leaving) { return; }
         this.unsub(sid: sid, most: 0i64);
         this.ping(what: Ping::Ended(sid: sid));
     }
@@ -309,12 +329,13 @@ type resource Core implements Sendable {
         if (this.draining || this.phase == Phase::Closed) { return; }
         this.draining = true;
         bool open = this.phase == Phase::Open;
+        bool server = open || this.phase == Phase::Leaving;
         DynamicArray<int64> ids = this.sids();
         foreach (int64 sid in ids) {
             if (sid == this.muxSid) { continue; }
             if (!this.subs.getRef(key: sid).isLive()) { continue; }
-            if (open) { this.subs.getRefMut(key: sid).leave(); this.unsub(sid: sid, most: 0i64); }
-            else { this.subs.getRefMut(key: sid).finish(); }
+            if (server) { this.subs.getRefMut(key: sid).leave(); } else { this.subs.getRefMut(key: sid).finish(); }
+            if (open) { this.unsub(sid: sid, most: 0i64); }
         }
         if (open) { this.ping(what: Ping::Drained); }
     }
@@ -356,10 +377,25 @@ type resource Core implements Sendable {
         this.waiters.put(key: give token, value: Waiter.make(subject: copy subject, done: give done));
         return Result::Ok(value: give reply);
     }
+    // A request was published: only now may it be answered.
+    fn void wasAsked(const ref string reply) {
+        string token = reply.substring(start: this.muxPrefix.length(), end: reply.length());
+        if (!this.waiters.contains(key: token)) { return; }
+        this.requests = this.requests + 1i64;
+        this.unanswered = this.unanswered + 1i64;
+        this.waiters.getRefMut(key: token).sent(number: this.requests);
+    }
     // Stop waiting: the time passed, or the request was not sent.
     public fn void giveUp(const ref string reply) {
         string token = reply.substring(start: this.muxPrefix.length(), end: reply.length());
         Optional<Waiter> gone = this.waiters.remove(key: token);
+        match (give gone) { case Some(value: w): { this.settle(waiter: w); } case None: { } };
+    }
+    // One that is waited for no more.
+    fn void settle(const ref Waiter waiter) {
+        if (waiter.place() == 0i64) { return; }
+        this.unanswered = this.unanswered - 1i64;
+        if (waiter.place() <= this.before) { this.owed = this.owed - 1i64; }
     }
 
     fn void answer(Message message) {
@@ -368,7 +404,7 @@ type resource Core implements Sendable {
         string token = message.subject().substring(start: p, end: message.subject().length());
         Optional<Waiter> found = this.waiters.remove(key: token);
         match (give found) {
-            case Some(value: w): { w.answer(a: Answer::Got(message: give message)); }
+            case Some(value: w): { this.settle(waiter: w); w.answer(a: Answer::Got(message: give message)); }
             case None: { Message late = give message; }
         };
     }
@@ -401,14 +437,39 @@ type resource Core implements Sendable {
     public const fn Status status() {
         if (this.phase == Phase::Closed) { return Status::Closed; }
         if (this.draining) { return Status::Draining; }
-        if (this.phase == Phase::Open) { return Status::Connected; }
+        if (this.phase == Phase::Open || this.phase == Phase::Leaving && this.stopping) { return Status::Connected; }
         if (this.ever) { return Status::Reconnecting; }
         return Status::Connecting;
     }
     public const fn ServerInfo serverInfo() { return copy this.info; }
     public const fn string server() { return copy this.place; }
     public const fn Stats stats() { return this.counts; }
-    public const fn int64 pending() { return cast<int64>(this.out.length()) + this.writing; }
+    public const fn int64 pending() { return cast<int64>(this.out.length() + this.words.length()) + this.writing; }
+
+    // ---- Another server ----
+
+    // Leave this server, and go to another. While there is none, look for one sooner.
+    public fn Result<Unit, NatsError> renew() {
+        if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
+        if (!this.renews) { return Result::Err(error: NatsError::Usage(detail: "this connection is not to be made again: reconnecting is off (setReconnect)")); }
+        if (this.phase == Phase::Connecting) { this.hurried = true; return Result::Ok(value: Unit::Unit); }
+        // It is being left already.
+        if (this.phase == Phase::Leaving) { return Result::Ok(value: Unit::Unit); }
+        this.asked = true;
+        this.leave();
+        // What was asked before is answered to this connection, or to nobody.
+        this.before = this.requests;
+        this.owed = this.unanswered;
+        return Result::Ok(value: Unit::Unit);
+    }
+    public fn void setRenews(bool on) { this.renews = on; }
+
+    // Go to these from the next connect on.
+    public fn Result<Unit, NatsError> setServers(DynamicArray<ServerUrl> servers) {
+        if (this.phase == Phase::Closed || this.stopping) { return Result::Err(error: NatsError::Closed); }
+        this.servers = give servers;
+        return Result::Ok(value: Unit::Unit);
+    }
 
     // ---- The driver's side ----
 
@@ -418,23 +479,44 @@ type resource Core implements Sendable {
     // Say the last there is to say to this server: that it is to send nothing more, but for answers to requests, and a PING.
     // Once that is answered (`hasLeft`) it has everything that was published before, and everything it had sent has come. A
     // socket that is closed sooner may be reset, with what is on its way in either direction.
+    //
+    // What is published after is for the next server, unless this one is told again, as when the connection is closed meanwhile.
     public fn void leave() {
-        DynamicArray<int64> ids = this.sids();
-        foreach (int64 sid in ids) { if (this.subs.getRef(key: sid).isLive()) { this.unsub(sid: sid, most: 0i64); } }
+        if (this.phase == Phase::Open) {
+            DynamicArray<int64> ids = this.sids();
+            foreach (int64 sid in ids) { if (this.subs.getRef(key: sid).isLive()) { this.unsub(sid: sid, most: 0i64); } }
+        }
         this.ping(what: Ping::Left);
+        if (this.words.length() == 0) { swap(a: this.words, b: this.out); } else { this.words.addAll(items: this.out.view()); this.out.clear(); }
+        this.goodbyes = this.goodbyes + 1;
+        this.phase = Phase::Leaving;
     }
-    public const fn bool hasLeft() { return this.left; }
+    public const fn bool isLeaving() { return this.phase == Phase::Leaving; }
+    public const fn bool hasLeft() { return this.phase == Phase::Leaving && this.goodbyes == 0; }
+    // How many requests a server that is being left may still answer.
+    public const fn int64 owes() { return this.owed; }
+
+    // Whether a client asked for another connection while there was none, since this was last asked.
+    public fn bool takeHurry() { bool h = this.hurried; this.hurried = false; return h; }
+    // The servers a client named since this was last asked, moved into `into`, which is empty: whether there are any.
+    public fn bool takeServers(ref DynamicArray<ServerUrl> into) { swap(a: this.servers, b: into); return into.length() > 0; }
+    // Each server was tried, and none is there.
+    public fn void foundNone() { this.asked = false; this.ringRoom(); }
 
     // Everything there is to write, moved into `into`, which is empty.
     public fn void takeOut(ref DynamicArray<uint8> into) {
-        swap(a: this.out, b: into);
+        if (this.phase == Phase::Leaving) { swap(a: this.words, b: into); } else { swap(a: this.out, b: into); }
         this.writing = cast<int64>(into.length());
         this.checkRoom();
     }
     // How much of what was taken is still to be written.
     public fn void setWriting(int64 left) { this.writing = left; this.checkRoom(); }
     // All that was taken is written: whether there is more by now.
-    public fn bool wrote() { this.setWriting(left: 0i64); return this.out.length() > 0; }
+    public fn bool wrote() {
+        this.setWriting(left: 0i64);
+        if (this.phase == Phase::Leaving) { return this.words.length() > 0; }
+        return this.out.length() > 0;
+    }
     fn void checkRoom() {
         int64 waiting = this.pending();
         isize i = 0;
@@ -451,8 +533,9 @@ type resource Core implements Sendable {
         this.roomAt.clear();
     }
 
-    // A keepalive PING, unless `most` of them have had no answer: false then.
+    // A keepalive PING, unless `most` of them have had no answer: false then. A server that is being left has had its last.
     public fn bool keepAlive(int32 most) {
+        if (this.phase == Phase::Leaving) { return true; }
         if (this.keepAlives >= most) { return false; }
         this.keepAlives = this.keepAlives + 1;
         this.ping(what: Ping::KeepAlive);
@@ -467,6 +550,8 @@ type resource Core implements Sendable {
         this.info = give info;
         this.place = copy place;
         this.keepAlives = 0;
+        this.asked = false;
+        this.hurried = false;
         DynamicArray<int64> ids = this.sids();
         foreach (int64 sid in ids) {
             if (this.subs.getRef(key: sid).isOver()) { continue; }
@@ -503,17 +588,22 @@ type resource Core implements Sendable {
     public fn void lose(ConstView<uint8> taken, isize written, const ref string why, Optional<ServerError> error) {
         DynamicArray<uint8> all = DynamicArray.empty();
         keepPublishes(frames: taken, from: written, into: all);
+        keepPublishes(frames: this.words.view(), from: 0, into: all);
         keepPublishes(frames: this.out.view(), from: 0, into: all);
         swap(a: this.out, b: all);
+        this.words.clear();
         this.writing = 0i64;
         this.phase = Phase::Connecting;
         this.keepAlives = 0;
+        this.goodbyes = 0;
+        this.before = 0i64;
+        this.owed = 0i64;
         while (this.pings.length() > 0) {
             Optional<Ping> next = this.pings.popFront();
             match (give next) { case Some(value: p): { this.missed(ping: give p); } case None: { } };
         }
         // Publishers waiting for room find out that there is no server.
-        this.ringRoom();
+        if (this.asked) { this.checkRoom(); } else { this.ringRoom(); }
         this.tell(kind: EventKind::Disconnected, detail: copy why, server: copy this.place, error: give error);
     }
     // A PING whose PONG will not come.
@@ -523,7 +613,7 @@ type resource Core implements Sendable {
             case Flush(done: d): { _ = d.trySend(item: Flushed::Lost); }
             case Ended(sid: s): { if (this.subs.contains(key: s)) { this.subs.getRefMut(key: s).finish(); } }
             case Drained: { this.finishLeaving(); }
-            case Left: { }
+            case Left: { this.finishLeaving(); }
         };
     }
     fn void finishLeaving() {
@@ -545,6 +635,8 @@ type resource Core implements Sendable {
         this.later.clear();
         this.phase = Phase::Closed;
         this.out.clear();
+        this.words.clear();
+        this.servers.clear();
         this.writing = 0i64;
         DynamicArray<int64> ids = this.sids();
         foreach (int64 sid in ids) { this.subs.getRefMut(key: sid).finishWith(error: NatsError::Closed); }
@@ -561,7 +653,7 @@ type resource Core implements Sendable {
         foreach (string t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: copy t); } }
         foreach (const ref string t in tokens) {
             Optional<Waiter> w = this.waiters.remove(key: t);
-            match (give w) { case Some(value: x): { x.answer(a: Answer::Failed(error: NatsError::Closed)); } case None: { } };
+            match (give w) { case Some(value: x): { this.settle(waiter: x); x.answer(a: Answer::Failed(error: NatsError::Closed)); } case None: { } };
         }
     }
     fn void refuseWaiters(const ref string on, ref ServerError error) {
@@ -569,7 +661,7 @@ type resource Core implements Sendable {
         foreach (string t in this.waiters) { if (on.length() == 0 || this.waiters.getRef(key: t).on() == on) { tokens.add(item: copy t); } }
         foreach (const ref string t in tokens) {
             Optional<Waiter> w = this.waiters.remove(key: t);
-            match (give w) { case Some(value: x): { x.answer(a: Answer::Failed(error: NatsError::Server(error: copy error))); } case None: { } };
+            match (give w) { case Some(value: x): { this.settle(waiter: x); x.answer(a: Answer::Failed(error: NatsError::Server(error: copy error))); } case None: { } };
         }
     }
 
@@ -596,13 +688,13 @@ type resource Core implements Sendable {
                     case Flush(done: d): { _ = d.trySend(item: Flushed::Done); }
                     case Ended(sid: s): { if (this.subs.contains(key: s)) { this.subs.getRefMut(key: s).finish(); } }
                     case Drained: { this.finishLeaving(); }
-                    case Left: { this.left = true; }
+                    case Left: { this.goodbyes = this.goodbyes - 1; this.finishLeaving(); }
                 };
             }
             case None: { }
         };
     }
-    public fn void answerPing() { this.out.addAll(items: "PONG\r\n".bytes()); }
+    public fn void answerPing() { if (this.phase == Phase::Leaving) { return; } this.out.addAll(items: "PONG\r\n".bytes()); }
 
     public fn void learn(ServerInfo info) {
         bool leaving = info.lameDuck() && !this.info.lameDuck();

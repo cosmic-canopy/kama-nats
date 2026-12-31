@@ -91,6 +91,11 @@ fn string userJwt(const ref KeyPair account, const ref KeyPair user, int64 expir
     string claims = "{\"jti\":\"u${now}\",\"iat\":${now},${exp}\"iss\":\"${iss}\",\"name\":\"user\",\"sub\":\"${sub}\",\"nats\":{\"pub\":{},\"sub\":{},\"subs\":-1,\"data\":-1,\"payload\":-1,\"type\":\"user\",\"version\":2}}";
     return jwt(issuer: account, claims: claims);
 }
+fn string accountJwtOf(const ref KeyPair op, const ref string account) {
+    string o = op.publicKey();
+    int64 now = unixNow().asUnixSecs();
+    return jwt(issuer: op, claims: "{\"jti\":\"a\",\"iat\":${now},\"iss\":\"${o}\",\"name\":\"acc\",\"sub\":\"${account}\",\"nats\":{\"limits\":{\"subs\":-1,\"data\":-1,\"payload\":-1,\"imports\":-1,\"exports\":-1,\"wildcards\":true,\"conn\":-1,\"leaf\":-1},\"default_permissions\":{\"pub\":{},\"sub\":{}},\"type\":\"account\",\"version\":2}}");
+}
 fn string credsText(const ref string token, const ref KeyPair user) {
     return "-----BEGIN NATS USER JWT-----\n".concat(other: token).concat(other: "\n------END NATS USER JWT------\n\n************************* IMPORTANT *************************\nNKEY Seed printed below can be used to sign and prove identity.\n\n-----BEGIN USER NKEY SEED-----\n").concat(other: user.seed()).concat(other: "\n------END USER NKEY SEED------\n\n*************************************************************\n");
 }
@@ -103,8 +108,12 @@ fn int32 jwts() {
     string a = account.publicKey();
     int64 now = unixNow().asUnixSecs();
     string opJwt = jwt(issuer: op, claims: "{\"jti\":\"o\",\"iat\":${now},\"iss\":\"${o}\",\"name\":\"op\",\"sub\":\"${o}\",\"nats\":{\"type\":\"operator\",\"version\":2}}");
-    string accountJwt = jwt(issuer: op, claims: "{\"jti\":\"a\",\"iat\":${now},\"iss\":\"${o}\",\"name\":\"acc\",\"sub\":\"${a}\",\"nats\":{\"limits\":{\"subs\":-1,\"data\":-1,\"payload\":-1,\"imports\":-1,\"exports\":-1,\"wildcards\":true,\"conn\":-1,\"leaf\":-1},\"default_permissions\":{\"pub\":{},\"sub\":{}},\"type\":\"account\",\"version\":2}}");
-    Server server = Server.start(config: "operator: ${opJwt}\nresolver: MEMORY\nresolver_preload: { ${a}: ${accountJwt} }\n");
+    // The second account is the server's own, which says who somebody is.
+    KeyPair system = KeyPair.random(kind: KeyKind::Account);
+    string y = system.publicKey();
+    string accountJwt = accountJwtOf(op: op, account: a);
+    string systemJwt = accountJwtOf(op: op, account: y);
+    Server server = Server.start(config: "operator: ${opJwt}\nresolver: MEMORY\nsystem_account: ${y}\nresolver_preload: { ${a}: ${accountJwt}, ${y}: ${systemJwt} }\n");
     string token = userJwt(account: account, user: user, expires: 0i64);
     string creds = credsText(token: token, user: user);
     Config text = configFor(url: server.url());
@@ -128,6 +137,14 @@ fn int32 jwts() {
     failed = failed + check(ok: isLoginRefused(event: nextEvent(events: events, kind: EventKind::ConnectFailed)), what: "the event says that it is the login");
     _ = writeText(path: path, text: creds);
     failed = failed + check(ok: awaitEvent(events: events, kind: EventKind::Reconnected) != "-", what: "a renewed .creds file is used");
+    // Renewed while the connection is well: it is read when another connection is asked for.
+    KeyPair second = KeyPair.random(kind: KeyKind::User);
+    string whom = said(r: c.requestText(subject: "$SYS.REQ.USER.INFO", text: "", timeout: secs(n: 5i64)));
+    failed = failed + check(ok: whom.contains(substring: user.publicKey()), what: "who this is to the server: ${whom}");
+    _ = writeText(path: path, text: credsText(token: userJwt(account: account, user: second, expires: 0i64), user: second));
+    failed = failed + same(got: outcome(r: c.reconnect()), want: "ok", what: "another connection is asked for");
+    whom = said(r: c.requestText(subject: "$SYS.REQ.USER.INFO", text: "", timeout: secs(n: 5i64)));
+    failed = failed + check(ok: whom.contains(substring: second.publicKey()), what: "and the renewed login is used: ${whom}");
     Config missing = configFor(url: server.url());
     _ = missing.setCredsFile(path: "/nowhere/user.creds");
     failed = failed + check(ok: failureOf(config: missing).contains(substring: "cannot read the credentials file \"/nowhere/user.creds\""), what: "a .creds file that is not there");

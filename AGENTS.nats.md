@@ -25,6 +25,8 @@ kind of package; read how they did it, and do not depend on them.
 - **The lock of `Core` is never held over a wait**, and nothing that runs under it may take it again. Whoever must wait
   leaves a channel's sender in `Core`, lets go of the lock, and waits on the receiver.
 - **The lock of a service's `Board` and that of `Core` are never held together.**
+- **A server that is being left (`Phase::Leaving`) is told nothing more**: what `Core` has for it then is in `words`, and `out` is the next one's.
+  Whatever writes a frame, or tests for `Open`, says what it does then.
 - **Nothing that was handed to the socket is sent again.** `Core.lose` is where that is decided.
 - **After a write that went out whole the driver asks `Core.wrote()`** before it sleeps: whoever published meanwhile saw bytes
   waiting and did not wake it.

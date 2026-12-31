@@ -7,8 +7,8 @@ export { Event, EventKind, Status, Stats };
 type enum EventKind implements Sendable {
     // The first server was reached, on a connection that retries its first connect.
     Connected,
-    // The connection was lost; `detail` says why, and `error` has the server's words when it ended the connection. It is
-    // being made again, unless reconnecting is off.
+    // The connection was lost, or left as a client asked (`Client.reconnect`); `detail` says why, and `error` has the server's
+    // words when it ended the connection. It is being made again, unless reconnecting is off.
     Disconnected,
     // It was made again, to `server`. Subscriptions go on; what was published while it was down has been sent.
     Reconnected,
@@ -16,7 +16,8 @@ type enum EventKind implements Sendable {
     // A refused login (`error.kind().isAuth()`) is tried again too, since credentials are renewed; an application that
     // knows its own are not may close.
     ConnectFailed,
-    // The server is about to stop (lame duck mode) and asks its clients to leave. The connection moves on when it does.
+    // The server is about to stop (lame duck mode) and asks its clients to leave. The connection moves on when it does. A
+    // `Client.reconnect` moves it at once; but the server sends its clients away a few at a time, and so all would come at once.
     LameDuck,
     // The server refused something no call was waiting on: `error` has it. A publish without permission ends here, since
     // a publish does not wait for an answer.
@@ -74,7 +75,7 @@ type enum Status implements Sendable {
     // Not yet connected to any server (Config.setRetryOnFailedConnect).
     Connecting,
     Connected,
-    // The connection was lost, and is being made again.
+    // The connection was lost, or is being left as a client asked, and is being made again.
     Reconnecting,
     // Its subscriptions are ending (`Client.drain`), and what they received is still being handled.
     Draining,

@@ -2,9 +2,9 @@
 
 Where this is, 2026-12-30: 0.3.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, requests with many
 answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. New since 0.2.0:
-readers of one consumer that take turns (priority groups), buckets that mirror others or take from them, and a `close` that loses nothing. On
-kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has what comes next, and why things are as
-they are.
+readers of one consumer that take turns (priority groups), buckets that mirror others or take from them, and a `close` that loses nothing. Done
+since, and in no version yet: another connection when a client asks for it, to the same servers or to others. On kama v0.9.1331 (the floor and
+CI's pin). What each does is in [README.md](../README.md); this file has what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
@@ -23,13 +23,12 @@ not to be mixed with the next item.
 ## Next, in the order agreed on 2026-12-30
 
 This package was held against the sources of the seven official clients that day (Go, Rust, JavaScript, Java, .NET, Python, C), by reading
-and searching them, not by running them. All they have in common is here, but for what the first and third line say, and mirrored buckets, which have been
-done since. What it lacks
+and searching them, not by running them. All they have in common is here, but for what the first and third line say. What it lacks
 beside that is a past: nobody has measured how fast it is, or run it for days.
 
 | | what | notes |
 |---|---|---|
-| 1 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone. Servers chosen while it runs (Go, Rust, Python) belong with the first. [Where it starts](#the-first-of-them-where-it-starts) |
+| 1 | Reset a consumer, scheduled messages | all seven have the first. Of the second .NET has the stream's setting alone. [Where it starts](#the-first-of-them-where-it-starts) |
 | 2 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
 | 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
 | 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
@@ -41,34 +40,9 @@ ADR says what a mirrored store is; to refuse it with a word is the least.
 ### The first of them: where it starts
 
 On 2026-12-30 the seven clients, ADR-51 (schedules) and ADR-60 (resets) were read, and all four servers were asked by a program that is not
-kept: 2.11.17, 2.12.15, 2.14.11 and 2.15.4. The first step, to leave a server without losing anything, is done ([The connection](#the-connection)).
-What follows is in the order it is to be made.
+kept: 2.11.17, 2.12.15, 2.14.11 and 2.15.4. In this order; neither needs the other.
 
-#### 1. Reconnect when asked, and other servers
-
-What it is for: a login that must be shown again, clients to be spread over a cluster anew, a move to another cluster. The parts are here:
-`Core.leave` says the last there is to say to a server, `Core.lose` and `Core.open` do the rest, the login is read at every connect, and `Pool` has the
-present server last, so that another is tried first.
-
-**To be decided**, with what seems right now:
-
-- *`Client.reconnect()` returns at once*, as in all but Java, which waits for the new server. `Closed` when the connection is over. With `setReconnect(false)` it is refused
-  (`Usage`): in JavaScript the connection then ends for good, and in Python nothing happens, without a word.
-- *A `flush` after it waits for the new server.* So `Core` must know under its lock that it is leaving, and keep such a flush in `later`. That is
-  also how a caller waits until it is done.
-- *A request that waits goes on waiting*, as after any loss. Go fails them all. One that is answered before the PONG has its answer.
-- *While there is no server, it ends the wait between two rounds*, as in Go, but never one shorter than the first (`setReconnectWait`, 100 ms), and the
-  next is as long as it would have been. Otherwise a program that calls it at each `ConnectFailed` tries without a pause.
-- *The events are `Disconnected`*, which says that it was asked for, *and `Reconnected`.*
-- *`Client.setServers(urls:)` takes what `Config.parse` takes*, and changes nothing when one is wrong. It counts from the next connect on; `reconnect()` after it
-  makes that now. The driver owns `Pool`, so the list goes by way of `Core`.
-- *A server that was reached over TLS, or was to be, stays so* when it is named again as `nats://`: the login would go out in the clear.
-- *What the old server tells of its cluster is no longer listened to* once the list was changed, until there is a new connection. Otherwise a move to
-  another cluster brings the old one's servers along. In Go it does, unless discovery is off.
-- The README is to say that a server in lame duck mode sends its clients away a few at a time, and that a `reconnect()` at every `LameDuck` has them
-  all come at once.
-
-#### 2. Reset a consumer
+#### 1. Reset a consumer
 
 `$JS.API.CONSUMER.RESET.<stream>.<consumer>`, from 2.14 on. 2.14 and 2.15 did the same in everything:
 
@@ -88,7 +62,7 @@ present server last, so that another is tried first.
 (not there), then the `api.level` of `$JS.API.INFO` (1, 3, 4 and 5 on the four; below 4 it is too old). If neither, it stays `Timeout`: it may have been done.
 The comment is to name the three silent ones: past the end, interest retention, and what a reader had asked for ahead, which it still hands out.
 
-#### 3. Scheduled messages
+#### 2. Scheduled messages
 
 A message with a `Nats-Schedule` header stays in the stream, and the server puts copies of it on another subject there: once (`@at`, 2.12), or again and
 again (`@every`, cron, 2.14). What goes wrong without a word:
@@ -138,6 +112,29 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   2,578 of 14,000 along. And the server counts what it writes to a socket that is gone as delivered: of 200,000 messages to ten JetStream readers that
   went away in the middle, 109 to 265 had not come again after 8 s, as they waited for the ack wait; now none do. None of the official clients was seen to do as much:
   Go writes what it has and closes, Java can be told to flush first.
+- **Another connection when asked** (`Client.reconnect`), the choices that differ among the seven clients:
+  - *It returns at once*, as in all but Java, which waits for the new server; here a `flush` after it does. It is refused with
+    `setReconnect(false)`: in JavaScript the connection then ends for good, and in Python nothing happens, without a word.
+  - *The server is left as by `close`*, and what is published after the call goes to the next. Go writes what it has and closes. As no caller waits,
+    a slow link has more time: 2 s without anything moving, and 10 s in all. What was not written by then goes to the next server.
+  - *Requests go on waiting*; Go fails them all. The PONG says that a publish arrived, not that its stream has acknowledged it: in a trial with 1,000
+    publishes under way, 26,351 of 34,846 had no acknowledgement yet. Most came over the next connection, which on loopback is there in a
+    millisecond, but on two of the four servers so many never did that the trial had no end. So the server has 250 ms after the PONG, and as long
+    again after each answer: then all came, and 17 ms was the longest silence among 60,053, with one replica or three. It is not longer, as no
+    subscription receives anything meanwhile, and one request that takes long would have each reconnect take as much.
+  - *A request counts once it is published*, not when its answer's subject is made: one between the two goes to the next server, and the present one
+    would be waited for in vain (3 of 120 times in that trial).
+  - *Publishers wait for room meanwhile*, as when there is a server, until a first round finds none.
+  - *While there is no server it ends the wait between two rounds*, as in Go, but never one shorter than the first, and the next is as long as
+    it would have been. So a program that calls it at each `ConnectFailed` does not have it try without a pause.
+- **Other servers** (`Client.setServers`; Go, Rust and Python have it) count from the next connect on, and those before are forgotten, whoever told of them.
+  - *The list waits in `Core` until then*, so what the present server says of its cluster is not added to it. In Go it is, unless discovery is off.
+  - *One that comes during an attempt counts for that one too*: a server that is not in it is let go before anybody hears of it.
+  - *All of them are tried in the round that is under way*, but only once does it begin anew: a program that names some at each failure had
+    16,860 attempts in 2 s.
+  - *A server that was reached over TLS, or was to be, stays so* for as long as the connection lives, when it is named again as `nats://` and though
+    others were named between, or the login would go out in the clear. So it does without being named again; before, only the servers it told of
+    did. nats.go does not remember it of a server that is named with `nats://`.
 - **Reconnecting never gives up** (nats.go: 60 attempts), since a long-running service that stops trying needs a person.
   Rounds wait 100 ms, doubling to 8 s, half of it random, so that a cluster's clients do not all return at once.
   `setMaxReconnects` counts rounds over all servers, not attempts for each.
@@ -383,7 +380,7 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
   worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
 - `tools/test-integration.sh`: eighteen groups against four server versions, debug and release. They kill and restart
-  servers under load, close connections while messages pour in, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
+  servers under load, close connections and ask for others while messages pour in, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
   freeze it under those who publish batches and then read back what was kept, and let credentials expire and be renewed.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
   metadata, and the streams' configurations compared. They are the same.

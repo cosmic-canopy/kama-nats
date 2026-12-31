@@ -1,5 +1,5 @@
 import { std::collections::ConstView, std::collections::DynamicArray, std::collections::Deque, std::concurrent::Channel, std::concurrent::Receiver, std::concurrent::RecvError, std::time::Duration,
-         nats::NatsError, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::ServerError, nats::Event, nats::EventKind, nats::Status, nats::encodeHeaders,
+         nats::NatsError, nats::ServerUrl, nats::parseServers, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::ServerError, nats::Event, nats::EventKind, nats::Status, nats::encodeHeaders,
          nats::wire::Core, nats::wire::Bell, nats::wire::Answer, nats::wire::Flushed, nats::wire::Put, nats::wire::Taken, nats::wire::Reader, nats::wire::Frame, nats::wire::keepPublishes, nats::wire::Deadline, check, same, why, textOf, words };
 export { coreTests, infoOf };
 
@@ -62,6 +62,10 @@ fn int32 coreTests() {
     failed = failed + refusedThings();
     failed = failed + closing();
     failed = failed + leaving();
+    failed = failed + moving();
+    failed = failed + closedOnTheWay();
+    failed = failed + roomOnTheWay();
+    failed = failed + askedForNothing();
     failed = failed + waiting();
     return failed;
 }
@@ -313,6 +317,175 @@ fn int32 leaving() {
     c.deliver(sid: 4i64, message: message(subject: copy reply, text: "answer"));
     c.pong();
     failed = failed + check(ok: c.hasLeft() && taken(c: c, sid: a) == "late," && answered(inbox: first) == "answer", what: "and until its answer all is taken in");
+    return failed;
+}
+
+fn void asking(ref Core c, const ref string subject, const ref string reply) {
+    DynamicArray<uint8> none = DynamicArray.empty();
+    _ = c.publish(subject: subject, reply: reply, headers: none.view(), data: none.view());
+}
+fn string outcomeOf(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+
+// A server that is left for another, as a client asked. What was published before goes to the one, and what comes after to the
+// other; nothing else is said to either.
+fn int32 moving() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    int64 a = subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    int64 d = subscribed(c: c, subject: "d", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    int64 g = subscribed(c: c, subject: "g", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    Channel<Answer> one = Channel.bounded(capacity: 1);
+    Channel<Answer> two = Channel.bounded(capacity: 1);
+    Channel<Answer> three = Channel.bounded(capacity: 1);
+    Receiver<Answer> first = one.receiver();
+    Receiver<Answer> second = two.receiver();
+    string early = match (c.expect(subject: "x", done: one.sender())) { case Ok(value: r): give r; case Err(error: e): ""; };
+    string vain = match (c.expect(subject: "y", done: two.sender())) { case Ok(value: r): give r; case Err(error: e): ""; };
+    asking(c: c, subject: "x", reply: early);
+    asking(c: c, subject: "y", reply: vain);
+    // This one is about to be published, and then it is for the next server.
+    Channel<Answer> slow = Channel.bounded(capacity: 1);
+    string unsent = match (c.expect(subject: "w", done: slow.sender())) { case Ok(value: r): give r; case Err(error: e): ""; };
+    string w = written(c: c);
+    Channel<Flushed> flushes = Channel.bounded(capacity: 2);
+    Receiver<Flushed> flushed = flushes.receiver();
+    w = publishing(c: c, subject: "p", text: "before");
+    c.flush(done: flushes.sender());
+    failed = failed + same(got: outcomeOf(r: c.renew()), want: "ok", what: "another connection is asked for");
+    failed = failed + check(ok: c.isLeaving() && !c.hasLeft() && c.status() == Status::Reconnecting && c.owes() == 2i64, what: "the server is being left, and owes two answers");
+    failed = failed + same(got: publishing(c: c, subject: "p", text: "after"), want: "quiet", what: "a publish meanwhile");
+    // All of this is for the next server, or for none.
+    Channel<Flushed> later = Channel.bounded(capacity: 1);
+    Receiver<Flushed> last = later.receiver();
+    c.flush(done: later.sender());
+    int64 n = subscribed(c: c, subject: "n", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    string late = match (c.expect(subject: "z", done: three.sender())) { case Ok(value: r): give r; case Err(error: e): ""; };
+    asking(c: c, subject: "z", reply: late);
+    asking(c: c, subject: "w", reply: unsent);
+    c.answerPing();
+    c.drainOne(sid: d);
+    c.unsubscribe(sid: a, most: 3i64);
+    c.forget(sid: g);
+    failed = failed + same(got: outcomeOf(r: c.renew()), want: "ok", what: "asking twice");
+    failed = failed + check(ok: c.keepAlive(most: 0), what: "a server that is being left is not asked whether it is there");
+    string told = written(c: c);
+    failed = failed + check(ok: told.startsWith(prefix: "PUB p 6\r\nbefore\r\nPING\r\nUNSUB ") && told.endsWith(suffix: "\r\nPING\r\n") && told.length() == 56, what: "what the one is told last: ${told}");
+    failed = failed + check(ok: !c.wrote() && written(c: c) == "", what: "and nothing after that");
+    c.deliver(sid: a, message: message(subject: "a", text: "late"));
+    c.deliver(sid: d, message: message(subject: "d", text: "too"));
+    c.pong();
+    failed = failed + check(ok: heard(flushed: flushed) == "done" && !c.hasLeft() && heard(flushed: last) == "-", what: "a flush from before is answered by the one");
+    c.pong();
+    failed = failed + check(ok: c.hasLeft() && taken(c: c, sid: a) == "late," && taken(c: c, sid: d) == "too,over", what: "its last answer ends what is to end");
+    // The requests from before, and no other, may still be answered.
+    c.deliver(sid: 4i64, message: message(subject: copy early, text: "answer"));
+    c.giveUp(reply: late);
+    c.giveUp(reply: unsent);
+    failed = failed + check(ok: answered(inbox: first) == "answer" && c.owes() == 1i64, what: "an answer that comes after");
+    c.giveUp(reply: vain);
+    failed = failed + check(ok: c.owes() == 0i64, what: "and one that nobody waits for");
+    DynamicArray<uint8> nothing = DynamicArray.empty();
+    c.lose(taken: nothing.view(), written: 0, why: "asked", error: Optional::None);
+    c.open(info: plain(), place: "two:2");
+    failed = failed + check(ok: !c.isLeaving() && !c.hasLeft() && c.status() == Status::Connected && c.stats().reconnects == 1i64, what: "the other is there");
+    told = written(c: c);
+    failed = failed + check(ok: told.contains(substring: "SUB a 1\r\nUNSUB 1 2\r\n") && told.contains(substring: "SUB n 5\r\n") && !told.contains(substring: "SUB d") && !told.contains(substring: "SUB g") && told.contains(substring: "* 4\r\nPUB p 5\r\nafter\r\nPUB z ") && told.endsWith(suffix: "\r\nPING\r\n"), what: "what the other is told: ${told}");
+    c.pong();
+    failed = failed + check(ok: heard(flushed: last) == "done" && answered(inbox: second) == "-", what: "and it answers the flush from after");
+
+    // One that is gone before it was told: what it never had goes to the other, in the order it was published.
+    Core e = opened(limit: 1000i64);
+    int64 s = subscribed(c: e, subject: "s", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    w = publishing(c: e, subject: "p", text: "1");
+    DynamicArray<uint8> batch = DynamicArray.empty();
+    e.takeOut(into: batch);
+    w = publishing(c: e, subject: "p", text: "2");
+    _ = e.renew();
+    w = publishing(c: e, subject: "p", text: "3");
+    e.drain();
+    failed = failed + check(ok: e.pending() > cast<int64>(batch.length()) + 26i64, what: "what it is still to be told counts as waiting");
+    e.lose(taken: batch.view(), written: 0, why: "gone", error: Optional::None);
+    failed = failed + same(got: taken(c: e, sid: s), want: "over", what: "a drain that nobody will answer is over");
+    e.open(info: plain(), place: "two:2");
+    failed = failed + same(got: written(c: e), want: "PUB p 1\r\n1\r\nPUB p 1\r\n2\r\nPUB p 1\r\n3\r\n", what: "nothing is left out, and no word for the one goes to the other");
+    return failed;
+}
+
+// Closed while a server is being left: there will be no other, so this one is given what came since, and answers again.
+fn int32 closedOnTheWay() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    int64 a = subscribed(c: c, subject: "a", queue: "", messages: 9i64, bytes: 1000i64, bell: bell);
+    _ = c.renew();
+    string first = written(c: c);
+    string w = publishing(c: c, subject: "p", text: "since");
+    c.stop();
+    failed = failed + check(ok: publishing(c: c, subject: "p", text: "x") == "the connection is closed" && outcomeOf(r: c.renew()) == "the connection is closed", what: "after a stop nothing is taken");
+    c.leave();
+    failed = failed + same(got: written(c: c), want: "PUB p 5\r\nsince\r\nPING\r\n", what: "what came since goes to the server that is there");
+    c.pong();
+    failed = failed + check(ok: !c.hasLeft(), what: "whose first answer is not the last");
+    c.pong();
+    failed = failed + check(ok: c.hasLeft(), what: "but its second is");
+    return failed;
+}
+
+// Who finds no room waits while one server is left for another, but not when there is none.
+fn int32 roomOnTheWay() {
+    int32 failed = 0;
+    Core c = opened(limit: 60i64);
+    Channel<Bell> bell = Channel.bounded(capacity: 1);
+    Receiver<Bell> rings = bell.receiver();
+    _ = c.renew();
+    string w = publishing(c: c, subject: "p", text: "1234567890123456789012345678901234567890");
+    failed = failed + same(got: publishing(c: c, subject: "p", text: "1234567890"), want: "full", what: "no room while a server is left");
+    c.awaitRoom(bytes: 10i64, bell: bell.sender());
+    DynamicArray<uint8> batch = DynamicArray.empty();
+    c.takeOut(into: batch);
+    _ = c.wrote();
+    failed = failed + check(ok: !rang(rings: rings), what: "what is for the next one stays");
+    c.lose(taken: batch.view(), written: 0, why: "asked", error: Optional::None);
+    failed = failed + check(ok: !rang(rings: rings) && publishing(c: c, subject: "p", text: "1234567890") == "full", what: "nor is there any before the next one was looked for");
+    c.open(info: plain(), place: "two:2");
+    w = written(c: c);
+    failed = failed + check(ok: rang(rings: rings), what: "it is there once the next one has it");
+    _ = c.renew();
+    w = written(c: c);
+    w = publishing(c: c, subject: "p", text: "1234567890123456789012345678901234567890");
+    c.lose(taken: batch.view(), written: 0, why: "asked", error: Optional::None);
+    c.awaitRoom(bytes: 10i64, bell: bell.sender());
+    bool early = rang(rings: rings);
+    c.foundNone();
+    failed = failed + check(ok: !early && rang(rings: rings), what: "who waits is told when no server was found");
+    failed = failed + same(got: publishing(c: c, subject: "p", text: "1234567890"), want: "too much is waiting to be sent: the pending limit is reached", what: "and then it is as with any connection that is lost");
+    return failed;
+}
+
+// Asked for another connection when there is none, or can be none; and the servers for the next.
+fn int32 askedForNothing() {
+    int32 failed = 0;
+    Core c = opened(limit: 1000i64);
+    c.setRenews(on: false);
+    failed = failed + check(ok: outcomeOf(r: c.renew()).contains(substring: "setReconnect") && !c.isLeaving(), what: "one that is not to be made again is not left");
+    c.setRenews(on: true);
+    DynamicArray<uint8> nothing = DynamicArray.empty();
+    c.lose(taken: nothing.view(), written: 0, why: "gone", error: Optional::None);
+    failed = failed + check(ok: !c.takeHurry() && outcomeOf(r: c.renew()) == "ok" && c.takeHurry() && !c.takeHurry(), what: "without a server the next attempt comes sooner, once");
+    _ = c.renew();
+    c.open(info: plain(), place: "two:2");
+    failed = failed + check(ok: !c.isLeaving() && !c.takeHurry(), what: "and a server that is found meanwhile is what was asked for");
+
+    DynamicArray<ServerUrl> into = DynamicArray.empty();
+    failed = failed + check(ok: !c.takeServers(into: into), what: "no servers were named");
+    _ = c.setServers(servers: match (parseServers(text: "a:1")) { case Ok(value: s): give s; case Err(error: e): DynamicArray.empty(); });
+    _ = c.setServers(servers: match (parseServers(text: "b:1,c:1")) { case Ok(value: s): give s; case Err(error: e): DynamicArray.empty(); });
+    failed = failed + check(ok: c.takeServers(into: into) && into.length() == 2 && into[0].address() == "b:1", what: "the servers named last count");
+    into.clear();
+    failed = failed + check(ok: !c.takeServers(into: into), what: "and are taken once");
+    c.close(why: "over");
+    failed = failed + check(ok: outcomeOf(r: c.renew()) == "the connection is closed" && outcomeOf(r: c.setServers(servers: DynamicArray.empty())) == "the connection is closed", what: "a closed connection is over");
     return failed;
 }
 

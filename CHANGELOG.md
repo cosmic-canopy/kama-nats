@@ -6,6 +6,15 @@ All notable changes to this package are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Another connection when asked**: `Client.reconnect`, for a renewed login, or to go to another server. Nothing that was published is
+  lost, nor a message of a queue group, and requests under way get their answers.
+- **Other servers while it runs**: `Client.setServers`, from the next connect on.
+
+### Changed
+- A server that is named with `nats://` and was reached over TLS, as it required that, is not reached without TLS when the connection is made
+  again. It was, if the server no longer offered it, and the login went out in the clear.
+
 ## [0.3.0] - 2026-12-30
 
 **Worth having for whoever calls `close`: it could lose what had just been published** (see Fixed). A range of `^0.2.0` does not take this version,

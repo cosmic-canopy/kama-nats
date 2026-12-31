@@ -1,0 +1,73 @@
+import { std::collections::DynamicArray, nats::NatsError, nats::Config, nats::ServerUrl, nats::ServerInfo, nats::parseServers, nats::wire::Pool, infoOf, check, same };
+export { poolTests };
+
+// Which server is tried when.
+
+fn DynamicArray<ServerUrl> servers(const ref string text) { return match (parseServers(text: text)) { case Ok(value: s): give s; case Err(error: e): { panic(msg: e.message()); } }; }
+fn Pool poolOf(const ref string text, bool ordered) {
+    Config c = match (Config.parse(url: text)) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } };
+    c.setOrdered(on: ordered);
+    return Pool.make(config: c);
+}
+// One round: each server, "+" for one that takes TLS only.
+fn string round(ref Pool p) {
+    string all = "";
+    isize i = 0;
+    while (i < p.length()) {
+        ServerUrl u = p.next();
+        string mark = "";
+        if (u.tls()) { mark = "+"; }
+        all = all.concat(other: u.address()).concat(other: mark).concat(other: " ");
+        i = i + 1;
+    }
+    return give all;
+}
+
+fn int32 poolTests() {
+    int32 failed = 0;
+    Pool p = poolOf(text: "a:1,b:1,tls://c:1", ordered: true);
+    ServerUrl a = p.next();
+    failed = failed + same(got: round(p: p), want: "b:1 c:1+ a:1 ", what: "the one tried last is the last to be tried again");
+    ServerInfo info = infoOf(json: "{\"connect_urls\":[\"a:1\",\"d:1\"]}");
+    p.learn(info: info, by: a);
+    failed = failed + same(got: round(p: p), want: "b:1 c:1+ d:1 a:1 ", what: "one that a server told of comes before it");
+
+    // Others are named. Those that were known are forgotten, whoever told of them.
+    DynamicArray<ServerUrl> named = servers(text: "x:1,a:1,y:1");
+    p.replace(urls: named, present: "a:1");
+    failed = failed + check(ok: named.length() == 0 && p.length() == 3, what: "the new servers are taken over");
+    failed = failed + same(got: round(p: p), want: "x:1 y:1 a:1 ", what: "in their order, and the present one last");
+    info = infoOf(json: "{\"connect_urls\":[\"x:1\",\"z:1\"]}");
+    p.learn(info: info, by: a);
+    failed = failed + same(got: round(p: p), want: "x:1 y:1 z:1 a:1 ", what: "servers that were named are not forgotten for what another says");
+    named = servers(text: "q:1");
+    p.replace(urls: named, present: "a:1");
+    failed = failed + same(got: round(p: p), want: "q:1 ", what: "the present one is not kept when it is not named");
+
+    // TLS, once there, stays.
+    p = poolOf(text: "a:1,b:1,tls://c:1", ordered: true);
+    p.secured(address: "a:1");
+    failed = failed + same(got: round(p: p), want: "a:1+ b:1 c:1+ ", what: "one that was reached over TLS is reached in no other way");
+    named = servers(text: "a:1,b:1,c:1,d:1");
+    p.replace(urls: named, present: "");
+    failed = failed + same(got: round(p: p), want: "a:1+ b:1 c:1+ d:1 ", what: "nor is it when it is named again without");
+    named = servers(text: "e:1");
+    p.replace(urls: named, present: "a:1");
+    named = servers(text: "a:1,b:1,c:1,e:1");
+    p.replace(urls: named, present: "e:1");
+    failed = failed + same(got: round(p: p), want: "a:1+ b:1 c:1+ e:1 ", what: "nor when others were named between");
+    failed = failed + check(ok: p.takes(address: "a:1", secure: true) && !p.takes(address: "a:1", secure: false) && p.takes(address: "b:1", secure: false) && !p.takes(address: "d:1", secure: true), what: "which connections may be used");
+
+    // In no order they are shuffled, but the present one is still last.
+    p = poolOf(text: "a:1", ordered: false);
+    int32 first = 0;
+    int32 i = 0;
+    while (i < 60) {
+        named = servers(text: "a:1,b:1,c:1");
+        p.replace(urls: named, present: "a:1");
+        string r = round(p: p);
+        if (r == "b:1 c:1 a:1 ") { first = first + 1; } else { failed = failed + same(got: copy r, want: "c:1 b:1 a:1 ", what: "shuffled, with the present one last"); }
+        i = i + 1;
+    }
+    return failed + check(ok: first > 5 && first < 55, what: "each of the others comes first now and then: ${first} of 60");
+}

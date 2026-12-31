@@ -22,6 +22,9 @@ fn int32 reconnectTests() {
     failed = failed + frozen();
     failed = failed + full();
     failed = failed + limited();
+    failed = failed + asked();
+    failed = failed + hurried();
+    failed = failed + askedInVain();
     return failed;
 }
 
@@ -207,10 +210,173 @@ fn int32 limited() {
     return check(ok: words.contains(substring: "maximum connections exceeded"), what: "a server that is full says so: ${words}");
 }
 
+// ---- Another connection, because a client asks for it ----
+
+// Messages that say their number, and are large enough for some to be on their way at any moment.
+fn void numbered(Client client, string subject, int32 count) {
+    string rest = " ";
+    while (rest.length() < 400) { rest = rest.concat(other: "........"); }
+    int32 i = 0;
+    while (i < count) {
+        string text = "${i}".concat(other: rest);
+        _ = client.publishText(subject: subject, text: text);
+        i = i + 1;
+        if (i % 100 == 0) { sleep(d: ms(n: 1i64)); }
+    }
+    _ = client.flush(timeout: secs(n: 20i64));
+}
+// How many came, and how many of them not in their turn.
+fn string inTurn(ref Subscription sub) {
+    int32 came = 0;
+    int32 odd = 0;
+    while (true) {
+        string text = heard(sub: sub, wait: ms(n: 100i64));
+        Optional<isize> space = text.find(substring: " ");
+        string number = match (space) { case Some(value: i): text.substring(start: 0, end: i); case None: ""; };
+        if (text == "-") { return "${came} came, ${odd} out of turn"; }
+        if (number != "${came}") { odd = odd + 1; }
+        came = came + 1;
+    }
+}
+// Asked again and again while messages go out and come in. What this connection publishes arrives, once and in its order, and
+// each message for a queue group that it is in goes to one of the group.
+fn int32 asked() {
+    int32 failed = 0;
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    Connection conn = connectWith(config: config, what: "asked");
+    Client c = conn.client();
+    Connection other = connectTo(url: server.url());
+    Client o = other.client();
+    Subscription out = subscribeTo(client: o, subject: "as.out");
+    Subscription mine = match (c.queueSubscribe(subject: "as.in", queue: "g")) { case Ok(value: s): give s; case Err(error: e): { return 1; } };
+    Subscription theirs = match (o.queueSubscribe(subject: "as.in", queue: "g")) { case Ok(value: s): give s; case Err(error: e): { return 1; } };
+    _ = out.setLimits(messages: 1000000i64, bytes: 1000000000i64);
+    _ = mine.setLimits(messages: 1000000i64, bytes: 1000000000i64);
+    _ = theirs.setLimits(messages: 1000000i64, bytes: 1000000000i64);
+    failed = failed + check(ok: outcome(r: c.flush(timeout: secs(n: 5i64))) == "ok" && outcome(r: o.flush(timeout: secs(n: 5i64))) == "ok", what: "flushes before");
+    int32 refused = 0;
+    scope {
+        spawn numbered(client: copy c, subject: "as.out", count: 40000);
+        spawn numbered(client: copy o, subject: "as.in", count: 40000);
+        int32 i = 0;
+        while (i < 20) {
+            sleep(d: ms(n: 15i64));
+            if (outcome(r: c.reconnect()) != "ok" || outcome(r: c.flush(timeout: secs(n: 10i64))) != "ok") { refused = refused + 1; }
+            i = i + 1;
+        }
+    }
+    _ = o.flush(timeout: secs(n: 10i64));
+    _ = c.flush(timeout: secs(n: 10i64));
+    int64 times = c.stats().reconnects;
+    failed = failed + check(ok: refused == 0 && times == 20i64, what: "each is answered, and each is another connection: ${refused} were not, ${times} connections");
+    failed = failed + same(got: inTurn(sub: out), want: "40000 came, 0 out of turn", what: "what was published over 20 connections");
+    int64 a = mine.pending();
+    int64 b = theirs.pending();
+    failed = failed + check(ok: a + b == 40000i64 && a > 0i64 && b > 0i64, what: "a queue group loses nothing when one of it goes to another connection: ${a} and ${b} of 40000");
+    conn.close();
+    other.close();
+    return failed;
+}
+
+// Asked while there is no server: the wait between two rounds ends, but there is one all the same.
+fn int32 hurried() {
+    Server server = Server.start(config: "");
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 400i64), to: secs(n: 60i64));
+    Connection conn = connectWith(config: config, what: "hurried");
+    Client c = conn.client();
+    Events events = c.events();
+    server.kill();
+    int32 i = 0;
+    while (i < 4) { _ = awaitEvent(events: events, kind: EventKind::ConnectFailed); i = i + 1; }
+    // The next round is 1.6 to 3.2 s away.
+    server.launch();
+    Instant from = monotonicNow();
+    int32 failed = same(got: outcome(r: c.reconnect()), want: "ok", what: "asked for while there is no server");
+    string back = awaitEvent(events: events, kind: EventKind::Reconnected);
+    int64 took = from.elapsed().asMillis();
+    failed = failed + check(ok: back != "-" && took < 1000i64, what: "it comes sooner: ${took} ms");
+    failed = failed + check(ok: c.stats().reconnects == 1i64, what: "and is one, not two");
+    conn.close();
+
+    // An application that names servers and asks at every failure does not have it try without a pause. One of them takes a moment
+    // to fail, so that they are named while a round is under way.
+    DynamicArray<uint16> dead = freePorts(count: 2);
+    uint16 one = dead[0];
+    uint16 two = dead[1];
+    string three = "127.0.0.1:${one},".concat(other: server.address()).concat(other: ",127.0.0.1:${two}");
+    server.freeze();
+    config = configFor(url: three);
+    config.setOrdered(on: true);
+    config.setRetryOnFailedConnect(on: true);
+    _ = config.setConnectTimeout(timeout: ms(n: 50i64));
+    _ = config.setReconnectWait(from: ms(n: 400i64), to: secs(n: 8i64));
+    Connection eager = connectWith(config: config, what: "eager");
+    Client e = eager.client();
+    Events mine = e.events();
+    from = monotonicNow();
+    int32 tries = 0;
+    while (from.elapsed().asMillis() < 2000i64) {
+        if (awaitEvent(events: mine, kind: EventKind::ConnectFailed) == "-") { break; }
+        tries = tries + 1;
+        _ = e.setServers(urls: three);
+        _ = e.reconnect();
+    }
+    failed = failed + check(ok: tries >= 6 && tries <= 40, what: "asked at each failure it still waits: ${tries} attempts in 2 s");
+    eager.close();
+    return failed;
+}
+
+fn int32 askedInVain() {
+    Server server = Server.start(config: "");
+    Config config = quick(url: server.url());
+    config.setReconnect(on: false);
+    Connection conn = connectWith(config: config, what: "in vain");
+    Client c = conn.client();
+    int32 failed = same(got: outcome(r: c.reconnect()), want: "this connection is not to be made again: reconnecting is off (setReconnect)", what: "another connection where none is to be made");
+    failed = failed + same(got: outcome(r: c.setServers(urls: "nats://a,ws://b")), want: "a WebSocket URL is not supported: connect with nats:// or tls://", what: "a list with a server that is none");
+    failed = failed + same(got: outcome(r: c.setServers(urls: "")), want: "there is no server's URL", what: "a list of none");
+    failed = failed + check(ok: c.status() == Status::Connected && outcome(r: c.flush(timeout: secs(n: 5i64))) == "ok", what: "and the connection stays as it is");
+    conn.close();
+    failed = failed + same(got: outcome(r: c.reconnect()), want: "the connection is closed", what: "after the end");
+    return failed + same(got: outcome(r: c.setServers(urls: "nats://a")), want: "the connection is closed", what: "servers after the end");
+}
+
 // ---- A cluster ----
 
 fn string clusterConfig(uint16 self, uint16 a, uint16 b, uint16 c) {
     return "cluster { name: test, listen: \"127.0.0.1:${self}\", routes: [\"nats://127.0.0.1:${a}\", \"nats://127.0.0.1:${b}\", \"nats://127.0.0.1:${c}\"] }\nlame_duck_duration: \"30s\"\nlame_duck_grace_period: \"1s\"\n";
+}
+
+// Another server of the cluster each time, though one alone was named; and then to one outside, never to come back.
+fn int32 movesOn(const ref string cluster) {
+    Config config = quick(url: cluster);
+    Connection conn = connectWith(config: config, what: "moves on");
+    Client c = conn.client();
+    int32 failed = 0;
+    int32 i = 0;
+    while (i < 6) {
+        string was = c.server();
+        _ = c.reconnect();
+        string ok = outcome(r: c.flush(timeout: secs(n: 10i64)));
+        string is = c.server();
+        failed = failed + check(ok: ok == "ok" && is != was, what: "another server of the cluster: ${ok}, from ${was} to ${is}");
+        i = i + 1;
+    }
+    Server outside = Server.start(config: "");
+    _ = c.setServers(urls: outside.url());
+    failed = failed + check(ok: c.server() != outside.address() && c.status() == Status::Connected, what: "naming servers alone moves nothing");
+    i = 0;
+    while (i < 4) {
+        _ = c.reconnect();
+        string ok = outcome(r: c.flush(timeout: secs(n: 10i64)));
+        string is = c.server();
+        failed = failed + check(ok: ok == "ok" && is == outside.address(), what: "the server that was named, and none of those before: ${ok}, ${is}");
+        i = i + 1;
+    }
+    conn.close();
+    return failed;
 }
 
 fn int32 clusterTests() {
@@ -228,6 +394,7 @@ fn int32 clusterTests() {
     Instant from = monotonicNow();
     while (c.serverInfo().connectUrls().length() < 3 && from.elapsed().asMillis() < 10000i64) { sleep(d: ms(n: 50i64)); }
     int32 failed = check(ok: c.serverInfo().connectUrls().length() == 3, what: "a server tells of its cluster's others");
+    failed = failed + movesOn(cluster: a.url());
     // The one server configured goes: the connection finds another by itself.
     Events events = c.events();
     Connection far = connectTo(url: d.url());
