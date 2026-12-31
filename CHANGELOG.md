@@ -6,6 +6,11 @@ All notable changes to this package are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+**Worth having for whoever calls `close`: it could lose what had just been published** (see Fixed). A range of `^0.2.0` does not take this version,
+so change it to `^0.3.0`. Still needs **kama ≥ 0.9.1331**.
+
 ### Added
 - **Readers that take turns** (priority groups, from nats-server 2.11): `ConsumerConfig.setPriorityGroup` and `setPinTimeout`, and for each reader
   `ConsumeOptions.setGroup` or `FetchOptions.setGroup` with a `Turn`. One reader is served while others stand by (`Turn::Pinned`), some only when
@@ -20,7 +25,7 @@ All notable changes to this package are recorded here. The format follows
   and `sources`; `SourceInfo.error`, why a mirror or a source does not get on.
 
 ### Changed
-- `ConsumeOptions` is a resource and no longer a value, as it has the group's name: `b = a` moves it, and `copy a` copies it. `messagesWith` takes it by
+- `ConsumeOptions` is a resource and no longer a value, as it has the group's name. **Breaking**: `b = a` moves it, and `copy a` copies it. `messagesWith` takes it by
   `const ref`, so calls stay as they are, but for `options: give o`, which becomes `options: o`.
 - `Bucket.names` lists mirrors too. It goes by the names of the streams, `KV_…`, as nats.go will after its v1.56.0, so a stream of such a name that is no
   bucket is listed as well.

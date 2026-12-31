@@ -1,15 +1,15 @@
 # Roadmap
 
-Where this is, 2026-12-30: 0.2.0 is published: core NATS, JetStream, key-value buckets, object stores and services, requests with many
-answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. Done since,
-and in no version yet: readers of one consumer that take turns (priority groups), and buckets that mirror others or take from them. On kama v0.9.1331 (the floor and CI's pin). What each
-does is in [README.md](../README.md); this file has what comes next, and why things are as they are.
+Where this is, 2026-12-30: 0.3.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, requests with many
+answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. New since 0.2.0:
+readers of one consumer that take turns (priority groups), buckets that mirror others or take from them, and a `close` that loses nothing. On
+kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has what comes next, and why things are as
+they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
-On macOS arm64 everything passed on 2026-12-30, with mirrored buckets in it, on kama 0.9.1331: the unit tests, all 144 live runs (eighteen
-groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples. On 0.9.1392 the unit tests did, there and
-on Linux (`newest`, for `main` and for 0.2.0), and the live groups `mirror` and `kv`; the rest passed there the day before.
+On macOS arm64 everything passed on 2026-12-30, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 144 live runs (eighteen groups, nats-server
+2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
 
 **0.1.0 does not build on kama 0.9.1392**, which came out on the day it was published: what a copy constructor copies from is read-only there (its
 KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. `ci` has

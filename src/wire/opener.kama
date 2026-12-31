@@ -13,7 +13,7 @@ export { Opener, Link, Pool, connectLine };
 
 // This client's name and version, as monitoring shows them. The version is kama.json's: tools/test.sh compares them.
 comptime string LANG = "kama";
-comptime string VERSION = "0.2.0";
+comptime string VERSION = "0.3.0";
 
 comptime isize READ_BYTES = 32768;
 

@@ -1,6 +1,6 @@
 {
   "name": "@kama/nats",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT OR Apache-2.0",
   "description": "NATS client in kama: publish, subscribe, request and reply, queue groups, JetStream, key-value buckets, object stores, and services",
   "repository": "https://github.com/cosmic-canopy/kama-nats",
