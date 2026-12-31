@@ -370,14 +370,16 @@ fn int32 scheduleClusterTests() {
         isize sent = 0;
         while (sent < 100 && from.elapsed().asSecs() < 25i64) { sleep(d: ms(n: 200i64)); sent = counted(js: js, filter: "s.out.${round}.*").length(); }
         servers[k].launch();
-        // The one that is back sends none of them again.
+        // The one that is back sends none of them again. The next leader may take some seconds to remove them after they were sent (2.12.15).
         sleep(d: ms(n: 1500i64));
+        from = monotonicNow();
+        isize waiting = counted(js: js, filter: "s.plan.${round}.*").length();
+        while (waiting > 0 && from.elapsed().asSecs() < 15i64) { sleep(d: ms(n: 200i64)); waiting = counted(js: js, filter: "s.plan.${round}.*").length(); }
         Map<string, uint64> all = counted(js: js, filter: "s.out.${round}.*");
         int32 twice = 0;
         foreach (string s in all) { if (all.getRef(key: s) != 1ui64) { twice = twice + 1; } }
         sent = all.length();
         failed = failed + check(ok: sent == 100 && twice == 0, what: "each of a hundred is sent once though the leader died: ${sent}, and ${twice} more than once, round ${round}");
-        isize waiting = counted(js: js, filter: "s.plan.${round}.*").length();
         failed = failed + check(ok: waiting == 0, what: "and none of them is left: ${waiting}");
         round = round + 1;
     }
