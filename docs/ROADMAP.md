@@ -4,13 +4,13 @@ Where this is, 2026-12-31: 0.3.0 is finished: core NATS, JetStream, key-value bu
 answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. New since 0.2.0:
 readers of one consumer that take turns (priority groups), buckets that mirror others or take from them, and a `close` that loses nothing. Done
 since, and in no version yet: another connection when a client asks for it, to the same servers or to others; consumers that begin again;
-messages that a stream sends later; and publishing to a stream that takes less time. On kama v0.9.1392 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
+messages that a stream sends later; publishing to a stream that takes less time; and connections over WebSocket. On kama v0.9.1392 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
 what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
-On macOS arm64 everything passed on 2026-12-31, on kama 0.9.1392: the unit tests, all 168 live runs (21 groups, nats-server 2.11, 2.12, 2.14 and
-2.15, debug and release), the README's programs and the examples.
+On macOS arm64 everything passed on 2026-12-31, on kama 0.9.1392: the unit tests, all 176 live runs (22 groups, nats-server 2.11, 2.12, 2.14 and
+2.15, debug and release), 152 more over `ws://` and as many over `wss://`, the README's programs and the examples.
 
 **0.1.0 does not build on kama 0.9.1392**, which came out on the day it was published: what a copy constructor copies from is read-only there (its
 KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. `ci` has
@@ -25,13 +25,12 @@ sources that `tools/test.sh` compiles; to move the unit tests is a change of its
 ## Next, in the order agreed on 2026-12-30
 
 This package was held against the sources of the seven official clients that day (Go, Rust, JavaScript, Java, .NET, Python, C), by reading
-and searching them, not by running them. All they have in common is here, but for what the first line says. What it lacks beside that is a past:
+and searching them, not by running them. All they have in common is here, WebSocket since 2026-12-31 (the C client has none). What it lacks beside that is a past:
 [how fast it is](#how-fast-it-is) is known since 2026-12-31, and it has run [for a night](#a-long-run), which is not months of use.
 
 | | what | notes |
 |---|---|---|
-| 1 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too. [Where it starts](#where-it-starts) |
-| 2 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+| 1 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 **Before the next release, another long night**: `tools/soak.sh --hours 8`. The one there was ran the code from before publishing to a stream was
 made faster, which changed how each request is made; that code has had half an hour of it. Best once kama's work on `const` is in (below), as that
@@ -49,59 +48,12 @@ It is also to replace the second, read-only types, `ConstView` and `UnsafeConstP
 2. In a quiet hour, `tools/bench.sh --rust --also <the build from before>`. The hour is quiet when nats.go comes out as in [the table](#how-fast-it-is).
 3. New tables here, and the README's sentence on speed after them.
 
-WebSocket does not wait for it.
-
 **One request at a time** is where async-nats is ahead ([the Rust client](#the-rust-client)). To follow it, whoever waits for an answer would have to do
-the driver's work meanwhile. That goes against the first decision below, so it is the owner's to decide, and not before WebSocket.
-
-### Where it starts
-
-WebSocket. On 2026-12-31 the four servers were asked over raw sockets, without any library (`websocket { listen: …, no_tls: true }`, and one with TLS
-and compression), and the six official clients that have it were read. Nothing is written yet.
-
-**What the servers do**, 2.11.17, 2.12.15, 2.14.11 and 2.15.4 alike but where it says so:
-
-- *The upgrade* is answered with 101 and the right `Sec-WebSocket-Accept`, whatever the path. INFO comes after it, in a frame of its own.
-- *What they send* is binary frames without a mask, never in fragments. A message of 1 MB came as one frame of 1,000,019 bytes, and 20,000 small ones in
-  about 200 frames of up to 13 KB. None was cut by the end of a frame, but nothing promises that.
-- *What they take*: a message in two frames, a frame in fragments, text frames, empty ones. A frame without a mask ends the connection, now and
-  then with a CLOSE that says so.
-- *PING* is answered with the same bytes, and CLOSE with CLOSE. A server that is killed sends none.
-- *An error* comes as `-ERR`, as over TCP, and then in a CLOSE: 1008 for a refused login, 1009 for a message that is too large.
-- *INFO* names the cluster's WebSocket addresses in `connect_urls`, without a scheme. A server in lame duck mode says so in INFO, as over TCP.
-- *Compression* has to be on in the server and asked for by the client. Then INFO is compressed already.
-- *The wrong port* is easy to know: a WebSocket client on the NATS port gets `INFO {`, and a NATS client on the WebSocket port, or `ws://` where TLS is
-  on, an HTTP answer with 400. `wss://` where there is no TLS fails in the handshake. The error should say which it was.
-
-**What the official clients do:** port 80 for `ws://` and 443 for `wss://` when there is none. Go, Rust and Python refuse a list that mixes WebSocket with
-others. Go, Java, .NET and Python take HTTP headers from the application, Go also from a function that is called at each connect. Compression is off unless
-asked for, in Go and Python; Rust has none. Rust refuses `ws://` when TLS is asked for. Go refuses a frame of more than 8 times `max_payload`, or 64 MiB.
-
-**How it fits in here:**
-
-- *One more `Transport` over a `Transport`*, as `src/secure/transport.kama` is: TCP, TLS for `wss://`, the upgrade, frames. What is above it takes bytes,
-  wherever they are cut. TLS then always comes before INFO, so `Opener.greet` has to do for `wss://` what it does for a handshake that comes first.
-- *Bytes that came with the 101* belong to the first frame and must not be lost; `hasBufferedInput` has to tell of them.
-- *A mask needs a copy*, since what is to be written may not be changed: in pieces of 64 KiB, say, as Python has them. Each has random bytes of its own,
-  which nobody may foresee (RFC 6455). `write` answers with how much of the message it took, and `flush` sends the rest, as over TLS, so that nothing
-  is sent twice after a loss.
-- *`Link.isDry`* takes a short read for the last one unless there is TLS. Here it is only the end of a frame, so it has to be told.
-- *Sizes are checked before anything is reserved for them*, as everywhere, and a path or a header may carry a login: neither goes into an error.
-- *std has* SHA-1, base64 and random bytes. What refuses `ws://` today is `src/url.kama`, with a line in `tests/unit/url_test.kama` and one in the live
-  group `reconnect`.
-- *To be tested*: a live group with every kind of use over `ws://` and `wss://`, with a reconnect, a cluster and a lame duck; and on loopback a server
-  that is played: frames cut anywhere, fragments, a PING within them, sizes that lie, a CLOSE, an answer that is no upgrade.
-
-**To be decided**, with what is recommended:
-
-1. *Compression*: not in the first version. It is off by default everywhere, and costs both sides processor time.
-2. *A path in the URL, and HTTP headers* (`Config.setWebSocketHeader`): yes, from the start, for whoever needs WebSocket often has a proxy between. The
-   path counts for servers that INFO tells of too, or a cluster behind a proxy is lost at the first reconnect; Go needs `ProxyPath` for that.
-3. *A list that mixes WebSocket with others*: refused, in `Config` and in `setServers`.
+the driver's work meanwhile. That goes against the first decision below, so it is the owner's to decide.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
-(server 2.14): it is a protocol of its own.
+(server 2.14): it is a protocol of its own. Nor, for now, [compression over WebSocket](#websocket).
 
 ## How fast it is
 
@@ -258,6 +210,36 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   meanwhile, the end is `Disconnected`: some may have been missed.
 - **Header names are case-sensitive**, as in nats.go and unlike HTTP.
 - **Post-quantum nkeys are refused** by name: `@kama/sodium` has no such signature yet.
+
+### WebSocket
+
+RFC 6455 is the authority. What the servers do was seen on 2.11.17, 2.12.15, 2.14.11 and 2.15.4, which are alike in it, and read in their source; six of
+the official clients have it, and were read.
+
+- **It is one more `Transport` over a `Transport`**, as TLS is, in `src/websocket/`. What is above takes bytes, wherever they are cut; the driver knows
+  nothing of it.
+- **A frame is written whole before the next is taken**: 64 KiB at most, copied, as it has to be masked. `write` tries the socket once for what it took. When
+  that fails it says so at the next call, not at this one: an error after a part went out would have the rest of the connection's code
+  send that part again.
+- **What INFO says of TLS is not looked at here.** It is what the server's port for NATS wants, and comes over WebSocket too. TLS is there before the
+  first word, or not at all.
+- **A server that is told of gets the kind, the path and the headers of the one that told of it.** INFO names the cluster's ports for WebSocket, without a
+  scheme. Without the path a cluster behind a proxy is lost at the first reconnect; in Go it has to be said again (`ProxyPath`).
+- **A list with servers of both kinds is refused** (the owner), as in Go, Rust and Python: each server tells only of ports of its own kind, so what is known of
+  a cluster would change with every connection. `setServers` may go from one kind to the other, since what was known is forgotten then.
+- **HTTP headers are fixed, or asked for at each connect** (the owner): Go, Java and .NET have both. What the request needs itself cannot be set, nor can
+  `Nats-No-Masking`: the server would then take our masked frames as they are. A `User-Agent` is sent, as some gateways refuse who has none.
+- **`setTls` with `ws://` means TLS**, as with `nats://`, and as in Go and Python. Rust and .NET refuse it.
+- **No path, no query and no header's value is in an error**, nor is anything a proxy answers but its number: it likes to repeat the path.
+- **Not compressed** (the owner): off unless asked for in every client that has it. It costs both sides processor time, and it is where the server is
+  strict: a compressed message may be 8 times `max_payload` at most. One that is not may be of any size, so 64 KiB is right for a small `max_payload` too.
+- **Masked, always**, though the server would do without for who asks. No official client asks, and a proxy may not take it. The loop that
+  puts the mask over what is sent goes by raw pointers, as the C compiler then has it do many bytes at once.
+- **A PONG goes between two frames**, and only the last PING has one (RFC 6455, 5.5.3), so a server that sends them without end fills nothing.
+- **What a server sent before its CLOSE is read first**, as `-ERR` says more than the 1008 or 1009 after it. A CLOSE of 1000 or 1001 is the end of the stream,
+  like any other; one of another code is the error.
+- **`Connection` in the answer may have several words**, as a proxy may send them; Go wants exactly one.
+- **`nats://` to a port for WebSocket times out**, and nothing better can be said: such a server waits to be spoken to for as long as one likes.
 
 ### JetStream
 
@@ -528,10 +510,12 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   nkey vectors are OpenSSL's. The driver runs against a server that is played on loopback, slow or odd as no real one is
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
   worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
-- `tools/test-integration.sh`: 21 groups against four server versions, debug and release. They kill and restart servers under load, close
+- `tools/test-integration.sh`: 22 groups against four server versions, debug and release. They kill and restart servers under load, close
   connections and ask for others while messages pour in, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster
   of three, kill and freeze it under those who publish batches and then read back what was kept, kill it just before a hundred schedules are due,
   and let credentials expire and be renewed. One of them, `soak`, is a short form of the next.
+  With `--over ws` or `--over wss` the same tests reach their servers over WebSocket, but for the three groups that are about ports; `websocket` has what
+  is its own: each wrong port, a login in a cookie, from TCP to WebSocket and back, and a proxy that wants a path, and a new token at every connect.
 - `tools/soak.sh --hours 8`, begun by hand and at night: [A long run](#a-long-run). It stops by itself when something is wrong, when nothing moves, or when
   memory or the disk runs short.
 - `tools/bench.sh`, by hand: [How fast it is](#how-fast-it-is). Its programs are `bench/` and `bench/rust`, projects of their own that are not published. CI has no limits
@@ -542,6 +526,9 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   other. The server takes the configurations of the two for the same.
 - Once, by hand, on 2026-12-29, with the same CLI: `nats micro list`, `ping`, `info`, `request` and `stats` against a service of this
   package, and `Discovery` against the CLI's own demo service.
+- Once, by hand, on 2026-12-31: `wss://` through Apache 2.4.67, which ended the TLS, wanted a path and a token, and passed the rest on to a server's port for
+  WebSocket; a wrong token, a wrong path and none were each refused in the right words. And through a forwarder that hangs up after 3 silent seconds: with
+  `setPing` at 1 s the connection lived, and without it was lost and made again.
 - `tools/check-readme.sh` and `tools/check-examples.sh`: every program a reader may copy.
 - **`ci` pins the compiler and the dependencies; `newest` has the newest of both**, as somebody who starts today gets them. `ci` is red
   only by a commit, and `newest` by what others release. It runs `tools/test.sh`, on a push and by hand, for `main` and for the last
