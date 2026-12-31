@@ -294,7 +294,8 @@ type resource StreamInfo implements Sendable, Copyable<This>(bare: give) {
         foreach (const ref string n in names) { all.put(key: copy n, value: s.count(name: n)); }
         return give all;
     }
-    // The server that leads it; "" when it is not in a cluster.
+    // The server that leads it; "" when it is not in a cluster. In a cluster "" says that whoever answered knows of no leader: a server that
+    // is just back does so for a second or more, with what the stream held when it went (seen on nats-server 2.12 and 2.14).
     public const fn string leader() { return this.f.inner(name: "cluster").text(name: "leader"); }
     public const fn DynamicArray<ReplicaInfo> replicas() {
         DynamicArray<ReplicaInfo> all = DynamicArray.empty();

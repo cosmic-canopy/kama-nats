@@ -9,7 +9,9 @@ fn Duration ms(int64 n) { return Duration.fromMillis(ms: n); }
 
 // The server's side of one connection. It answers PING, and counts the messages published to "p".
 type resource Peer implements Sendable {
-    TcpListener listener;
+    // Closed once its one client is in. One that connects while it closes may be left on Linux with neither an answer nor a reset (28 of
+    // 112,506), and then waits for the whole connect timeout.
+    DynamicArray<TcpListener> door;
     string mode;
     // It reads nothing after the greeting until this says so, or its sender is gone.
     Optional<Receiver<int64>> gate;
@@ -20,7 +22,7 @@ type resource Peer implements Sendable {
     string kilobyte = "";
     // Where the request to "q" is to be answered, in the mode "tardy".
     string asked = "";
-    ctor make(TcpListener listener, string mode, Optional<Receiver<int64>> gate, Sender<int64> done) { this.listener = give listener; this.mode = give mode; this.gate = give gate; this.done = give done; }
+    ctor make(TcpListener listener, string mode, Optional<Receiver<int64>> gate, Sender<int64> done) { this.door = DynamicArray.empty(); this.door.add(item: give listener); this.mode = give mode; this.gate = give gate; this.done = give done; }
     friend startHeld[make];
     friend serve[run];
 
@@ -34,7 +36,8 @@ type resource Peer implements Sendable {
         return true;
     }
     unsafe fn void run() {
-        TcpStream c = match (this.listener.accept()) { case Ok(value: s): give s; case Err(error: e): { return; } };
+        TcpStream c = match (this.door[0].accept()) { case Ok(value: s): give s; case Err(error: e): { return; } };
+        this.door.clear();
         string info = "INFO {\"server_id\":\"X\",\"version\":\"2.15.4\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n";
         if (this.mode == "slowly") { sleep(d: ms(n: 500i64)); }
         _ = this.say(to: c, text: info);

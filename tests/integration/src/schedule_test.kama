@@ -370,16 +370,14 @@ fn int32 scheduleClusterTests() {
         isize sent = 0;
         while (sent < 100 && from.elapsed().asSecs() < 25i64) { sleep(d: ms(n: 200i64)); sent = counted(js: js, filter: "s.out.${round}.*").length(); }
         servers[k].launch();
-        // The one that is back sends none of them again. The next leader may take some seconds to remove them after they were sent (2.12.15).
+        // The one that is back sends none of them again.
         sleep(d: ms(n: 1500i64));
-        from = monotonicNow();
-        isize waiting = counted(js: js, filter: "s.plan.${round}.*").length();
-        while (waiting > 0 && from.elapsed().asSecs() < 15i64) { sleep(d: ms(n: 200i64)); waiting = counted(js: js, filter: "s.plan.${round}.*").length(); }
         Map<string, uint64> all = counted(js: js, filter: "s.out.${round}.*");
         int32 twice = 0;
         foreach (string s in all) { if (all.getRef(key: s) != 1ui64) { twice = twice + 1; } }
         sent = all.length();
         failed = failed + check(ok: sent == 100 && twice == 0, what: "each of a hundred is sent once though the leader died: ${sent}, and ${twice} more than once, round ${round}");
+        isize waiting = counted(js: js, filter: "s.plan.${round}.*").length();
         failed = failed + check(ok: waiting == 0, what: "and none of them is left: ${waiting}");
         round = round + 1;
     }
@@ -387,10 +385,18 @@ fn int32 scheduleClusterTests() {
     conn.close();
     return failed;
 }
-// How many messages each subject has; none when the stream does not answer in time.
+// How many messages each subject has. Not by the word of a server that knows no leader: one that is just back answers too, with what the
+// stream had when it went.
 fn Map<string, uint64> counted(ref JetStream js, const ref string filter) {
     Instant from = monotonicNow();
     Result<StreamInfo, NatsError> r = js.streamInfoWith(name: "S", filter: filter);
     while (again(r: r, from: from)) { r = js.streamInfoWith(name: "S", filter: filter); }
-    return must(r: give r, what: "streamInfoWith").subjects();
+    StreamInfo seen = must(r: give r, what: "streamInfoWith");
+    while (seen.leader() == "" && from.elapsed().asSecs() < 30i64) {
+        sleep(d: ms(n: 50i64));
+        r = js.streamInfoWith(name: "S", filter: filter);
+        while (again(r: r, from: from)) { r = js.streamInfoWith(name: "S", filter: filter); }
+        seen = must(r: give r, what: "streamInfoWith");
+    }
+    return seen.subjects();
 }
