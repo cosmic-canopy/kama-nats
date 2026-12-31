@@ -8,8 +8,8 @@ does is in [README.md](../README.md); this file has what comes next, and why thi
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
 On macOS arm64 everything passed on 2026-12-30, with mirrored buckets in it, on kama 0.9.1331: the unit tests, all 144 live runs (eighteen
-groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples. On 0.9.1392 the unit tests did, and the
-live groups `mirror` and `kv`; the rest passed there the day before.
+groups, nats-server 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples. On 0.9.1392 the unit tests did, there and
+on Linux (`newest`, for `main` and for 0.2.0), and the live groups `mirror` and `kv`; the rest passed there the day before.
 
 **0.1.0 does not build on kama 0.9.1392**, which came out on the day it was published: what a copy constructor copies from is read-only there (its
 KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which was not a `const fn`. 0.2.0 builds on both. `ci` has
@@ -29,7 +29,7 @@ beside that is a past: nobody has measured how fast it is, or run it for days.
 
 | | what | notes |
 |---|---|---|
-| 1 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone; here it takes `setField` and a header, untried. Servers chosen while it runs (Go, Rust, Python) belong with the first |
+| 1 | Reconnect when asked, reset a consumer, scheduled messages | all seven have the first two. Of the third .NET has the stream's setting alone. Servers chosen while it runs (Go, Rust, Python) belong with the first, and so does what `close` loses. [Where it starts](#the-first-of-them-where-it-starts) |
 | 2 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
 | 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
 | 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
@@ -37,6 +37,102 @@ beside that is a past: nobody has measured how fast it is, or run it for days.
 **Known to be wrong, and small:** an object store whose stream mirrors another's without renaming opens and seems empty, as mirrored buckets
 did: tried on 2.15.4, with an object of 2 messages in the mirror and none in `list`. One that renames (`$O.near.>` to `$O.far.>`) is read. No
 ADR says what a mirrored store is; to refuse it with a word is the least.
+
+### The first of them: where it starts
+
+On 2026-12-30 the seven clients, ADR-51 (schedules) and ADR-60 (resets) were read, and all four servers were asked by a program that is not
+kept: 2.11.17, 2.12.15, 2.14.11 and 2.15.4. In this order, as the second step needs the first.
+
+#### 1. Leave a server without losing anything
+
+**`Connection.close` loses what was just published, when much is coming in at that moment.** 2,000 messages of 1 KB published and then `close`,
+while the server sent the same connection 6 MB: in 5 to 7 rounds of 15 some never arrived, up to 1,677 of them, on every server. With nothing
+coming in none was lost (60 rounds), nor with a `flush` first (60 rounds). They were written, as `close` promises, but no more than that:
+most likely a socket that is closed with bytes unread is reset, and the server drops what it had not read. `drain` flushes, and is not concerned.
+
+**Whoever goes takes messages of a queue group along.** Two in a group, 14,000 messages of 1 KB, one of them closes in the middle: 135 to 2,578 were
+seen by neither, in all 28 rounds. When it unsubscribed and waited for a PONG before it closed, none, in all 28.
+
+So there is one way to leave, for `close` and for the reconnect: write what was published, UNSUB everything but the inbox of the requests, PING, go on
+reading until the PONG, for 2 s at most, and only then close the socket. None of the official clients was seen to do as much: Go writes what it has and closes, Java can
+be told to flush first.
+
+- *What it is worth to JetStream's readers is to be tried*: a server that is told UNSUB should drop their pull requests, and hand no message to
+  a socket that is gone, where it would wait for its ack wait.
+- *A server that says nothing* costs the 2 s, as it does now when it does not read. `wire_test.kama` is the place to play one.
+
+#### 2. Reconnect when asked, and other servers
+
+What it is for: a login that must be shown again, clients to be spread over a cluster anew, a move to another cluster. The parts are here:
+`Core.lose` and `Core.open` do the rest, the login is read at every connect, and `Pool` has the present server last, so that another is tried first.
+
+**To be decided**, with what seems right now:
+
+- *`Client.reconnect()` returns at once*, as in all but Java, which waits for the new server. `Closed` when the connection is over. With `setReconnect(false)` it is refused
+  (`Usage`): in JavaScript the connection then ends for good, and in Python nothing happens, without a word.
+- *A `flush` after it waits for the new server.* So `Core` must know under its lock that it is leaving, and keep such a flush in `later`. That is
+  also how a caller waits until it is done.
+- *A request that waits goes on waiting*, as after any loss. Go fails them all. One that is answered before the PONG has its answer.
+- *While there is no server, it ends the wait between two rounds*, as in Go, but never one shorter than the first (`setReconnectWait`, 100 ms), and the
+  next is as long as it would have been. Otherwise a program that calls it at each `ConnectFailed` tries without a pause.
+- *The events are `Disconnected`*, which says that it was asked for, *and `Reconnected`.*
+- *`Client.setServers(urls:)` takes what `Config.parse` takes*, and changes nothing when one is wrong. It counts from the next connect on; `reconnect()` after it
+  makes that now. The driver owns `Pool`, so the list goes by way of `Core`.
+- *A server that was reached over TLS, or was to be, stays so* when it is named again as `nats://`: the login would go out in the clear.
+- *What the old server tells of its cluster is no longer listened to* once the list was changed, until there is a new connection. Otherwise a move to
+  another cluster brings the old one's servers along. In Go it does, unless discovery is off.
+- The README is to say that a server in lame duck mode sends its clients away a few at a time, and that a `reconnect()` at every `LameDuck` has them
+  all come at once.
+
+#### 3. Reset a consumer
+
+`$JS.API.CONSUMER.RESET.<stream>.<consumer>`, from 2.14 on. 2.14 and 2.15 did the same in everything:
+
+- **Without a number** it begins after the last acknowledged: what was delivered and not acknowledged comes again, as if for the first time, also with
+  `max_deliver` 1. **With one** it goes there, forward or back, if the consumer delivers all or from a start; else 10204, as for one before that start.
+- **2.11 and 2.12 do not answer, and 2.14 and 2.15 do not when there is no such consumer or stream.** Each is a timeout.
+- **A number past the end is taken without a word**, and all that comes before it is skipped. A reset without a number does not bring it back.
+- **In a stream with interest retention, what is skipped is deleted**, once every consumer is past it. In a work queue it stays, and
+  nobody gets it until a reset back.
+- *A late `ack`* of what was delivered before settles the message if it was delivered again since. If not, it counts for nothing, `ackSync` is a timeout, and
+  the message comes again.
+- A `Messages` that is being read goes on from the new place, and an `OrderedMessages` whose consumer is reset by somebody else missed nothing
+  and had nothing twice.
+
+**To be decided:** `resetConsumer(stream:, name:)` and `resetConsumerTo(stream:, name:, sequence:)`, both with a `ConsumerInfo`, whose place is the answer's
+`reset_seq`. 0 is refused, as for the server it means no number. After a timeout two questions, so that the error says what it was: `CONSUMER.INFO`
+(not there), then the `api.level` of `$JS.API.INFO` (1, 3, 4 and 5 on the four; below 4 it is too old). If neither, it stays `Timeout`: it may have been done.
+The comment is to name the three silent ones: past the end, interest retention, and what a reader had asked for ahead, which it still hands out.
+
+#### 4. Scheduled messages
+
+A message with a `Nats-Schedule` header stays in the stream, and the server puts copies of it on another subject there: once (`@at`, 2.12), or again and
+again (`@every`, cron, 2.14). What goes wrong without a word:
+
+- **2.11 keeps it as any other message, and it never fires.** The stream's `allow_msg_schedules` is dropped as quietly.
+- **2.12 ignores `Nats-Schedule-Source` and `-Rollup`**: with a source it sent the schedule's own text. `@every` and cron it refuses as "pattern is invalid".
+- **What a schedule makes is not published, only stored**: a core subscription on its subject has nothing, a consumer does.
+- **A schedule that is changed under the same `Nats-Msg-Id` is not changed**: the second is a duplicate, and the first fires.
+- **A consumer of the whole stream is given the schedules too**, and in a work queue its `ack` ends one (ADR-51).
+- *Ending one that is not there*, or has fired, is no error, unless the publish that ends it expects the schedule's sequence (then 10071). 2.12 also takes one that
+  ends itself, which later ones refuse (10212).
+
+And what is as one would hope: `@at` is kept to the millisecond (Go cuts it to the second, and so fires early); the id and the expectations of the schedule are not
+in what it makes, its other headers are; a purge of its subject ends it. `@every` keeps to full seconds. The setting is refused beside `Discard.New`, and cannot be
+turned off again (10052 for both).
+
+**One question tells the four cases apart**, and nothing is kept: a publish with `Nats-Schedule: @every 1s`, no target, and `Nats-Expected-Last-Msg-Id: -`. 10070 is a server
+without schedules, 10188 a stream without the setting, 10189 one that has only `@at`, 10190 one that has all. The one for batches (`Nats-Expected-Stream`) does
+not work here: that is looked at first.
+
+**To be decided**, with what seems right now:
+
+- *A call of its own*, `JetStream.schedule(…)` with a `Schedule` (`at`, `every`, `cron`; a target, a life, a source, a time zone), and not more
+  `PublishOptions`: those also go with `startPublish`, where nobody would ask the question first. It costs a round trip, as for a batch.
+- *`StreamConfig.setAllowSchedules`.*
+- *To end one*: a purge of its subject, whose count says whether there was one; and an option for the publish that ends it in the same step, with the
+  sequence it expects. A schedule that is to end itself is refused here.
+- *To be tried first:* a stream in a cluster whose leader dies before the time comes, and a server that was down when it came.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
