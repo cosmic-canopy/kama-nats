@@ -104,15 +104,20 @@ type resource Telling {
         while (!this.over) {
             DynamicArray<uint8> out = DynamicArray.empty();
             borrow this.core.lock().value() as c { c.takeOut(into: out); c.setWriting(left: 0i64); }
+            // The request whose headers are being read.
+            string subject = "";
+            string to = "";
             foreach (string line in textOf(bytes: out.view()).split(separator: "\r\n")) {
                 DynamicArray<string> w = words(text: line, separator: " ");
                 if (line.startsWith(prefix: "SUB ")) { string id = copy w[w.length() - 1]; this.mux = numberIn(s: id); }
                 if (line.startsWith(prefix: "PUB stop ")) { this.over = true; }
                 else if ((line.startsWith(prefix: "PUB ") || line.startsWith(prefix: "HPUB ")) && w.length() >= 4) {
                     _ = this.notes.send(item: copy w[1]);
-                    this.answer(subject: w[1], to: w[2]);
+                    if (line.startsWith(prefix: "PUB ")) { this.answer(subject: w[1], to: w[2]); } else { subject = copy w[1]; to = copy w[2]; }
                 }
                 if (line.startsWith(prefix: "Nats-Expected-Last-Subject-Sequence: ")) { _ = this.notes.send(item: line.substring(start: 37, end: line.length())); }
+                // The end of the headers. Whoever has the answer reads the notes, so they are complete by then.
+                if (line.length() == 0 && to.length() > 0) { this.answer(subject: subject, to: to); to = ""; }
             }
             sleep(d: Duration.fromMillis(ms: 1i64));
         }
