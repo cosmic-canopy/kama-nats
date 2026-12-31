@@ -241,6 +241,8 @@ type resource Shelf implements Sendable {
         if (what == "behind") { this.staleBody = copy this.bodies[this.lastOf(subject: x)]; this.rival(subject: x, name: "x"); }
         if (what == "expired") { _ = this.purge(subject: "$O.b.C.".concat(other: this.described(subject: x).text(name: "nuid")), before: 1000000ui64, one: true); }
         if (what == "clustered") { this.clustered = true; return; }
+        // It is said to be larger than any memory.
+        if (what == "boasts") { isize i = this.lastOf(subject: x); Fields f = fieldsIn(s: this.bodies[i]); f.setCount(name: "size", value: 1152921504606846976ui64); this.bodies[i] = f.json(); }
         this.trouble = give what;
     }
     unsafe fn void published(string subject, string reply, string head, string body) {
@@ -472,6 +474,11 @@ fn int32 gets(ref DynamicArray<Isolate> running) {
     failed = failed + same(got: gotten(s: s, name: "x").concat(other: ", ").concat(other: tell(c: c, subject: "batch", text: "")), want: "large chunks, 64", what: "large chunks are asked for a few at a time");
     _ = putAs(s: s, name: "x", text: "aaaabbbbcc", fails: false);
     failed = failed + same(got: gotten(s: s, name: "x").concat(other: ", ").concat(other: tell(c: c, subject: "batch", text: "")), want: "aaaabbbbcc, 500", what: "and small ones many at a time");
+    // Room for it is made once: a program that read a hundred of 10 MB had 648 MB of pieces that were outgrown.
+    isize held = match (s.getBytes(name: "x")) { case Ok(value: o): match (o) { case Some(value: b): b.capacity(); case None: -1; }; case Err(error: e): -1; };
+    failed = failed + check(ok: held == 10, what: "an object of 10 bytes takes ${held}");
+    _ = tell(c: c, subject: "arm", text: "boasts");
+    failed = failed + same(got: gotten(s: s, name: "x"), want: "aaaabbbbcc", what: "an object that is said to be larger than any memory");
     _ = putAs(s: s, name: "x", text: "aaaabbbbcc", fails: false);
 
     _ = tell(c: c, subject: "arm", text: "lost");

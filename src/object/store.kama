@@ -26,6 +26,8 @@ comptime int32 IN_PROCESS = 10158;
 comptime int32 ROUNDS = 50;
 // How many links may lead to one another. They are made to lead to objects, and an object can become a link later.
 comptime int32 HOPS = 8;
+// How much room is made for an object before it has come.
+comptime uint64 AHEAD = 67108864ui64;
 
 // What a bucket is made of: no limits, on disk, unless set.
 type resource ObjectStoreConfig implements Sendable, Copyable<This>(bare: give) {
@@ -392,7 +394,10 @@ type resource ObjectStore implements Sendable, Copyable<This>(bare: give) {
         Result<Optional<ObjectReader>, NatsError> got = this.get(name: name);
         Optional<ObjectReader> found = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
         ObjectReader r = match (give found) { case Some(value: x): give x; case None: { return Result::Ok(value: Optional::None); } };
-        DynamicArray<uint8> all = DynamicArray.empty();
+        // In one piece rather than in ever larger ones, but no more on the word of whoever put it than this; what comes makes room for itself.
+        uint64 size = r.info().size();
+        if (size > AHEAD) { size = AHEAD; }
+        DynamicArray<uint8> all = DynamicArray.withCapacity(capacity: cast<isize>(size));
         while (true) {
             Result<Optional<DynamicArray<uint8>>, NatsError> next = r.next();
             Optional<DynamicArray<uint8>> o = match (give next) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
