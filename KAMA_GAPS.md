@@ -80,6 +80,23 @@ Line 7, the same call with a free function, infers it.
 
 **Workaround:** the turbofish, `must::<int32>(r: Maker::build())`.
 
+### KNA-7 · LOW · `as` does not take away the name it renames, when that is of the same module
+
+`src/other.kama` has `export { words };` and `fn int32 words() { return 7; }`. Beside it, `src/main.kama`:
+
+```kama
+import { words as partsOf };
+fn int32 twice(int32 words) { return words + words; }
+fn uint8 main() { return cast<uint8>(twice(words: partsOf()) - 14); }
+```
+
+> 2:0: error: parameter `words` has the name of a function in scope — kama has no shadowing, so one name means one thing; rename it
+
+`words()` can be called there too, beside `partsOf()`. Without the import neither is so: the parameter is fine, and the call is refused as not
+imported. With a function of another module (`import { std::digest::crc32::crc32 as sum };`) the first name is gone, as it should be.
+
+**Workaround:** another name for the parameter.
+
 ### KNA-3 · MED · A package's own tests cannot reach its internal modules
 
 A library `gaplib` with `"hidden": { "visibility": "internal" }`, and its tests as a project of their own with

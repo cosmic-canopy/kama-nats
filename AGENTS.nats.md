@@ -44,13 +44,14 @@ tools/test.sh                            # hermetic, seconds
 tools/test-integration.sh [group…]       # live; --server V and --mode debug|release narrow it
 tools/check-readme.sh; tools/check-examples.sh
 tools/soak.sh --hours 8                  # by hand, at night: everything at once, on a cluster that loses its servers
+tools/bench.sh                           # by hand, about 35 s: how fast it is, beside nats.go; with nothing else running
 ```
 
 - `newest` in GitHub's Actions is `tools/test.sh` on kama's newest release with the newest dependencies, on a push and by hand, for `main` and for the
   last release's tag; `ci` has what is pinned. `main` red: something is to be changed here, or it is kama's and goes in KAMA_GAPS.md. Only
   `last release` red: a version is due. What it tested is in its annotation. Nothing here runs by the clock, and nothing is to: the
   owner does not want it.
-- The whole live matrix is 168 runs, and takes about 3 minutes with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
+- The whole live matrix is 168 runs, and takes about 5 minutes with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
 - CI runs the README's programs and the examples on every server, and the two scripts take 2.15.4 unless told: after a change to either,
   run them with `--server 2.11.17` too. What needs a newer server asks first whether it can.

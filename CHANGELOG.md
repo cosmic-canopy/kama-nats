@@ -24,6 +24,11 @@ All notable changes to this package are recorded here. The format follows
   0.2.0 on, and have none of it then.
 - A server that is named with `nats://` and was reached over TLS, as it required that, is not reached without TLS when the connection is made
   again. It was, if the server no longer offered it, and the login went out in the clear.
+- **Publishing to a stream is faster**: with 500 at a time, on one machine, a quarter more messages a second for less than half the processor time.
+
+### Fixed
+- `ObjectStore.getBytes` and `getText` took far more memory than the object needs, which macOS did not give back: a program that read a hundred
+  objects of 10 MB one after another came to 648 MB, and now stays at 30.
 
 ## [0.3.0] - 2026-12-30
 

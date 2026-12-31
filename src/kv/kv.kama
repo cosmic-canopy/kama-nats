@@ -317,7 +317,8 @@ type resource Bucket implements Sendable, Copyable<This>(bare: give) {
         return Result::Ok(value: Optional::Some(value: Entry.make(bucket: copy this.name, key: subject.substring(start: root.length(), end: subject.length()), value: give m.intoData(), revision: revision, time: time, operation: what)));
     }
 
-    // Give a key a value, whatever it had. The answer is its revision.
+    // Give a key a value, whatever it had. The answer is its revision. After a `Timeout` it may still be stored later, over a newer
+    // value; `update` at a revision never is.
     public fn Result<uint64, NatsError> put(const ref string key, ConstView<uint8> value) {
         PublishOptions asIs = PublishOptions.make();
         return this.write(key: key, value: value, options: asIs);

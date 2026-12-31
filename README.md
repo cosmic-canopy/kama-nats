@@ -10,6 +10,9 @@ and nkey signatures from [`@kama/sodium`](https://github.com/cosmic-canopy/kama-
 > [roadmap](https://github.com/cosmic-canopy/kama-nats/blob/main/docs/ROADMAP.md). In 0.x, a minor version may break the
 > API. Needs **kama ≥ 0.9.1392**.
 
+In most things it is as fast as nats.go or faster, for less processor time and memory, as measured on macOS: here are
+[the numbers, and where it is slower](https://github.com/cosmic-canopy/kama-nats/blob/main/docs/ROADMAP.md#how-fast-it-is).
+
 ```json
 "dependencies": { "@kama/nats": { "version": "^0.3.0" } }
 ```
@@ -392,6 +395,9 @@ at, and read again when `isConflict()` says that somebody else was first. It tak
 `setAllowAtomicPublish(on: true)`, which `makeOrUpdate` can give to one that is there. Whoever reads both keys at that moment may still see one
 as it was and the other as it is.
 
+After a `Timeout`, a `put` may still be stored a while later, when a server that was stuck goes on, and then over a value that is newer.
+Where that matters, change the key with `update` at the revision that was read: a change that comes too late is refused.
+
 In a bucket that is replicated, or mirrored, `get` and `getMany` may be answered by a replica or a mirror that is a moment behind. `setReadFromLeader(on: true)`
 always reads what was last written; `getMany` then takes a request for each key, 64 at a time.
 
@@ -547,7 +553,7 @@ Everything that can fail answers `Result<…, NatsError>`, and `message()` puts 
 |---|---|
 | `Config`, `Subject`, `Usage`, `Value` | what was asked for is not valid; nothing was sent |
 | `MaxPayload` | larger than the server takes |
-| `Timeout` | no answer in time. A publish or a request **may have arrived** |
+| `Timeout` | no answer in time. A publish or a request **may have arrived**, or may yet |
 | `NoResponders` | nobody listens on that subject |
 | `PendingFull` | the connection cannot keep up, or has been away too long |
 | `Disconnected` | the connection was lost while waiting |
