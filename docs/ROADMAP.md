@@ -34,15 +34,22 @@ and searching them, not by running them. All they have in common is here, but fo
 | 2 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 **Before the next release, another long night**: `tools/soak.sh --hours 8`. The one there was ran the code from before publishing to a stream was
-made faster, which changed how each request is made; that code has had half an hour of it.
+made faster, which changed how each request is made; that code has had half an hour of it. Best once kama's work on `const` is in (below), as that
+changes the sources again.
 
 **Known to be wrong, and small:** an object store whose stream mirrors another's without renaming opens and seems empty, as mirrored buckets
 did: tried on 2.15.4, with an object of 2 messages in the mirror and none in `list`. One that renames (`$O.near.>` to `$O.far.>`) is read. No
 ADR says what a mirrored store is; to refuse it with a word is the least.
 
-**What kama's work on `const` brings** (its KR-532: `const` as a type argument, under way on the owner's Linux machine): the owner expects this package
-to gain by it. It is also to replace the second, read-only types, `ConstView` and `UnsafeConstPtr` among them, which are all over this code. So, once
-a release has it: the floor is raised, the sources follow, and `tools/bench.sh --rust` runs with the build from before as `--also`, in a quiet hour.
+**No more measuring until kama's work on `const` and its optimization are in a release** (the owner, 2026-12-31). Then fresh numbers beside both nats.go
+and async-nats, and only those are to be shown to anybody. The work is kama's KR-532, `const` as a type argument, under way on the owner's Linux machine.
+It is also to replace the second, read-only types, `ConstView` and `UnsafeConstPtr` among them, which are all over this code. So, when it is there:
+
+1. Raise the floor, everywhere it is named, and have the sources follow. Keep a build of `bench/` from before.
+2. In a quiet hour, `tools/bench.sh --rust --also <the build from before>`. The hour is quiet when nats.go comes out as in [the table](#how-fast-it-is).
+3. New tables here, and the README's sentence on speed after them.
+
+WebSocket does not wait for it.
 
 **One request at a time** is where async-nats is ahead ([the Rust client](#the-rust-client)). To follow it, whoever waits for an answer would have to do
 the driver's work meanwhile. That goes against the first decision below, so it is the owner's to decide, and not before WebSocket.
