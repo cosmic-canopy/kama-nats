@@ -237,6 +237,8 @@ type resource Driver implements Sendable {
             if (over) { return give refused; }
             bool ended = match (end) { case Some(value: e): true; case None: false; };
             if (ended) { return give end; }
+            // What comes from now on is reported by the next wait.
+            if (this.link[0].isDry()) { return Optional::None; }
             i = i + 1;
         }
         return Optional::None;

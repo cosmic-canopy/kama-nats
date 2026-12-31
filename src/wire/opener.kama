@@ -23,6 +23,7 @@ type resource Link implements Sendable {
     Reader reader;
     ServerInfo info;
     bool secure;
+    bool dry = false;
     public ctor make(Owned<Transport> transport, Reader reader, ServerInfo info, bool secure) { this.transport = give transport; this.reader = give reader; this.info = give info; this.secure = secure; }
     // Whether it runs over TLS.
     public const fn bool isSecure() { return this.secure; }
@@ -35,10 +36,14 @@ type resource Link implements Sendable {
     public unsafe fn NatsError failure(IoError error) { return failure(stream: this.transport, error: error); }
     // Read once what has come, into the reader: the count, 0 at the end of the stream.
     public unsafe fn Result<isize, IoError> fill() {
-        Result<isize, IoError> r = this.transport.read(into: this.reader.spare(minimum: READ_BYTES));
-        match (r) { case Ok(value: n): { this.reader.commit(count: n); } case Err(error: e): { } };
+        isize most = 0;
+        Result<isize, IoError> r = Result::Ok(value: 0);
+        borrow this.reader.spare(minimum: READ_BYTES) as into { most = into.length(); r = this.transport.read(into: into); }
+        match (r) { case Ok(value: n): { this.reader.commit(count: n); this.dry = n < most && !this.secure; } case Err(error: e): { } };
         return r;
     }
+    // Whether the last read took all there was, so that another would find nothing; TLS gives one record at a time and does not say.
+    public const fn bool isDry() { return this.dry; }
     public unsafe fn Frame next() { return this.reader.next(); }
 }
 
