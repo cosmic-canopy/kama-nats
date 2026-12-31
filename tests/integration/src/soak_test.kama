@@ -1,0 +1,923 @@
+import { core::println, core::env::envOr, std::collections::ConstView, std::collections::DynamicArray, std::collections::Deque, std::collections::Map, std::concurrent::Isolate, std::concurrent::Locked,
+         std::fs::File, std::fs::OpenMode, std::fs::exists, std::fs::readDir, std::fs::rename, std::fs::writeText, std::io::IoError, std::memory::swap, std::process::Command, std::process::Output, std::process::currentProcessId, std::random::Rng,
+         std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, std::time::unixNow,
+         nats::Connection, nats::Client, nats::Config, nats::NatsError, nats::Headers, nats::Message, nats::Subscription, nats::PendingReply,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo, nats::jetstream::ConsumeOptions,
+         nats::jetstream::Messages, nats::jetstream::Delivery, nats::jetstream::PubAck, nats::jetstream::PendingAck, nats::jetstream::PublishOptions, nats::jetstream::ReplicaInfo,
+         nats::kv::Bucket, nats::kv::BucketConfig, nats::kv::Entry, nats::kv::Operation, nats::kv::Watcher, nats::kv::Change,
+         nats::object::ObjectStore, nats::object::ObjectStoreConfig, nats::object::ObjectInfo,
+         nats::service::Service, nats::service::ServiceConfig, nats::service::EndpointConfig, nats::service::Endpoint, nats::service::Request,
+         check, ms, secs, setting, Server, configFor, connectWith, freePorts, must, again };
+export { soakTests };
+
+// Everything at once, for as long as is asked, on a cluster of three that loses one server after another: killed, frozen, or told
+// to leave. As a live test it takes each of these once; tools/soak.sh has it go on for hours.
+//
+// Wrong is what must never be, whatever the servers do: a message that was acknowledged and is not read, a core message that comes
+// twice, or not at all while nothing was the matter, a call that outlives its timeout, a watch that ends or shows other keys than the
+// bucket has, an object that is not what was put, bytes that stay, memory that grows. Calls that fail while a server is away
+// are counted, no more.
+//
+//   NATSTEST_SOAK_SECONDS   how long the servers are troubled; without it, each trouble once
+//   NATSTEST_SOAK_PAUSE     seconds between a cluster that is whole again and the next trouble (2)
+//   NATSTEST_SOAK_EVERY     seconds between two lines of samples.csv (5)
+//
+// In NATSTEST_DIR are `samples.csv` and `status`, and a file `stop` there ends it in good order.
+
+comptime int64 WRITERS = 2i64;
+// How long an acknowledged message may wait to be read: a server's death, an ack wait of 5 s, and a leader to be chosen.
+comptime int64 UNREAD_SECS = 90i64;
+// Of the core messages, how many of the last are remembered.
+comptime isize RING = 16384;
+comptime int64 CALL_MS = 2000i64;
+// What a wait may take beside its timeout, on a machine that has other work.
+comptime int64 LATE_MS = 3000i64;
+comptime int64 KEYS = 50i64;
+comptime isize OBJECT_BYTES = 300000;
+
+// The messages of one writer that were read: all up to a number, and those beyond it, so that it never grows.
+type resource Track implements Sendable {
+    int64 upTo = 0i64;
+    Map<int64, bool> beyond;
+    public ctor make() { this.beyond = Map.empty(); }
+    public const fn int64 whole() { return this.upTo; }
+    // Whether it is new.
+    public fn bool saw(int64 n) {
+        if (n <= this.upTo || this.beyond.contains(key: n)) { return false; }
+        this.beyond.put(key: n, value: true);
+        while (this.beyond.contains(key: this.upTo + 1i64)) { this.upTo = this.upTo + 1i64; _ = this.beyond.remove(key: this.upTo); }
+        return true;
+    }
+}
+
+@generate(default)
+type value Counts implements Sendable {
+    public int64 stored = 0i64;       // acknowledged by the stream
+    public int64 read = 0i64;
+    public int64 readAgain = 0i64;
+    public int64 coreSent = 0i64;
+    public int64 coreSeen = 0i64;
+    public int64 asked = 0i64;        // requests that were answered
+    public int64 puts = 0i64;
+    public int64 changes = 0i64;      // seen by the watch
+    public int64 objects = 0i64;
+    public int64 visits = 0i64;       // connections that came and went
+    public int64 failures = 0i64;     // calls that failed, for the cluster's sake
+}
+
+// What all isolates share, behind one lock that nobody holds over a call.
+type resource Ledger implements Sendable {
+    bool ended = false;               // everybody is to end
+    bool written = false;             // the writers are to end
+    bool hush = false;                // the bucket is to be left alone
+    bool hushed = false;
+    Counts counts;
+    int64 slowest = 0i64;             // milliseconds the slowest request took since it was last asked
+    DynamicArray<int64> stored;       // by writer, all up to this number
+    DynamicArray<Track> tracks;
+    DynamicArray<int64> ring;
+    Map<string, string> put;          // each key as it was last put, and as the watch has it
+    Map<string, string> watched;
+    // Changes of keys of which a try failed, "k1 v7". A server that was frozen reads such a try when it goes on, and it is stored then, over what
+    // was put meanwhile by way of another.
+    Map<string, bool> doubtful;
+    int64 wrongs = 0i64;
+    DynamicArray<string> notes;       // of what is wrong, still to be said: nothing is printed under the lock
+
+    public ctor make() {
+        this.counts = Counts.default(); this.notes = DynamicArray.empty();
+        this.stored = DynamicArray.empty(); this.tracks = DynamicArray.empty(); this.ring = DynamicArray.empty();
+        this.put = Map.empty(); this.watched = Map.empty(); this.doubtful = Map.empty();
+        int64 w = 0i64;
+        while (w < WRITERS) { this.stored.add(item: 0i64); this.tracks.add(item: Track.make()); w = w + 1i64; }
+        while (this.ring.length() < RING) { this.ring.add(item: 0i64); }
+    }
+
+    public fn void wrong(const ref string what) { this.wrongs = this.wrongs + 1i64; if (this.notes.length() < 100) { this.notes.add(item: "WRONG ".concat(other: what)); } }
+    public fn void takeNotes(ref DynamicArray<string> into) { swap(a: this.notes, b: into); }
+    public const fn int64 faults() { return this.wrongs; }
+    public const fn Counts sums() { return this.counts; }
+    public fn int64 takeSlowest() { int64 s = this.slowest; this.slowest = 0i64; return s; }
+
+    public fn void end() { this.ended = true; }
+    public fn void endWriting() { this.written = true; }
+    public const fn bool isOver() { return this.ended; }
+    public const fn bool isWritten() { return this.ended || this.written; }
+
+    public fn void keep(isize writer, int64 upTo, int64 more) { this.stored[writer] = upTo; this.counts.stored = this.counts.stored + more; }
+    public const fn int64 storedBy(isize writer) { return this.stored[writer]; }
+    public const fn int64 readOf(isize writer) { return this.tracks[writer].whole(); }
+    public fn void readOne(isize writer, int64 n) {
+        if (this.tracks[writer].saw(n: n)) { this.counts.read = this.counts.read + 1i64; } else { this.counts.readAgain = this.counts.readAgain + 1i64; }
+    }
+
+    public fn void sentCore(int64 n) { this.counts.coreSent = n; }
+    public fn void sawCore(int64 n) {
+        isize at = cast<isize>(n % cast<int64>(RING));
+        if (this.ring[at] == n) { this.wrong(what: "core message ${n} came twice"); }
+        this.ring[at] = n;
+        this.counts.coreSeen = this.counts.coreSeen + 1i64;
+    }
+    // How many of the core messages from one number to another have not come.
+    public const fn int64 missing(int64 from, int64 to) {
+        int64 n = from;
+        if (to - n >= cast<int64>(RING) / 2i64) { n = to - cast<int64>(RING) / 2i64; }
+        int64 lost = 0i64;
+        while (n <= to) { if (this.ring[cast<isize>(n % cast<int64>(RING))] != n) { lost = lost + 1i64; } n = n + 1i64; }
+        return lost;
+    }
+
+    public fn void answered(int64 took) { this.counts.asked = this.counts.asked + 1i64; if (took > this.slowest) { this.slowest = took; } }
+    public fn void failed() { this.counts.failures = this.counts.failures + 1i64; }
+    public fn void visited() { this.counts.visits = this.counts.visits + 1i64; }
+    public fn void stowed() { this.counts.objects = this.counts.objects + 1i64; }
+
+    public fn void setHush(bool on) { this.hush = on; if (!on) { this.hushed = false; } }
+    public const fn bool isHushed() { return this.hushed; }
+    // For the one who writes keys: whether to leave them alone now.
+    public fn bool rests() { this.hushed = this.hush; return this.hush; }
+    public fn void putKey(string key, string text) { this.counts.puts = this.counts.puts + 1i64; this.put.put(key: give key, value: give text); }
+    public fn void changed(string key, string text) { this.counts.changes = this.counts.changes + 1i64; this.watched.put(key: give key, value: give text); }
+    public fn void doubt(const ref string key, const ref string text) { this.failed(); this.doubtful.put(key: key.concat(other: " ").concat(other: text), value: true); }
+    public const fn Map<string, string> keysWatched() { return copy this.watched; }
+    // The keys that are not as they were put, nor as a try that failed would have them; "" for none.
+    public const fn string unlikePut(const ref Map<string, string> shown) {
+        string all = "";
+        foreach (string k in this.put) {
+            string mine = copy this.put.getRef(key: k);
+            string other = keyIn(m: shown, key: k);
+            if (mine != other && !this.doubtful.contains(key: "${k} ${other}")) { all = all.concat(other: "${k} is ${mine} and shown as ${other}; "); }
+        }
+        return give all;
+    }
+}
+// A key's value; "-" for one that is deleted or not there.
+fn string keyIn(const ref Map<string, string> m, const ref string key) { return match (m.get(key: key)) { case Some(value: v): copy v; case None: "-"; }; }
+// The keys that two do not have alike.
+fn string differences(const ref Map<string, string> a, const ref Map<string, string> b) {
+    string all = "";
+    foreach (string k in a) { string x = keyIn(m: a, key: k); string y = keyIn(m: b, key: k); if (x != y) { all = all.concat(other: "${k} is ${x} and ${y}; "); } }
+    foreach (string k in b) { if (!a.contains(key: k)) { string y = keyIn(m: b, key: k); if (y != "-") { all = all.concat(other: "${k} is not there and ${y}; "); } } }
+    return give all;
+}
+
+fn string twoDigits(int64 n) { if (n < 10i64) { return "0${n}"; } return "${n}"; }
+fn void say(const ref string text) {
+    int64 now = unixNow().asUnixSecs() % 86400i64;
+    int64 h = now / 3600i64; int64 m = now / 60i64 % 60i64; int64 s = now % 60i64;
+    println(s: twoDigits(n: h).concat(other: ":").concat(other: twoDigits(n: m)).concat(other: ":").concat(other: twoDigits(n: s)).concat(other: " UTC ").concat(other: text));
+}
+fn void wrong(ref Locked<Ledger> all, const ref string what) { borrow all.lock().value() as l { l.wrong(what: what); } }
+fn bool over(ref Locked<Ledger> all) { bool o = false; borrow all.lock().value() as l { o = l.isOver(); } return o; }
+fn bool writtenAll(ref Locked<Ledger> all) { bool o = false; borrow all.lock().value() as l { o = l.isWritten(); } return o; }
+fn void failure(ref Locked<Ledger> all) { borrow all.lock().value() as l { l.failed(); } }
+// A call that took longer than it may.
+fn void timed(ref Locked<Ledger> all, const ref Instant from, int64 most, const ref string what) {
+    int64 took = from.elapsed().asMillis();
+    if (took > most + LATE_MS) { wrong(all: all, what: "${what} took ${took} ms and may take ${most}"); }
+}
+fn int64 seconds(string name, int64 without) {
+    string text = envOr(name: give name, dflt: "");
+    int64 n = 0i64;
+    foreach (uint8 c in text) { if (c >= 48ui8 && c <= 57ui8) { n = n * 10i64 + cast<int64>(c - 48ui8); } }
+    if (text.length() == 0) { return without; }
+    return n;
+}
+
+// ---- Those who write and read ----
+
+// "<writer> <number> xxxx…"
+fn string bodyOf(isize writer, int64 n) { return "${writer} ${n} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; }
+// The field of a text at a place, as a number; -1 when it is none.
+fn int64 numberAt(const ref string text, int32 place) {
+    int32 at = 0;
+    int64 n = -1i64;
+    foreach (uint8 c in text) {
+        if (c == 32ui8) { if (at == place) { return n; } at = at + 1; n = -1i64; continue; }
+        if (at != place) { continue; }
+        if (c < 48ui8 || c > 57ui8) { return -1i64; }
+        if (n < 0i64) { n = 0i64; }
+        n = n * 10i64 + cast<int64>(c - 48ui8);
+    }
+    if (at == place) { return n; }
+    return -1i64;
+}
+
+// Publish one message until it is acknowledged, always with the same id. False when it is over before.
+fn bool store(ref JetStream js, ref Locked<Ledger> all, isize writer, int64 n) {
+    Headers none = Headers.empty();
+    PublishOptions once = PublishOptions.make();
+    _ = once.setId(id: "w${writer}-${n}");
+    string body = bodyOf(writer: writer, n: n);
+    Instant began = monotonicNow();
+    bool told = false;
+    while (true) {
+        Instant from = monotonicNow();
+        Result<PubAck, NatsError> r = js.publishWith(subject: "soak.s", headers: none, options: once, data: body.bytes());
+        timed(all: all, from: from, most: CALL_MS, what: "a publish to a stream");
+        bool ok = match (r) { case Ok(value: a): true; case Err(error: e): false; };
+        if (ok) { return true; }
+        failure(all: all);
+        if (!told && began.elapsed().asSecs() > UNREAD_SECS) { told = true; wrong(all: all, what: "message ${n} of writer ${writer} finds no stream for ${UNREAD_SECS} s: ".concat(other: reason(r: r))); }
+        if (over(all: all)) { return false; }
+        sleep(d: ms(n: 100i64));
+    }
+}
+fn string reason<T>(const ref Result<T, NatsError> r) { return match (r) { case Ok(value: x): "no error"; case Err(error: e): e.message(); }; }
+
+// One message after another.
+fn void writeOne(JetStream js, Locked<Ledger> all) {
+    int64 n = 1i64;
+    while (!writtenAll(all: all)) {
+        if (!store(js: js, all: all, writer: 0, n: n)) { return; }
+        borrow all.lock().value() as l { l.keep(writer: 0, upTo: n, more: 1i64); }
+        n = n + 1i64;
+        sleep(d: ms(n: 10i64));
+    }
+}
+// Twenty at a time, as `startPublish` is meant to be used: those that had no acknowledgement are published again.
+fn void writeMany(JetStream js, Locked<Ledger> all) {
+    int64 n = 1i64;
+    Headers none = Headers.empty();
+    while (!writtenAll(all: all)) {
+        Deque<PendingAck> waiting = Deque.empty();
+        DynamicArray<int64> failed = DynamicArray.empty();
+        Deque<int64> numbers = Deque.empty();
+        int64 k = 0i64;
+        while (k < 20i64) {
+            PublishOptions once = PublishOptions.make();
+            int64 number = n + k;
+            _ = once.setId(id: "w1-${number}");
+            string body = bodyOf(writer: 1, n: number);
+            Result<PendingAck, NatsError> sent = js.startPublish(subject: "soak.s", headers: none, options: once, data: body.bytes());
+            match (give sent) { case Ok(value: p): { waiting.pushBack(item: give p); numbers.pushBack(item: number); } case Err(error: e): { failed.add(item: number); } };
+            k = k + 1i64;
+        }
+        while (waiting.length() > 0) {
+            Optional<PendingAck> first = waiting.popFront();
+            int64 number = match (numbers.popFront()) { case Some(value: x): x; case None: 0i64; };
+            match (give first) {
+                case Some(value: p): {
+                    PendingAck q = give p;
+                    Instant from = monotonicNow();
+                    bool ok = match (q.wait(timeout: ms(n: CALL_MS))) { case Ok(value: a): true; case Err(error: e): false; };
+                    timed(all: all, from: from, most: CALL_MS, what: "a wait for an acknowledgement");
+                    if (!ok) { failed.add(item: number); }
+                }
+                case None: { }
+            };
+        }
+        foreach (int64 number in failed) { failure(all: all); if (!store(js: js, all: all, writer: 1, n: number)) { return; } }
+        n = n + 20i64;
+        borrow all.lock().value() as l { l.keep(writer: 1, upTo: n - 1i64, more: 20i64); }
+        sleep(d: ms(n: 100i64));
+    }
+}
+// Reads the stream and acknowledges, one message in a hundred for certain.
+fn void readStream(JetStream js, Locked<Ledger> all) {
+    ConsumeOptions options = ConsumeOptions.make();
+    _ = options.setMaxMessages(count: 100i64);
+    _ = options.setExpires(life: secs(n: 5i64), heartbeat: secs(n: 1i64));
+    int64 turn = 0i64;
+    while (!over(all: all)) {
+        Result<Messages, NatsError> begun = js.consumer(stream: "SOAK", name: "c").messagesWith(options: options);
+        bool ready = match (begun) { case Ok(value: x): true; case Err(error: e): false; };
+        if (!ready) { failure(all: all); sleep(d: ms(n: 200i64)); continue; }
+        Messages more = must(r: give begun, what: "messages");
+        bool reading = true;
+        while (reading && !over(all: all)) {
+            Instant from = monotonicNow();
+            Result<Optional<Delivery>, NatsError> got = more.next(timeout: Optional::Some(value: ms(n: 500i64)));
+            timed(all: all, from: from, most: 500i64, what: "a wait for a message of a stream");
+            Optional<Delivery> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { say(text: "a reader begins again: ".concat(other: e.message())); reading = false; := Optional::None; } };
+            match (give came) {
+                case Some(value: d): {
+                    Delivery one = give d;
+                    string text = must(r: one.text(), what: "a message's text");
+                    int64 writer = numberAt(text: text, place: 0);
+                    int64 n = numberAt(text: text, place: 1);
+                    if (writer < 0i64 || writer >= WRITERS || n < 1i64 || text != bodyOf(writer: cast<isize>(writer), n: n)) { wrong(all: all, what: "a message of the stream is not what was published: ".concat(other: text)); }
+                    else { borrow all.lock().value() as l { l.readOne(writer: cast<isize>(writer), n: n); } }
+                    turn = turn + 1i64;
+                    if (turn % 100i64 == 0i64) { if (match (one.ackSync(timeout: ms(n: CALL_MS))) { case Ok(value: u): false; case Err(error: e): true; }) { failure(all: all); } } else { _ = one.ack(); }
+                }
+                case None: { }
+            };
+        }
+    }
+}
+
+// ---- Core messages and requests ----
+
+fn void talk(Client c, Locked<Ledger> all) {
+    int64 n = 1i64;
+    while (!over(all: all)) {
+        // Counted before it is sent, or it could be seen before.
+        borrow all.lock().value() as l { l.sentCore(n: n); }
+        Instant from = monotonicNow();
+        Result<Unit, NatsError> sent = c.publishText(subject: "soak.core", text: "${n}");
+        timed(all: all, from: from, most: 10000i64, what: "a publish");
+        if (match (sent) { case Ok(value: u): false; case Err(error: e): true; }) { failure(all: all); }
+        n = n + 1i64;
+        sleep(d: ms(n: 5i64));
+    }
+}
+fn void listen(Subscription sub, Locked<Ledger> all) {
+    while (!over(all: all)) {
+        Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: ms(n: 500i64)));
+        Optional<Message> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { wrong(all: all, what: "a subscription ended: ".concat(other: e.message())); return; } };
+        match (give came) {
+            case Some(value: m): { string text = must(r: m.text(), what: "a core message"); int64 n = numberAt(text: text, place: 0); borrow all.lock().value() as l { l.sawCore(n: n); } }
+            case None: { }
+        };
+    }
+}
+fn void ask(Client c, Locked<Ledger> all) {
+    int64 n = 0i64;
+    while (!over(all: all)) {
+        n = n + 1i64;
+        Instant from = monotonicNow();
+        Result<Message, NatsError> got = c.requestText(subject: "soak.echo", text: "q${n}", timeout: ms(n: CALL_MS));
+        timed(all: all, from: from, most: CALL_MS, what: "a request");
+        int64 took = from.elapsed().asMillis();
+        match (give got) {
+            case Ok(value: m): {
+                string text = must(r: m.text(), what: "an answer");
+                if (text != "q${n}") { wrong(all: all, what: "request ${n} has the answer ".concat(other: text)); }
+                borrow all.lock().value() as l { l.answered(took: took); }
+            }
+            case Err(error: e): { failure(all: all); sleep(d: ms(n: 100i64)); }
+        };
+        sleep(d: ms(n: 20i64));
+    }
+}
+// The service's reader: it ends with the service.
+fn void echo(Endpoint requests, Locked<Ledger> all) {
+    while (true) {
+        Result<Optional<Request>, NatsError> got = requests.next(timeout: Optional::None);
+        Optional<Request> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { if (!over(all: all)) { wrong(all: all, what: "a service's endpoint ended: ".concat(other: e.message())); } return; } };
+        match (give came) { case Some(value: r): { Request one = give r; DynamicArray<uint8> same = DynamicArray.empty(); same.addAll(items: one.data()); _ = one.respond(data: same.view()); } case None: { } };
+    }
+}
+
+// ---- Keys and objects ----
+
+// Puts keys and removes some. After a call that failed it says so again until it is done, as nobody else writes them.
+fn void putKeys(Bucket b, Locked<Ledger> all) {
+    Rng rng = Rng.fromEntropy();
+    int64 n = 0i64;
+    while (!writtenAll(all: all)) {
+        bool rest = false;
+        borrow all.lock().value() as l { rest = l.rests(); }
+        if (rest) { sleep(d: ms(n: 20i64)); continue; }
+        n = n + 1i64;
+        int64 k = cast<int64>(rng.below(n: cast<isize>(KEYS)));
+        string key = "k${k}";
+        bool gone = n % 10i64 == 0i64;
+        string text = "v${n}";
+        if (gone) { text = "-"; }
+        Instant began = monotonicNow();
+        bool done = false;
+        bool told = false;
+        while (!done) {
+            Instant from = monotonicNow();
+            if (gone) { done = match (b.remove(key: key)) { case Ok(value: u): true; case Err(error: e): false; }; }
+            else { done = match (b.putText(key: key, text: text)) { case Ok(value: r): true; case Err(error: e): false; }; }
+            timed(all: all, from: from, most: CALL_MS, what: "a change of a key");
+            if (done) { break; }
+            borrow all.lock().value() as l { l.doubt(key: key, text: text); }
+            if (!told && began.elapsed().asSecs() > UNREAD_SECS) { told = true; wrong(all: all, what: "key ${k} cannot be put for ${UNREAD_SECS} s"); }
+            if (over(all: all)) { return; }
+            sleep(d: ms(n: 100i64));
+        }
+        borrow all.lock().value() as l { l.putKey(key: give key, text: give text); }
+        sleep(d: ms(n: 50i64));
+    }
+}
+fn string valueOf(const ref Entry e) { return match (e.operation()) { case Put: match (e.text()) { case Ok(value: t): copy t; case Err(error: x): "no text"; }; case _: "-"; }; }
+fn void watchKeys(Watcher w, Locked<Ledger> all) {
+    while (!over(all: all)) {
+        Result<Optional<Change>, NatsError> got = w.next(timeout: Optional::Some(value: ms(n: 500i64)));
+        Optional<Change> came = match (give got) { case Ok(value: o): give o; case Err(error: e): { wrong(all: all, what: "a watch ended: ".concat(other: e.message())); return; } };
+        match (give came) {
+            case Some(value: c): { match (give c) { case Entry(entry: e): { borrow all.lock().value() as l { l.changed(key: copy e.key(), text: valueOf(e: e)); } } case UpToDate: { } }; }
+            case None: { }
+        };
+    }
+}
+// Puts an object, and has it back as it was.
+fn void keepObjects(ObjectStore s, Locked<Ledger> all) {
+    int64 n = 0i64;
+    while (!writtenAll(all: all)) {
+        n = n + 1i64;
+        int64 which = n % 5i64;
+        string name = "o${which}";
+        DynamicArray<uint8> data = DynamicArray.withCapacity(capacity: OBJECT_BYTES);
+        int64 k = 0i64;
+        while (data.length() < OBJECT_BYTES) { data.add(item: truncate<uint8>(n * 31i64 + k / 7i64)); k = k + 1i64; }
+        bool kept = match (s.putBytes(name: name, data: data.view())) { case Ok(value: i): true; case Err(error: e): false; };
+        if (!kept) { failure(all: all); }
+        else {
+            match (s.getBytes(name: name)) {
+                case Ok(value: o): {
+                    bool same = match (o) { case Some(value: back): alike(a: back.view(), b: data.view()); case None: false; };
+                    if (same) { borrow all.lock().value() as l { l.stowed(); } } else { wrong(all: all, what: "object ${name} is not what was put, ${n}"); }
+                }
+                case Err(error: e): { string why = e.message(); if (why.contains(substring: "digest")) { wrong(all: all, what: "object ${name}: ${why}"); } failure(all: all); }
+            };
+        }
+        int32 pause = 0;
+        while (pause < 20 && !writtenAll(all: all)) { sleep(d: ms(n: 100i64)); pause = pause + 1; }
+    }
+}
+fn bool alike(ConstView<uint8> a, ConstView<uint8> b) {
+    if (a.length() != b.length()) { return false; }
+    isize i = 0;
+    while (i < a.length()) { if (a[i] != b[i]) { return false; } i = i + 1; }
+    return true;
+}
+
+// ---- Those who come and go ----
+
+// A connection each second that uses a little of everything and goes, in one of three ways; and on the connection of the others a
+// subscription that comes and goes, and a request that nobody waits for.
+fn void visit(Config config, Client c, Locked<Ledger> all) {
+    int64 n = 0i64;
+    while (!over(all: all)) {
+        n = n + 1i64;
+        {
+            Result<Subscription, NatsError> made = c.subscribe(subject: "soak.brief.${n}");
+            match (give made) { case Ok(value: s): { Subscription brief = give s; _ = c.publishText(subject: "soak.brief.${n}", text: "x"); if (n % 2i64 == 0i64) { brief.unsubscribe(); } } case Err(error: e): { failure(all: all); } };
+            Headers none = Headers.empty();
+            Result<PendingReply, NatsError> dropped = c.startRequest(subject: "soak.echo", headers: none, data: "dropped".bytes());
+        }
+        Instant from = monotonicNow();
+        Result<Connection, NatsError> opened = Connection.connect(config: config);
+        match (give opened) {
+            case Ok(value: x): {
+                Connection conn = give x;
+                Client mine = conn.client();
+                Result<Subscription, NatsError> made = mine.subscribe(subject: "soak.guest.${n}");
+                match (give made) {
+                    case Ok(value: s): {
+                        Subscription sub = give s;
+                        _ = mine.publishText(subject: "soak.guest.${n}", text: "x");
+                        Result<Optional<Message>, NatsError> got = sub.next(timeout: Optional::Some(value: ms(n: CALL_MS)));
+                        bool came = match (got) { case Ok(value: o): match (o) { case Some(value: m): true; case None: false; }; case Err(error: e): false; };
+                        if (!came) { failure(all: all); }
+                    }
+                    case Err(error: e): { failure(all: all); }
+                };
+                Instant leaving = monotonicNow();
+                int64 way = n % 3i64;
+                if (way == 0i64) { conn.close(); } else if (way == 1i64) { _ = conn.drain(timeout: ms(n: CALL_MS)); }
+                Connection gone = give conn;
+                timed(all: all, from: leaving, most: 2i64 * CALL_MS, what: "a close");
+                borrow all.lock().value() as l { l.visited(); }
+            }
+            case Err(error: e): { failure(all: all); }
+        };
+        int32 pause = 0;
+        while (pause < 10 && !over(all: all)) { sleep(d: ms(n: 100i64)); pause = pause + 1; }
+    }
+}
+
+// ---- What the program takes ----
+
+// A program's answer, by words.
+fn DynamicArray<int64> figures(string program, DynamicArray<string> args) {
+    Command c = Command.make(program: give program);
+    c.args(list: args);
+    DynamicArray<int64> all = DynamicArray.empty();
+    Result<Output, IoError> ran = c.run();
+    match (give ran) {
+        case Ok(value: o): {
+            int64 n = -1i64;
+            foreach (uint8 b in o.stdout()) {
+                if (b >= 48ui8 && b <= 57ui8) { if (n < 0i64) { n = 0i64; } n = n * 10i64 + cast<int64>(b - 48ui8); }
+                else if (n >= 0i64) { all.add(item: n); n = -1i64; }
+            }
+            if (n >= 0i64) { all.add(item: n); }
+        }
+        case Err(error: e): { }
+    };
+    return give all;
+}
+// Kilobytes in memory.
+fn int64 memoryOf(int32 pid) {
+    DynamicArray<string> args = DynamicArray.empty();
+    args.add(item: "-o"); args.add(item: "rss="); args.add(item: "-p"); args.add(item: "${pid}");
+    DynamicArray<int64> n = figures(program: "ps", args: give args);
+    if (n.length() == 0) { return 0i64; }
+    return n[0];
+}
+fn int64 myMemory() { return memoryOf(pid: currentProcessId()); }
+fn int64 openFiles() { return match (readDir(path: "/dev/fd")) { case Ok(value: all): cast<int64>(all.length()); case Err(error: e): 0i64; }; }
+@compileFor(DARWIN)
+fn int64 threads() {
+    DynamicArray<string> args = DynamicArray.empty();
+    // One line for each thread, and a heading.
+    int32 pid = currentProcessId();
+    args.add(item: "-c"); args.add(item: "ps -M -p ${pid} | wc -l");
+    DynamicArray<int64> n = figures(program: "/bin/sh", args: give args);
+    if (n.length() == 0) { return 0i64; }
+    return n[0] - 1i64;
+}
+@compileFor(!DARWIN)
+fn int64 threads() { return match (readDir(path: "/proc/self/task")) { case Ok(value: all): cast<int64>(all.length()); case Err(error: e): 0i64; }; }
+
+// Requests, 500 under way, as many as `lots` times 500.
+fn void burst(ref Client c, ref Locked<Ledger> all, int32 lots) {
+    Headers none = Headers.empty();
+    int32 lot = 0;
+    while (lot < lots) {
+        Deque<PendingReply> waiting = Deque.empty();
+        int32 k = 0;
+        while (k < 500) {
+            Result<PendingReply, NatsError> sent = c.startRequest(subject: "soak.echo", headers: none, data: "burst".bytes());
+            match (give sent) { case Ok(value: p): { waiting.pushBack(item: give p); } case Err(error: e): { failure(all: all); } };
+            k = k + 1;
+        }
+        while (waiting.length() > 0) {
+            Optional<PendingReply> first = waiting.popFront();
+            match (give first) { case Some(value: p): { PendingReply q = give p; if (match (q.wait(timeout: ms(n: CALL_MS))) { case Ok(value: m): false; case Err(error: e): true; }) { failure(all: all); } } case None: { } };
+        }
+        lot = lot + 1;
+    }
+}
+
+// ---- The one who watches over it ----
+
+type resource Overseer {
+    Locked<Ledger> all;
+    DynamicArray<Server> servers;
+    Client near;                       // the connection that writes, and the one that reads
+    Client far;
+    JetStream js;
+    Bucket bucket;
+    string dir;
+    Rng rng;
+    int64 every;
+    Instant began;
+    Instant sampled;
+    // When each writer had how many acknowledged, for the last UNREAD_SECS.
+    Deque<int64> agoAt;
+    Deque<int64> agoOne;
+    Deque<int64> agoMany;
+    int64 blamed = -1i64;
+    int64 calmFrom = 0i64;
+    int64 calmReconnects = 0i64;
+    int64 calmDropped = 0i64;
+    int64 troubles = 0i64;
+    string doing = "beginning";
+    Counts last;
+    Instant moved;
+    string samples;
+
+    public ctor make(Locked<Ledger> all, DynamicArray<Server> servers, Client near, Client far, JetStream js, Bucket bucket, int64 every) {
+        this.all = give all; this.servers = give servers; this.near = give near; this.far = give far; this.js = give js; this.bucket = give bucket;
+        this.dir = setting(name: "NATSTEST_DIR"); this.rng = Rng.fromEntropy(); this.every = every;
+        this.began = monotonicNow(); this.sampled = this.began; this.moved = this.began;
+        this.agoAt = Deque.empty(); this.agoOne = Deque.empty(); this.agoMany = Deque.empty(); this.last = Counts.default();
+        this.samples = "seconds,memory_kb,files,threads,pending_bytes,slowest_ms,stored,read,read_again,core_sent,core_seen,asked,puts,changes,objects,visits,failures,reconnects,troubles,wrong,server_a_kb,server_b_kb,server_c_kb\n";
+    }
+
+    public fn int64 wrongs() { int64 n = 0i64; borrow this.all.lock().value() as l { n = l.faults(); } return n; }
+    public fn bool isToStop() { return exists(path: this.dir.concat(other: "/stop")) || this.wrongs() >= 10i64; }
+    fn Counts sums() { Counts c = Counts.default(); borrow this.all.lock().value() as l { c = l.sums(); } return c; }
+    fn int64 pending() { return this.near.pendingBytes() + this.far.pendingBytes(); }
+    fn int64 dropped() { return this.near.stats().dropped + this.far.stats().dropped; }
+    fn int64 reconnects() { return this.near.stats().reconnects + this.far.stats().reconnects; }
+
+    // Wait, and see meanwhile that all goes on.
+    public fn void pass(int64 millis) {
+        Instant from = monotonicNow();
+        while (from.elapsed().asMillis() < millis) { this.look(); int64 left = millis - from.elapsed().asMillis(); if (left > 250i64) { left = 250i64; } if (left > 0i64) { sleep(d: ms(n: left)); } }
+    }
+    fn void look() {
+        this.speak();
+        int64 now = this.began.elapsed().asSecs();
+        int64 one = 0i64; int64 many = 0i64; int64 readOne = 0i64; int64 readMany = 0i64;
+        borrow this.all.lock().value() as l { one = l.storedBy(writer: 0); many = l.storedBy(writer: 1); readOne = l.readOf(writer: 0); readMany = l.readOf(writer: 1); }
+        this.agoAt.pushBack(item: now); this.agoOne.pushBack(item: one); this.agoMany.pushBack(item: many);
+        bool old = true;
+        while (old) {
+            old = this.agoAt.length() > 0 && now - this.agoAt[0] >= UNREAD_SECS;
+            if (!old) { break; }
+            _ = this.agoAt.popFront();
+            int64 a = match (this.agoOne.popFront()) { case Some(value: x): x; case None: 0i64; };
+            int64 b = match (this.agoMany.popFront()) { case Some(value: x): x; case None: 0i64; };
+            if ((readOne < a || readMany < b) && this.blamed != readOne + readMany) {
+                this.blamed = readOne + readMany;
+                wrong(all: this.all, what: "acknowledged ${UNREAD_SECS} s ago and not read: writer 0 has ${a}, read to ${readOne}; writer 1 has ${b}, read to ${readMany}");
+            }
+        }
+        Counts c = this.sums();
+        if (c.stored != this.last.stored && c.read != this.last.read && c.asked != this.last.asked && c.coreSeen != this.last.coreSeen) { this.last = c; this.moved = monotonicNow(); }
+        else if (this.moved.elapsed().asSecs() > 180i64) { this.moved = monotonicNow(); wrong(all: this.all, what: "something has stood still for 180 s: ".concat(other: this.summary(c: c))); }
+        if (this.sampled.elapsed().asSecs() >= this.every) { this.sampled = monotonicNow(); this.sample(); }
+    }
+    // Say what the others found wrong.
+    fn void speak() {
+        DynamicArray<string> notes = DynamicArray.empty();
+        borrow this.all.lock().value() as l { l.takeNotes(into: notes); }
+        foreach (const ref string n in notes) { say(text: n); }
+    }
+    fn string summary(Counts c) {
+        int64 s = c.stored; int64 r = c.read; int64 g = c.readAgain; int64 cs = c.coreSent; int64 cn = c.coreSeen; int64 q = c.asked; int64 p = c.puts; int64 w = c.changes; int64 o = c.objects; int64 v = c.visits; int64 f = c.failures;
+        return "stored ${s}, read ${r} and ${g} again, core ${cs} sent and ${cn} seen, ${q} requests, ${p} keys put and ${w} changes seen, ${o} objects, ${v} visits, ${f} calls failed";
+    }
+    fn void sample() {
+        Counts c = this.sums();
+        int64 now = this.began.elapsed().asSecs();
+        int64 memory = myMemory(); int64 files = openFiles(); int64 t = threads(); int64 pending = this.pending(); int64 re = this.reconnects(); int64 bad = this.wrongs();
+        int64 slow = 0i64;
+        borrow this.all.lock().value() as l { slow = l.takeSlowest(); }
+        string line = "${now},${memory},${files},${t},${pending},${slow},";
+        { int64 a = c.stored; int64 b = c.read; int64 d = c.readAgain; int64 e = c.coreSent; int64 f = c.coreSeen; int64 g = c.asked; line = line.concat(other: "${a},${b},${d},${e},${f},${g},"); }
+        { int64 a = c.puts; int64 b = c.changes; int64 d = c.objects; int64 e = c.visits; int64 f = c.failures; int64 n = this.troubles; line = line.concat(other: "${a},${b},${d},${e},${f},${re},${n},${bad}"); }
+        foreach (const ref Server s in this.servers) { int64 kb = memoryOf(pid: s.pid()); line = line.concat(other: ",${kb}"); }
+        this.samples = this.samples.concat(other: line).concat(other: "\n");
+        append(path: this.dir.concat(other: "/samples.csv"), text: this.samples);
+        this.samples = "";
+        int64 minutes = now / 60i64; int64 mb = memory / 1024i64;
+        string status = "${minutes} min, ${bad} wrong, ${mb} MB, ${files} files, ${t} threads, ${pending} bytes pending, slowest request ${slow} ms, ${re} reconnects\n".concat(other: this.summary(c: c));
+        int64 n = this.troubles;
+        status = status.concat(other: "\n${n} troubles; now ").concat(other: this.doing).concat(other: "\n");
+        // Whole or not at all, for whoever reads it.
+        _ = writeText(path: this.dir.concat(other: "/status.new"), text: status);
+        _ = rename(from: this.dir.concat(other: "/status.new"), to: this.dir.concat(other: "/status"));
+    }
+
+    // Wait until every stream has its replicas, all level.
+    public fn void whole() {
+        this.doing = "waiting for the cluster";
+        Instant from = monotonicNow();
+        bool told = false;
+        while (true) {
+            if (this.level(name: "SOAK") && this.level(name: "KV_soak") && this.level(name: "OBJ_soak")) { break; }
+            if (!told && from.elapsed().asSecs() >= 120i64) { told = true; wrong(all: this.all, what: "the cluster is not whole 120 s after its trouble"); }
+            if (from.elapsed().asSecs() >= 600i64) { return; }
+            this.pass(millis: 300i64);
+        }
+        int64 took = from.elapsed().asMillis();
+        say(text: "whole after ${took} ms");
+    }
+    fn bool level(string name) {
+        return match (this.js.streamInfo(name: name)) {
+            case Ok(value: i): { isize n = 0; foreach (const ref ReplicaInfo r in i.replicas()) { if (r.isCurrent() && !r.isOffline()) { n = n + 1; } } := n == 2; }
+            case Err(error: e): false;
+        };
+    }
+
+    // While all is well: what must be so then.
+    public fn void inspect() {
+        this.doing = "looking whether all is well";
+        this.pass(millis: 500i64);
+        _ = this.near.flush(timeout: ms(n: CALL_MS)); _ = this.far.flush(timeout: ms(n: CALL_MS));
+        this.beginCalm();
+        burst(c: this.near, all: this.all, lots: 20);
+
+        // The keys, as they were put, as the watch has them, and as the bucket does.
+        borrow this.all.lock().value() as l { l.setHush(on: true); }
+        Instant since = monotonicNow();
+        bool hushed = false;
+        while (!hushed && since.elapsed().asSecs() < 30i64) { borrow this.all.lock().value() as l { hushed = l.isHushed(); } this.pass(millis: 20i64); }
+        string differs = "not looked at";
+        since = monotonicNow();
+        while (hushed && differs.length() > 0 && since.elapsed().asSecs() < 30i64) {
+            differs = this.unlikeBucket();
+            if (differs.length() > 0) { this.pass(millis: 200i64); }
+        }
+        if (hushed && differs.length() > 0) { wrong(all: this.all, what: differs); }
+        if (!hushed) { wrong(all: this.all, what: "the keys are not left alone for 30 s"); }
+        borrow this.all.lock().value() as l { l.setHush(on: false); }
+
+        this.endCalm();
+
+        since = monotonicNow();
+        while (this.pending() > 0i64 && since.elapsed().asSecs() < 5i64) { this.pass(millis: 5i64); }
+        int64 stays = this.pending();
+        // Something new may be there each time; what stays is more than a few messages.
+        if (stays > 65536i64) { wrong(all: this.all, what: "${stays} bytes are pending 5 s after"); }
+    }
+    // From here on every core message is to come, for as long as neither connection is lost.
+    fn void beginCalm() { this.calmFrom = this.sums().coreSent + 1i64; this.calmReconnects = this.reconnects(); this.calmDropped = this.dropped(); }
+    fn void endCalm() {
+        int64 from = this.calmFrom;
+        int64 to = this.sums().coreSent - 1i64;
+        this.pass(millis: 500i64);
+        int64 lost = 0i64;
+        borrow this.all.lock().value() as l { lost = l.missing(from: from, to: to); }
+        if (this.reconnects() != this.calmReconnects) { say(text: "a connection was lost while the cluster was whole"); return; }
+        int64 full = this.dropped() - this.calmDropped;
+        if (lost > 0i64) { wrong(all: this.all, what: "${lost} core messages from ${from} to ${to} did not come, though nothing was the matter; ${full} were dropped"); }
+    }
+    // The time between two troubles, in pieces, so that no core message is forgotten before it is looked for, and a stop is seen.
+    public fn void rest(int64 span) {
+        this.doing = "leaving the cluster alone";
+        // The servers tell one another of a subscription that has moved.
+        this.pass(millis: 1000i64);
+        Instant from = monotonicNow();
+        while (from.elapsed().asSecs() < span && !this.isToStop()) {
+            int64 left = span * 1000i64 - from.elapsed().asMillis();
+            if (left > 10000i64) { left = 10000i64; }
+            this.beginCalm();
+            this.pass(millis: left);
+            this.endCalm();
+        }
+    }
+    fn string unlikeBucket() {
+        Result<DynamicArray<Entry>, NatsError> got = this.bucket.entries(pattern: ">");
+        DynamicArray<Entry> entries = match (give got) { case Ok(value: x): give x; case Err(error: e): { return "it cannot be read: ".concat(other: e.message()); } };
+        Map<string, string> there = Map.empty();
+        foreach (const ref Entry e in entries) { there.put(key: copy e.key(), value: valueOf(e: e)); }
+        Map<string, string> watched = Map.empty();
+        string unlike = "";
+        borrow this.all.lock().value() as l { watched = l.keysWatched(); unlike = l.unlikePut(shown: there); }
+        if (unlike.length() > 0) { return "a bucket has other keys than were put: ".concat(other: unlike); }
+        unlike = differences(a: there, b: watched);
+        if (unlike.length() > 0) { return "a bucket and its watch have other keys: ".concat(other: unlike); }
+        return "";
+    }
+
+    // Leave the present server, though nothing is the matter with it, and go on.
+    public fn void move() {
+        this.doing = "asking for another connection";
+        Client c = copy this.near;
+        string who = "the writers";
+        if (this.troubles % 2i64 == 1i64) { c = copy this.far; who = "the readers"; }
+        _ = c.reconnect();
+        Instant from = monotonicNow();
+        bool ok = match (c.flush(timeout: secs(n: 20i64))) { case Ok(value: u): true; case Err(error: e): false; };
+        if (!ok) { ok = match (c.flush(timeout: secs(n: 20i64))) { case Ok(value: u): true; case Err(error: e): false; }; }
+        int64 took = from.elapsed().asMillis();
+        if (!ok) { wrong(all: this.all, what: "no connection 40 s after another was asked for"); }
+        say(text: "another connection for ${who} after ${took} ms");
+    }
+
+    // One server's trouble, from its beginning to its end. `most` is how long it may be away, in seconds.
+    public fn void trouble(int64 kind, int64 most) {
+        isize k = this.rng.below(n: 3);
+        int64 away = 1000i64 + cast<int64>(this.rng.below(n: cast<isize>(most) * 1000));
+        uint16 port = this.servers[k].port();
+        this.troubles = this.troubles + 1i64;
+        string how = "killed";
+        if (kind == 1i64) { how = "frozen"; } else if (kind == 2i64) { how = "told to leave"; }
+        this.doing = "server ${port} is ${how}";
+        say(text: "server ${port} is ${how}, for ${away} ms");
+        if (kind == 0i64) { this.servers[k].kill(); this.pass(millis: away); this.start(which: k); }
+        // Long enough for both connections to notice.
+        else if (kind == 1i64) { this.servers[k].freeze(); this.pass(millis: away + 4000i64); this.servers[k].thaw(); }
+        else {
+            this.servers[k].lameDuck();
+            Instant from = monotonicNow();
+            while (!this.servers[k].isGone() && from.elapsed().asSecs() < 45i64) { this.pass(millis: 100i64); }
+            this.servers[k].kill();
+            this.pass(millis: away);
+            this.start(which: k);
+        }
+    }
+
+    // Its log would grow for hours, and this program with it, which reads it.
+    fn void start(isize which) { this.servers[which].setLogAside(number: this.troubles); this.servers[which].launch(); }
+
+    // Everything that is stored has been read, and the keys are right at the end.
+    public fn void finish() {
+        this.doing = "ending";
+        borrow this.all.lock().value() as l { l.endWriting(); }
+        Instant from = monotonicNow();
+        bool read = false;
+        while (!read && from.elapsed().asSecs() < UNREAD_SECS) {
+            this.pass(millis: 200i64);
+            borrow this.all.lock().value() as l { read = l.readOf(writer: 0) >= l.storedBy(writer: 0) && l.readOf(writer: 1) >= l.storedBy(writer: 1); }
+        }
+        if (!read) { wrong(all: this.all, what: "not all that is stored was read ${UNREAD_SECS} s after the last"); }
+        this.sample();
+        borrow this.all.lock().value() as l { l.end(); }
+        this.speak();
+        say(text: this.summary(c: this.sums()));
+    }
+}
+
+unsafe fn void append(const ref string path, const ref string text) {
+    Result<File, IoError> opened = File.open(path: path, mode: OpenMode::Append);
+    match (give opened) { case Ok(value: f): { File out = give f; _ = out.write(bytes: text.bytes()); } case Err(error: e): { } };
+}
+
+fn string soakMember(uint16 self, uint16 a, uint16 b, uint16 c) {
+    return "jetstream: { max_mem: 64M, max_file: 2G }\nlame_duck_duration: \"30s\"\nlame_duck_grace_period: \"1s\"\ncluster { name: \"c\", listen: \"127.0.0.1:${self}\", routes: [\"nats://127.0.0.1:${a}\", \"nats://127.0.0.1:${b}\", \"nats://127.0.0.1:${c}\"] }";
+}
+
+fn int32 soakTests() {
+    int64 length = seconds(name: "NATSTEST_SOAK_SECONDS", without: 0i64);
+    int64 pause = seconds(name: "NATSTEST_SOAK_PAUSE", without: 2i64);
+    int64 most = 2i64;
+    if (length > 0i64) { most = 15i64; }
+    DynamicArray<uint16> ports = freePorts(count: 6);
+    DynamicArray<Server> servers = DynamicArray.empty();
+    isize i = 0;
+    while (i < 3) { Server s = Server.startAt(port: ports[i + 3], config: soakMember(self: ports[i], a: ports[0], b: ports[1], c: ports[2])); servers.add(item: give s); i = i + 1; }
+    string urls = servers[0].address().concat(other: ",").concat(other: servers[1].address()).concat(other: ",").concat(other: servers[2].address());
+    Config config = configFor(url: urls);
+    _ = config.setReconnectWait(from: ms(n: 50i64), to: ms(n: 1000i64));
+    // A server that is frozen is missed after 3 to 4 seconds.
+    _ = config.setPing(interval: secs(n: 1i64), outstanding: 2);
+    _ = config.setConnectTimeout(timeout: secs(n: 2i64));
+    Connection one = connectWith(config: config, what: "the writers' connection");
+    Connection two = connectWith(config: config, what: "the readers' connection");
+    JetStream js = JetStream.of(client: one.client());
+    JetStream reading = JetStream.of(client: two.client());
+    _ = js.setTimeout(limit: ms(n: CALL_MS)); _ = reading.setTimeout(limit: ms(n: CALL_MS));
+
+    StreamConfig sc = StreamConfig.make(name: "SOAK");
+    sc.addSubject(subject: "soak.s");
+    sc.setReplicas(count: 3);
+    sc.setMaxAge(age: secs(n: 600i64));
+    sc.setMaxBytes(bytes: 268435456i64);
+    Instant from = monotonicNow();
+    Result<StreamInfo, NatsError> stream = js.createStream(config: sc);
+    while (again(r: stream, from: from)) { stream = js.createStream(config: sc); }
+    _ = must(r: give stream, what: "a stream of three replicas");
+    ConsumerConfig cc = ConsumerConfig.durable(name: "c");
+    cc.setAckWait(wait: secs(n: 5i64));
+    Result<ConsumerInfo, NatsError> consumer = js.createConsumer(stream: "SOAK", config: cc);
+    while (again(r: consumer, from: from)) { consumer = js.createConsumer(stream: "SOAK", config: cc); }
+    _ = must(r: give consumer, what: "a consumer");
+    BucketConfig bc = BucketConfig.make(bucket: "soak");
+    bc.setReplicas(count: 3);
+    Result<Bucket, NatsError> made = Bucket.make(js: copy js, config: copy bc);
+    while (again(r: made, from: from)) { made = Bucket.make(js: copy js, config: copy bc); }
+    Bucket keys = must(r: give made, what: "a bucket");
+    ObjectStoreConfig oc = ObjectStoreConfig.make(bucket: "soak");
+    oc.setReplicas(count: 3);
+    oc.setMaxBytes(bytes: 134217728i64);
+    Result<ObjectStore, NatsError> built = ObjectStore.make(js: copy js, config: copy oc);
+    while (again(r: built, from: from)) { built = ObjectStore.make(js: copy js, config: copy oc); }
+    ObjectStore objects = must(r: give built, what: "an object store");
+    // What was just put is read, so by whoever has it.
+    objects.setReadFromLeader(on: true);
+    Result<Bucket, NatsError> opened = Bucket.open(js: copy reading, bucket: "soak");
+    while (again(r: opened, from: from)) { opened = Bucket.open(js: copy reading, bucket: "soak"); }
+    Bucket seen = must(r: give opened, what: "the bucket, for the watch");
+    Result<Watcher, NatsError> begun = seen.watchAll();
+    while (again(r: begun, from: from)) { begun = seen.watchAll(); }
+    Watcher watcher = must(r: give begun, what: "a watch");
+
+    Service service = must(r: Service.start(client: two.client(), config: ServiceConfig.make(name: "echo", version: "1.0.0")), what: "a service");
+    EndpointConfig ec = EndpointConfig.make(name: "echo");
+    ec.setSubject(subject: "soak.echo");
+    Endpoint endpoint = must(r: service.addEndpoint(config: give ec), what: "an endpoint");
+    Subscription core = must(r: two.client().subscribe(subject: "soak.core"), what: "subscribe");
+    _ = two.client().flush(timeout: secs(n: 5i64));
+
+    Locked<Ledger> all = Locked.make(value: Ledger.make());
+    Isolate echoing = spawn echo(requests: give endpoint, all: copy all);
+    int32 failed = 0;
+    // What a connection takes for its requests it takes once: the first of them make room, and the others use it.
+    {
+        Client c = one.client();
+        burst(c: c, all: all, lots: 80);
+        int64 before = myMemory();
+        burst(c: c, all: all, lots: 240);
+        int64 grown = myMemory() - before;
+        failed = failed + check(ok: grown < 8192i64, what: "120,000 requests more take ${grown} KB more");
+    }
+    {
+        DynamicArray<Isolate> crew = DynamicArray.empty();
+        Isolate a = spawn writeOne(js: copy js, all: copy all); crew.add(item: give a);
+        Isolate b = spawn writeMany(js: copy js, all: copy all); crew.add(item: give b);
+        Isolate c = spawn readStream(js: copy reading, all: copy all); crew.add(item: give c);
+        Isolate d = spawn readStream(js: copy reading, all: copy all); crew.add(item: give d);
+        Isolate e = spawn talk(c: one.client(), all: copy all); crew.add(item: give e);
+        Isolate f = spawn listen(sub: give core, all: copy all); crew.add(item: give f);
+        Isolate g = spawn ask(c: one.client(), all: copy all); crew.add(item: give g);
+        Isolate h = spawn putKeys(b: copy keys, all: copy all); crew.add(item: give h);
+        Isolate j = spawn watchKeys(w: give watcher, all: copy all); crew.add(item: give j);
+        Isolate k = spawn keepObjects(s: give objects, all: copy all); crew.add(item: give k);
+        Isolate m = spawn visit(config: copy config, c: one.client(), all: copy all); crew.add(item: give m);
+
+        Overseer eye = Overseer.make(all: copy all, servers: give servers, near: one.client(), far: two.client(), js: copy js, bucket: copy keys, every: seconds(name: "NATSTEST_SOAK_EVERY", without: 5i64));
+        Instant start = monotonicNow();
+        int64 round = 0i64;
+        eye.whole();
+        eye.inspect();
+        while ((length == 0i64 && round < 3i64 || start.elapsed().asSecs() < length) && !eye.isToStop()) {
+            eye.trouble(kind: round % 3i64, most: most);
+            eye.whole();
+            eye.inspect();
+            eye.move();
+            eye.rest(span: pause);
+            round = round + 1i64;
+        }
+        eye.finish();
+        service.stop();
+        failed = failed + cast<int32>(eye.wrongs());
+        // The crew ends here, before the servers and the connections do.
+        while (crew.length() > 0) { Optional<Isolate> last = crew.pop(); }
+    }
+    { Isolate last = give echoing; }
+    one.close();
+    two.close();
+    return failed;
+}

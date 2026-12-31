@@ -43,13 +43,14 @@ export KAMA=…/kama                       # when it is not on the PATH
 tools/test.sh                            # hermetic, seconds
 tools/test-integration.sh [group…]       # live; --server V and --mode debug|release narrow it
 tools/check-readme.sh; tools/check-examples.sh
+tools/soak.sh --hours 8                  # by hand, at night: everything at once, on a cluster that loses its servers
 ```
 
 - `newest` in GitHub's Actions is `tools/test.sh` on kama's newest release with the newest dependencies, on a push and by hand, for `main` and for the
   last release's tag; `ci` has what is pinned. `main` red: something is to be changed here, or it is kama's and goes in KAMA_GAPS.md. Only
   `last release` red: a version is due. What it tested is in its annotation. Nothing here runs by the clock, and nothing is to: the
   owner does not want it.
-- The whole live matrix is 160 runs, and takes about 3 minutes with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
+- The whole live matrix is 168 runs, and takes about 3 minutes with `--jobs 7` on 12 cores. The outputs and the servers' logs of the
   last run are in `out/natstest/<version>-<mode>-<group>/`.
 - CI runs the README's programs and the examples on every server, and the two scripts take 2.15.4 unless told: after a change to either,
   run them with `--server 2.11.17` too. What needs a newer server asks first whether it can.
@@ -59,6 +60,10 @@ tools/check-readme.sh; tools/check-examples.sh
 - A server's odd behaviour is played: `tests/unit/wire_test.kama` over loopback, `pull_test.kama` and `many_test.kama` in memory, and
   `object_test.kama` an object store in memory, which goes wrong when it is told to (`arm`). For a call of a few messages `script.kama`
   answers one word for each. In `service_test.kama` the test itself is the server, step by step (`Stand`).
+- The live group `soak` is a short form of `tools/soak.sh`, and the same program (`soak_test.kama`): each trouble once. A call that fails while a
+  server is away is counted, and is no fault; what is one is said at the top of the file. After a change to it, see that it still finds a
+  waiter that is never removed, frames that are sent again after a loss, and a core message that is dropped. `out/soak/last/status` says how
+  a run is, in three lines.
 - `tests/unit` reaches internal modules, so `tools/test.sh` compiles it inside a copy of `src/` (KNA-3).
 - After a server of a cluster is killed or comes back, a call may go unanswered, on nats-server 2.12 for 45 s and more. A test
   asks again, as an application must (`again` in `stream_cluster_test.kama`).

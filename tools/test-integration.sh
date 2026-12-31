@@ -26,7 +26,7 @@ if [ "${1:-}" = --one ]; then  # --one <version> <mode> <group>: how this script
 fi
 
 # The longest first, so that no job is left running alone at the end.
-GROUPS_ALL="stream-cluster priority-cluster batch-cluster schedule schedule-cluster priority stream-restart mirror object kv consume cluster core service reconnect auth tls tls-cluster streams batch"
+GROUPS_ALL="stream-cluster soak priority-cluster batch-cluster schedule schedule-cluster priority stream-restart mirror object kv consume cluster core service reconnect auth tls tls-cluster streams batch"
 servers= modes= groups= jobs=6
 while [ $# -gt 0 ]; do
     case "$1" in

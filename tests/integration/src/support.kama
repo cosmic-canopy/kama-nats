@@ -1,4 +1,4 @@
-import { core::println, core::env::env, std::collections::DynamicArray, std::fs::createDirAll, std::fs::removeDirAll, std::fs::readText, std::fs::writeText, std::io::IoError,
+import { core::println, core::env::env, std::collections::DynamicArray, std::fs::createDirAll, std::fs::removeDirAll, std::fs::rename, std::fs::readText, std::fs::writeText, std::io::IoError,
          std::net::TcpListener, std::net::TcpStream, std::net::SocketAddr, std::process::Command, std::process::Process, std::process::Stdio,
          std::process::ExitStatus, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep,
          nats::Connection, nats::Client, nats::Config, nats::Subscription, nats::Events, nats::Event, nats::EventKind, nats::Message, nats::NatsError };
@@ -173,6 +173,12 @@ type resource Server {
     public unsafe fn void lameDuck() { this.signal(number: sigUsr2()); }
     public unsafe fn void freeze() { this.signal(number: sigStop()); }
     public unsafe fn void thaw() { this.signal(number: sigCont()); }
+    // Begin a new log at the next `launch`, which reads all of it: for one that is started often. It must not run.
+    public unsafe fn void setLogAside(int64 number) { _ = rename(from: this.dir.concat(other: "/log"), to: this.dir.concat(other: "/log.${number}")); }
+    // Whether it has ended by itself, as one that was told to leave does.
+    public unsafe fn bool isGone() { return this.running.length() == 0 || this.hasEnded(); }
+    // Its number as a process; 0 while it does not run.
+    public const fn int32 pid() { if (this.running.length() == 0) { return 0; } return this.running[0].id(); }
     unsafe fn void signal(int32 number) { if (this.running.length() > 0) { _ = this.running[0].signal(sig: number); } }
     unsafe ~Server() { this.kill(); }
 }
