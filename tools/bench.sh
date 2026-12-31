@@ -102,8 +102,11 @@ one() {
     who=$1; what=$2; shift 2
     case "$what" in
     js-read) theirs consumer rm BENCH bench -f >/dev/null 2>&1 || true; theirs consumer rm BENCH nats-bench -f >/dev/null 2>&1 || true ;;
-    # It says that it is done while the server still deletes the files, which delays what comes next.
-    js-*) quietly stream purge BENCH -f; sleep 0.3 ;;
+    js-*)
+        quietly stream purge BENCH -f
+        # It says that it is done while the server still deletes the files, which delays what comes next when they are large. With small ones a
+        # pause does more harm: the processor falls asleep.
+        if [ $((size * msgs)) -gt 500000000 ]; then sleep 0.3; fi ;;
     esac
     if [ "$what" = core-sub ]; then
         timed "$who" "$@" & reader=$!
