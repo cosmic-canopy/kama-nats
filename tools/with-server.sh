@@ -3,7 +3,7 @@
 #
 #   tools/with-server.sh [--server VERSION] [--tls] command [argument…]
 #
-# NATS_URL is a server with JetStream on. With --tls, NATS_TLS_URL is a second one that takes only TLS, wants a client
+# NATS_URL is a server with JetStream on. With --tls, NATS_TLS_URL is a second one, with JetStream too, that takes only TLS, wants a client
 # certificate (out/test-certs) and the login app/secret. Both listen on free ports of 127.0.0.1, keep what they store in a
 # temporary directory, and are stopped when the command ends.
 set -eu
@@ -43,7 +43,7 @@ NATS_URL=nats://127.0.0.1:$port; export NATS_URL
 if [ "$tls" = 1 ]; then
     "$ROOT/tools/gen-test-certs.sh" >/dev/null
     certs=$ROOT/out/test-certs
-    start tls --user app --pass secret --tlsverify --tlscert "$certs/server.crt" --tlskey "$certs/server.key" --tlscacert "$certs/ca.crt"
+    start tls -js -sd "$dir/js-tls" --user app --pass secret --tlsverify --tlscert "$certs/server.crt" --tlskey "$certs/server.key" --tlscacert "$certs/ca.crt"
     NATS_TLS_URL=tls://localhost:$port; export NATS_TLS_URL
 fi
 "$@"

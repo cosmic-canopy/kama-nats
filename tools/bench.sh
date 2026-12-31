@@ -2,7 +2,7 @@
 # bench.sh — how fast this client is beside nats.go, on one machine: bench/ and `nats bench` of the official CLI, in turn against
 # the same server. By hand only; it takes about a minute, and the machine should have nothing else to do.
 #
-#   tools/bench.sh [--rounds N] [--server VERSION] [--also PROGRAM] [measurement…]
+#   tools/bench.sh [--rounds N] [--server VERSION] [--tls] [--also PROGRAM] [measurement…]
 #
 # 3 rounds, on 2.15.4, of core-pub, core-sub, request, js-one, js-batch, js-window and js-read. There are kv-put, kv-get, object-put and
 # object-get too (bench/src/main.kama says what each does), and nats.go has no part in the objects and in js-window. BENCH_SIZE (128 bytes),
@@ -43,12 +43,13 @@ cli() {
 }
 
 if [ -z "${BENCH_INSIDE:-}" ]; then
-    rounds=3; version=2.15.4; also=""
+    rounds=3; version=2.15.4; also=""; tls=""
     while [ $# -gt 0 ]; do
         case "$1" in
         --rounds) rounds=${2:?}; shift 2 ;;
         --server) version=${2:?}; shift 2 ;;
         --also) also=${2:?}; shift 2 ;;
+        --tls) tls=--tls; shift ;;
         -*) echo "bench.sh: unknown option $1" >&2; exit 2 ;;
         *) break ;;
         esac
@@ -58,7 +59,7 @@ if [ -z "${BENCH_INSIDE:-}" ]; then
     "$KAMA" pkg install "$ROOT/bench/kama.json" >/dev/null
     "$KAMA" build "$ROOT/bench/kama.json" --release -o "$out/bench" >"$out/build.log" 2>&1 || { cat "$out/build.log" >&2; exit 1; }
     BENCH_INSIDE=$(cli); export BENCH_INSIDE
-    BENCH_ROUNDS=$rounds BENCH_ALSO=$also exec "$ROOT/tools/with-server.sh" --server "$version" "$0" "$@"
+    BENCH_ROUNDS=$rounds BENCH_ALSO=$also exec "$ROOT/tools/with-server.sh" --server "$version" $tls "$0" "$@"
 fi
 
 # From here on there is a server, at NATS_URL.
@@ -66,6 +67,12 @@ out=$ROOT/out/bench
 nats=$BENCH_INSIDE
 given=${BENCH_MSGS:-}; size=${BENCH_SIZE:-128}; batch=${BENCH_BATCH:-500}; clients=${BENCH_CLIENTS:-1}
 rm -rf "$out/home" "$out/results"; mkdir -p "$out/home"; : >"$out/results"
+if [ -n "${NATS_TLS_URL:-}" ]; then
+    # The login is in the URL, for both.
+    NATS_URL=tls://app:secret@${NATS_TLS_URL#tls://}; BENCH_CERTS=$ROOT/out/test-certs
+    NATS_CA=$BENCH_CERTS/ca.crt; NATS_CERT=$BENCH_CERTS/client.crt; NATS_KEY=$BENCH_CERTS/client.key
+    export NATS_URL BENCH_CERTS NATS_CA NATS_CERT NATS_KEY
+fi
 
 # The CLI, with none of the user's own settings.
 theirs() { env HOME="$out/home" XDG_CONFIG_HOME="$out/home" "$nats" "$@"; }
@@ -95,7 +102,8 @@ one() {
     who=$1; what=$2; shift 2
     case "$what" in
     js-read) theirs consumer rm BENCH bench -f >/dev/null 2>&1 || true; theirs consumer rm BENCH nats-bench -f >/dev/null 2>&1 || true ;;
-    js-*) quietly stream purge BENCH -f ;;
+    # It says that it is done while the server still deletes the files, which delays what comes next.
+    js-*) quietly stream purge BENCH -f; sleep 0.3 ;;
     esac
     if [ "$what" = core-sub ]; then
         timed "$who" "$@" & reader=$!
@@ -131,7 +139,7 @@ for what in "$@"; do
         env HOME="$out/home" XDG_CONFIG_HOME="$out/home" "$nats" bench service serve plain.x --size=$size --no-progress >/dev/null 2>&1 & responder=$!
         sleep 0.5
     fi
-    if [ "$what" = js-read ]; then quietly stream purge BENCH -f; quietly bench js pub async bench.x --stream=BENCH --msgs=$msgs --size=$size --no-progress; fi
+    if [ "$what" = js-read ]; then quietly stream purge BENCH -f; quietly bench js pub async bench.x --stream=BENCH --batch=$batch --msgs=$msgs --size=$size --no-progress; fi
     round=0
     while [ $round -lt "$BENCH_ROUNDS" ]; do
         command=$(same "$what")
