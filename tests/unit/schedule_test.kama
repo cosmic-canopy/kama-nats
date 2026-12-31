@@ -1,0 +1,166 @@
+import { std::time::Duration, std::time::Timestamp, nats::NatsError, nats::Headers, nats::jetstream::JetStream, nats::jetstream::Schedule, nats::jetstream::PubAck, nats::jetstream::PendingAck,
+         nats::jetstream::PublishOptions, nats::jetstream::PublishBatch, nats::jetstream::StreamConfig, check, same, Script };
+export { scheduleTests };
+
+// Schedules: what the stream is asked before it gets one, and what each kind is on the wire.
+
+fn Duration secs(int64 n) { return Duration.fromSecs(s: n); }
+fn string outcome(Result<PubAck, NatsError> r) {
+    return match (give r) {
+        case Ok(value: a): { uint64 n = a.sequence(); := "kept as ${n}"; }
+        case Err(error: e): { int32 c = e.apiCode(); if (c != 0) { return "${c}"; } := e.message(); }
+    };
+}
+fn Schedule later() { return Schedule.at(time: Timestamp.fromUnixMillis(ms: 1800000000123i64), target: "out"); }
+comptime string AT = "Nats-Schedule: @at 2027-01-15T08:00:00.123Z,";
+
+fn int32 scheduleTests() { return asking() + kinds() + refused() + ending(); }
+
+// How a schedule fares with a server that answers so, and how many messages it was sent.
+fn string one(const ref string script, const ref Schedule schedule) {
+    Script s = Script.make(script: script);
+    JetStream js = s.jetStream();
+    string o = outcome(r: js.scheduleText(subject: "s.1", schedule: schedule, text: "x"));
+    isize n = 0;
+    foreach (string line in s.came().split(separator: "\n")) { if (line.length() > 0) { n = n + 1; } }
+    return "${n}: ".concat(other: o);
+}
+fn int32 asking() {
+    int32 failed = 0;
+    Schedule once = later();
+    Schedule sampled = later(); sampled.setSource(subject: "in");
+    Schedule rolled = later(); rolled.setRollup(on: true);
+    Schedule often = Schedule.every(interval: secs(n: 90i64), target: "out");
+    Schedule daily = Schedule.cron(expression: "@daily", target: "out");
+    string old = "1: messages are scheduled from nats-server 2.12 on, and this one is older";
+    string part = "1: nats-server 2.12 has only schedules for one time, without a source and without a rollup; the rest is from 2.14 on";
+    failed = failed + same(got: one(script: "e10190 ack", schedule: once), want: "2: kept as 7", what: "a server with all schedules");
+    failed = failed + same(got: one(script: "e10190 ack", schedule: often), want: "2: kept as 7", what: "a server with all schedules, again and again");
+    failed = failed + same(got: one(script: "e10189 ack", schedule: once), want: "2: kept as 7", what: "nats-server 2.12, once");
+    failed = failed + same(got: one(script: "e10189 ack", schedule: sampled), want: copy part, what: "nats-server 2.12, with a source");
+    failed = failed + same(got: one(script: "e10189 ack", schedule: rolled), want: copy part, what: "nats-server 2.12, with a rollup");
+    failed = failed + same(got: one(script: "e10189 ack", schedule: often), want: copy part, what: "nats-server 2.12, again and again");
+    failed = failed + same(got: one(script: "e10189 ack", schedule: daily), want: copy part, what: "nats-server 2.12, cron");
+    failed = failed + same(got: one(script: "e10070 ack", schedule: once), want: copy old, what: "nats-server 2.11");
+    failed = failed + same(got: one(script: "e10188 ack", schedule: once), want: "1: 10188", what: "a stream that allows none");
+    failed = failed + same(got: one(script: "e10077 ack", schedule: once), want: "1: 10077", what: "another refusal");
+    failed = failed + same(got: one(script: "ack", schedule: once), want: "1: the answer to a schedule is not a stream's", what: "a question that is taken for a message");
+    failed = failed + check(ok: one(script: "text ack", schedule: once).startsWith(prefix: "1: the answer is not JSON"), what: "an answer that is none");
+    failed = failed + same(got: one(script: "- ack", schedule: once), want: "1: timed out", what: "no answer");
+    failed = failed + same(got: one(script: "503 503 e10190 503 ack", schedule: once), want: "5: kept as 7", what: "nobody there for a while");
+    failed = failed + same(got: one(script: "503", schedule: once), want: "3: no responders are available for the request", what: "nobody there");
+    failed = failed + same(got: one(script: "e10190 e10191", schedule: once), want: "2: 10191", what: "a schedule that is refused");
+    failed = failed + same(got: one(script: "e10190 -", schedule: once), want: "2: timed out", what: "a schedule without an answer");
+    return failed;
+}
+
+// What a schedule is on the wire, after the question.
+fn string wired(const ref Schedule schedule, const ref Headers headers, const ref PublishOptions options) {
+    Script s = Script.make(script: "e10190 ack");
+    JetStream js = s.jetStream();
+    string o = outcome(r: js.scheduleWith(subject: "s.1", schedule: schedule, headers: headers, options: options, data: "x".bytes()));
+    if (o != "kept as 7") { return give o; }
+    string all = s.came();
+    isize cut = match (all.find(substring: "\n")) { case Some(value: i): i; case None: 0; };
+    string question = all.substring(start: 0, end: cut);
+    if (!question.startsWith(prefix: "s.1: Nats-Schedule: @every 1s, Nats-Expected-Last-Msg-Id: ")) { return give question; }
+    return all.substring(start: cut + 1, end: all.length());
+}
+fn int32 kinds() {
+    int32 failed = 0;
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    Schedule once = later();
+    failed = failed + same(got: wired(schedule: once, headers: none, options: plain), want: "s.1: ".concat(other: AT).concat(other: " Nats-Schedule-Target: out, x\n"), what: "once, to the millisecond");
+    Schedule often = Schedule.every(interval: secs(n: 5400i64), target: "out");
+    often.setTtl(ttl: secs(n: 60i64)); often.setSource(subject: "in"); often.setRollup(on: true);
+    failed = failed + same(got: wired(schedule: often, headers: none, options: plain), want: "s.1: Nats-Schedule: @every 5400s, Nats-Schedule-Target: out, Nats-Schedule-Source: in, Nats-Schedule-TTL: 60s, Nats-Schedule-Rollup: sub, x\n", what: "again and again");
+    Schedule cron = Schedule.cron(expression: "0 30 9 * * mon-fri", target: "out");
+    cron.setTimeZone(name: "Europe/Amsterdam"); cron.setNeverExpires();
+    Schedule same1 = copy cron;
+    failed = failed + same(got: wired(schedule: same1, headers: none, options: plain), want: "s.1: Nats-Schedule: 0 30 9 * * mon-fri, Nats-Schedule-Time-Zone: Europe/Amsterdam, Nats-Schedule-Target: out, Nats-Schedule-TTL: never, x\n", what: "cron, copied");
+    Headers own = Headers.empty();
+    _ = own.add(name: "X", value: "y");
+    PublishOptions kept = PublishOptions.make();
+    _ = kept.setId(id: "i"); kept.setNeverExpires(); kept.setExpectedLastSubjectSequence(sequence: 0ui64);
+    string line = wired(schedule: once, headers: own, options: kept);
+    foreach (string h in "X: y|Nats-Msg-Id: i|Nats-TTL: never|Nats-Expected-Last-Subject-Sequence: 0|Nats-Schedule-Target: out".split(separator: "|")) {
+        failed = failed + check(ok: line.contains(substring: h), what: "with the caller's headers and options: ${h}");
+    }
+
+    // Without the question.
+    Script s = Script.make(script: "ack");
+    JetStream js = s.jetStream();
+    PendingAck p = match (js.startSchedule(subject: "s.1", schedule: once, headers: none, options: plain, data: "x".bytes())) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } };
+    failed = failed + same(got: outcome(r: p.wait(timeout: secs(n: 1i64))), want: "kept as 7", what: "one that is started");
+    failed = failed + same(got: s.came(), want: "s.1: ".concat(other: AT).concat(other: " Nats-Schedule-Target: out, x\n"), what: "asks nothing first");
+    StreamConfig c = StreamConfig.make(name: "S");
+    bool before = c.allowSchedules();
+    c.setAllowSchedules(on: true);
+    failed = failed + check(ok: !before && c.allowSchedules() && c.field(name: "allow_msg_schedules") == "true", what: "a stream that allows schedules");
+    return failed;
+}
+
+// What is wrong with a schedule is said before the stream is asked anything.
+fn int32 refused() {
+    int32 failed = 0;
+    Script s = Script.make(script: "e10190 ack");
+    JetStream js = s.jetStream();
+    string seconds = "a schedule repeats after whole seconds, one at least";
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: Schedule.every(interval: Duration.fromMillis(ms: 999i64), target: "out"), text: "")), want: copy seconds, what: "too often");
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: Schedule.every(interval: Duration.fromMillis(ms: 1500i64), target: "out"), text: "")), want: copy seconds, what: "half a second");
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: Schedule.every(interval: secs(n: -5i64), target: "out"), text: "")), want: copy seconds, what: "backwards");
+    foreach (string bad in "*/5 * * * *||@every 5m|@at 2027-01-15T08:00:00Z|0 0 0 0 0 0 0|daily".split(separator: "|")) {
+        failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: Schedule.cron(expression: copy bad, target: "out"), text: "")), want: "a cron schedule has six fields, the first for the seconds, or is a name like @daily, and not \"".concat(other: bad).concat(other: "\""), what: "no cron schedule: ${bad}");
+    }
+    failed = failed + check(ok: outcome(r: js.scheduleText(subject: "s", schedule: Schedule.cron(expression: "@daily\r\nX:", target: "out"), text: "")).contains(substring: "header"), what: "a line break in an expression");
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "out", schedule: later(), text: "")), want: "a schedule cannot send to its own subject, out", what: "to itself");
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: Schedule.at(time: Timestamp.epoch(), target: ""), text: "")), want: "a subject cannot be empty", what: "to nobody");
+    failed = failed + check(ok: outcome(r: js.scheduleText(subject: "s", schedule: Schedule.at(time: Timestamp.epoch(), target: "out.*"), text: "")).contains(substring: "wildcard"), what: "to a wildcard");
+    Schedule x = later(); x.setSource(subject: "in.>");
+    failed = failed + check(ok: outcome(r: js.scheduleText(subject: "s", schedule: x, text: "")).contains(substring: "wildcard"), what: "from a wildcard");
+    x = later(); x.setSource(subject: "out");
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: x, text: "")), want: "a schedule cannot send what is on its own subject or on its target, out", what: "from its target");
+    x = later(); x.setSource(subject: "s");
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: x, text: "")), want: "a schedule cannot send what is on its own subject or on its target, s", what: "from itself");
+    x = later(); x.setTimeZone(name: "UTC");
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: x, text: "")), want: "only a cron schedule has a time zone", what: "a time zone for one time");
+    x = later(); x.setTtl(ttl: Duration.fromMillis(ms: 10i64));
+    failed = failed + same(got: outcome(r: js.scheduleText(subject: "s", schedule: x, text: "")), want: "a message's life is at least a second", what: "too short a life");
+    Headers own = Headers.empty();
+    _ = own.add(name: "Nats-Schedule-Target", value: "other");
+    PublishOptions plain = PublishOptions.make();
+    x = later();
+    failed = failed + same(got: outcome(r: js.scheduleWith(subject: "s", schedule: x, headers: own, options: plain, data: "".bytes())), want: "a schedule sets the header Nats-Schedule-Target itself, and cannot end another", what: "a schedule's header of the caller's");
+    PublishOptions ends = PublishOptions.make();
+    _ = ends.setEndsSchedule(subject: "s.2", sequence: 3ui64);
+    Headers none = Headers.empty();
+    failed = failed + check(ok: outcome(r: js.scheduleWith(subject: "s", schedule: x, headers: none, options: ends, data: "".bytes())).endsWith(suffix: "and cannot end another"), what: "a schedule that ends another");
+    bool started = match (js.startSchedule(subject: "out", schedule: x, headers: none, options: plain, data: "".bytes())) { case Ok(value: p): true; case Err(error: e): false; };
+    failed = failed + check(ok: !started, what: "nor is a wrong one started");
+    failed = failed + same(got: s.came(), want: "", what: "and nothing was sent for any of them");
+    return failed;
+}
+
+fn string said(Result<Unit, NatsError> r) { return match (give r) { case Ok(value: u): "ok"; case Err(error: e): e.message(); }; }
+fn int32 ending() {
+    int32 failed = 0;
+    Script s = Script.make(script: "ack");
+    JetStream js = s.jetStream();
+    Headers none = Headers.empty();
+    PublishOptions ends = PublishOptions.make();
+    failed = failed + same(got: said(r: ends.setEndsSchedule(subject: "s.*", sequence: 3ui64)).concat(other: "|").concat(other: said(r: ends.setEndsSchedule(subject: "s.1", sequence: 0ui64))), want: "a message cannot be published to a wildcard: \"s.*\"|a stream's first sequence is 1", what: "no schedule to end");
+    failed = failed + same(got: said(r: ends.setEndsSchedule(subject: "s.9", sequence: 9ui64)).concat(other: said(r: ends.setEndsSchedule(subject: "s.1", sequence: 3ui64))), want: "okok", what: "the last one set counts");
+    failed = failed + same(got: outcome(r: js.publishWith(subject: "s.1", headers: none, options: ends, data: "x".bytes())), want: "a message to s.1 cannot end the schedule there: only one to another subject can", what: "one that ends itself");
+    PublishBatch b = PublishBatch.make();
+    b.addWith(subject: "s.1", headers: none, options: ends, data: "x".bytes());
+    string batch = match (js.publishBatch(batch: b)) { case Ok(value: a): "kept"; case Err(error: e): e.message(); };
+    failed = failed + same(got: give batch, want: "message 1 of the batch, to s.1, is to end the schedule on its own subject, which only one to another can", what: "and in a batch");
+    failed = failed + same(got: s.came(), want: "", what: "nothing is sent for either");
+    failed = failed + same(got: outcome(r: js.publishWith(subject: "out", headers: none, options: ends, data: "x".bytes())), want: "kept as 7", what: "one that ends another");
+    failed = failed + same(got: s.came(), want: "out: Nats-Schedule-Next: purge, Nats-Expected-Last-Subject-Sequence: 3, Nats-Expected-Last-Subject-Sequence-Subject: s.1, Nats-Scheduler: s.1, x\n", what: "on the wire");
+    PublishOptions both = PublishOptions.make();
+    both.setExpectedLastSubjectSequence(sequence: 1ui64);
+    failed = failed + same(got: said(r: both.setEndsSchedule(subject: "s.1", sequence: 3ui64)), want: "a message can expect the last sequence of one subject, its own or the schedule's", what: "two expectations");
+    return failed;
+}

@@ -1,0 +1,126 @@
+import { std::collections::DynamicArray, std::time::Duration, std::time::Timestamp, nats::NatsError, nats::Client, nats::Headers, nats::Nuid, nats::checkSubject,
+         nats::wire::WRONG_LAST_ID, nats::wire::SCHEDULE_PATTERN, nats::wire::SCHEDULE_TARGET, PublishOptions, PubAck, joined, askStreamOf, readAck };
+export { Schedule, askSchedules };
+
+// nats::jetstream — when a stream is to send a message by itself, and to which of its subjects (`JetStream.schedule`, ADR-51).
+//
+//     Schedule later = Schedule.at(time: unixNow() + Duration.fromSecs(s: 3600i64), target: "orders.remind");
+//     … js.scheduleText(subject: "schedules.order.42", schedule: later, text: "still open?") …
+//
+// The schedule is a message, which the stream keeps on a subject of its own: another schedule there takes its place, and whatever
+// removes it ends it, a limit of the stream such as its age included. What it sends is kept in the same stream, on `target`, and read
+// through a consumer; a subscription is not told of it. Both subjects must be the stream's, and it must allow schedules
+// (`StreamConfig.setAllowSchedules`). What is wrong with a schedule is said when it is given to the stream, before anything is sent.
+type resource Schedule implements Sendable, Copyable<This>(bare: give) {
+    string pattern;
+    string target;
+    string source = "";
+    string zone = "";
+    string life = "";
+    bool replaces = false;
+    bool isAt = false;
+    bool isCron = false;
+    string flaw = "";
+
+    // Once, at this time by the server's clock; at once when it has passed. A server that is down then sends it when it is back.
+    public ctor at(Timestamp time, string target) { this.pattern = "@at ${time}"; this.target = give target; this.isAt = true; }
+    // Again and again, this long apart, and the first after as long: a second at least, and whole seconds. A server that was down sends one
+    // message for all that it missed, and goes on at the usual times; but if it crashed before the very first, it begins anew. So it is with
+    // `cron` too. From nats-server 2.14.
+    public ctor every(Duration interval, string target) {
+        int64 s = interval.asSecs();
+        this.pattern = "@every ${s}s"; this.target = give target;
+        if (s < 1i64 || interval.asNanos() != s * 1000000000i64) { this.flaw = "a schedule repeats after whole seconds, one at least"; }
+    }
+    // Whenever this says: six fields, for the second, minute, hour, day of the month, month and day of the week, as in "0 30 9 * * mon-fri";
+    // or one of @hourly, @daily, @weekly, @monthly and @yearly. In UTC, unless `setTimeZone` says otherwise. From nats-server 2.14.
+    public ctor cron(string expression, string target) {
+        isize fields = 0;
+        foreach (string f in expression.split(separator: " ")) { if (f.length() > 0) { fields = fields + 1; } }
+        bool named = fields == 1 && expression.startsWith(prefix: "@");
+        if (fields != 6 && !named) { this.flaw = "a cron schedule has six fields, the first for the seconds, or is a name like @daily, and not \"".concat(other: expression).concat(other: "\""); }
+        this.pattern = give expression; this.target = give target; this.isCron = true;
+    }
+    public ctor copy(ref Schedule source) {
+        this.pattern = copy source.pattern; this.target = copy source.target; this.source = copy source.source; this.zone = copy source.zone; this.life = copy source.life;
+        this.replaces = source.replaces; this.isAt = source.isAt; this.isCron = source.isCron; this.flaw = copy source.flaw;
+    }
+
+    // How long each message it sends is kept, or that it is kept for ever, whatever the stream's own limit: at least a second, in whole
+    // seconds. The stream must allow it (`StreamConfig.setAllowMessageTtl`). The life of the schedule itself is `PublishOptions.setTtl`'s.
+    public fn void setTtl(Duration ttl) {
+        int64 s = ttl.asSecs();
+        if (s < 1i64) { this.flaw = "a message's life is at least a second"; return; }
+        this.life = "${s}s";
+    }
+    public fn void setNeverExpires() { this.life = "never"; }
+    // Send the last message of this subject, which is the stream's too, and not the schedule's own; that only when there is none. For a
+    // sample of what changes often. From nats-server 2.14.
+    public fn void setSource(string subject) { this.source = give subject; }
+    // The time zone of a cron schedule, by its name: "Europe/Amsterdam". The server must know it. When the clocks change, a time that comes
+    // twice is used twice, and one that does not come is left out.
+    public fn void setTimeZone(string name) { this.zone = give name; }
+    // Have each message it sends replace all before it on its subject. From nats-server 2.14.
+    public fn void setRollup(bool on) { this.replaces = on; }
+
+    // Whether nats-server 2.12 has it. It would send one with a source or a rollup too, and take no notice of either.
+    const fn bool isPlain() { return this.isAt && this.source.length() == 0 && !this.replaces; }
+    // The headers of the message that is the schedule, on `subject`; or what is wrong with it.
+    const fn Result<Headers, NatsError> headersFor(const ref string subject, const ref Headers headers, const ref PublishOptions options) {
+        if (this.flaw.length() > 0) { return Result::Err(error: NatsError::Usage(detail: copy this.flaw)); }
+        Optional<NatsError> bad = checkSubject(s: this.target);
+        match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        if (this.target == subject) { return Result::Err(error: NatsError::Usage(detail: "a schedule cannot send to its own subject, ".concat(other: subject))); }
+        if (this.source.length() > 0) {
+            bad = checkSubject(s: this.source);
+            match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+            if (this.source == subject || this.source == this.target) { return Result::Err(error: NatsError::Usage(detail: "a schedule cannot send what is on its own subject or on its target, ".concat(other: this.source))); }
+        }
+        if (this.zone.length() > 0 && !this.isCron) { return Result::Err(error: NatsError::Usage(detail: "only a cron schedule has a time zone")); }
+        Headers all = joined(headers: headers, options: options);
+        isize i = 0;
+        while (i < all.length()) {
+            // Those of a schedule, and those that end one.
+            if (all.nameAt(index: i).startsWith(prefix: "Nats-Schedule")) { return Result::Err(error: NatsError::Usage(detail: "a schedule sets the header ".concat(other: all.nameAt(index: i)).concat(other: " itself, and cannot end another"))); }
+            i = i + 1;
+        }
+        // An expression or a zone with a line break in it is refused here.
+        Result<Unit, NatsError> set = all.set(name: "Nats-Schedule", value: copy this.pattern);
+        match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        if (this.zone.length() > 0) {
+            set = all.set(name: "Nats-Schedule-Time-Zone", value: copy this.zone);
+            match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        }
+        _ = all.set(name: "Nats-Schedule-Target", value: copy this.target);
+        if (this.source.length() > 0) { _ = all.set(name: "Nats-Schedule-Source", value: copy this.source); }
+        if (this.life.length() > 0) { _ = all.set(name: "Nats-Schedule-TTL", value: copy this.life); }
+        if (this.replaces) { _ = all.set(name: "Nats-Schedule-Rollup", value: "sub"); }
+        return Result::Ok(value: give all);
+    }
+    friend JetStream::scheduleWith[headersFor];
+    friend JetStream::startSchedule[headersFor];
+    friend nats::jetstream::askSchedules[isPlain];
+}
+
+// Ask the stream that `subject` is of whether it can do what this schedule says, without giving it one.
+//
+// nats-server 2.11 knows nothing of schedules: it would keep one as any other message, and never send anything. 2.12 has a part of them, and
+// passes over the rest without a word. So this is a schedule that none takes, for it has no target, and that says by which error it is refused
+// what the server knows; for 2.11 it also expects the last message to have an id that none has.
+fn Result<Unit, NatsError> askSchedules(ref Client nc, Duration span, const ref string subject, const ref Schedule schedule) {
+    Nuid ids = Nuid.make();
+    Headers h = Headers.empty();
+    _ = h.set(name: "Nats-Schedule", value: "@every 1s");
+    _ = h.set(name: "Nats-Expected-Last-Msg-Id", value: ids.next());
+    Result<PubAck, NatsError> got = readAck(answer: askStreamOf(nc: nc, span: span, subject: subject, headers: h));
+    return match (give got) {
+        case Ok(value: a): Result::Err(error: NatsError::Value(detail: "the answer to a schedule is not a stream's"));
+        case Err(error: e): {
+            int32 code = e.apiCode();
+            if (code == SCHEDULE_TARGET || (code == SCHEDULE_PATTERN && schedule.isPlain())) { return Result::Ok(value: Unit::Unit); }
+            if (code == SCHEDULE_PATTERN) { return Result::Err(error: NatsError::Usage(detail: "nats-server 2.12 has only schedules for one time, without a source and without a rollup; the rest is from 2.14 on")); }
+            if (code == WRONG_LAST_ID) { return Result::Err(error: NatsError::Usage(detail: "messages are scheduled from nats-server 2.12 on, and this one is older")); }
+            := Result::Err(error: give e);
+        }
+    };
+}

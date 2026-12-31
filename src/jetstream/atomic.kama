@@ -1,13 +1,10 @@
-import { std::collections::ConstView, std::collections::Deque, std::collections::DynamicArray, std::collections::Set, std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Message, nats::Headers,
+import { std::collections::ConstView, std::collections::Deque, std::collections::DynamicArray, std::collections::Set, std::time::Duration, nats::NatsError, nats::Client, nats::Message, nats::Headers,
          nats::PendingReply, nats::Nuid, nats::checkSubject, nats::encodeHeaders, nats::wire::Deadline, nats::wire::Fields, nats::wire::apiFailure, nats::wire::MOST_BYTES,
-         nats::wire::OTHER_STREAM, nats::wire::BATCH_UNNUMBERED, nats::wire::BATCH_INCOMPLETE, PublishOptions, joined };
+         nats::wire::OTHER_STREAM, nats::wire::BATCH_UNNUMBERED, nats::wire::BATCH_INCOMPLETE, PublishOptions, joined, askStreamOf };
 export { PublishBatch, BatchAck, sendBatch };
 
 // How many messages of a batch, and MOST_BYTES of them, may be without an answer when the next one goes out, but for the last.
 comptime isize MOST_AHEAD = 500;
-// How often a batch is begun when no stream answers, and how long after: as for a publish.
-comptime int32 TRIES = 3;
-comptime int64 PAUSE_MS = 250i64;
 // How long to look for the cause of a refusal. Another stream's answer may come after the one it is the cause of.
 comptime int64 GRACE_MS = 1000i64;
 
@@ -85,6 +82,8 @@ type resource BatchMessage implements Sendable, Copyable<This>(bare: give) {
         // With another subject beside it, it is about that one.
         bool own = this.head.has(name: "Nats-Expected-Last-Subject-Sequence") && !this.head.has(name: "Nats-Expected-Last-Subject-Sequence-Subject");
         if (own && subjects.contains(key: this.to)) { return "expects its subject's last sequence, and one before it in the batch is to that subject"; }
+        bool endsOwn = match (this.head.get(name: "Nats-Scheduler")) { case Some(value: s): s == this.to; case None: false; };
+        if (endsOwn) { return "is to end the schedule on its own subject, which only one to another can"; }
         subjects.add(key: copy this.to);
         string id = match (this.head.get(name: "Nats-Msg-Id")) { case Some(value: s): give s; case None: ""; };
         if (id.length() > 0 && ids.contains(key: id)) { return "has the id of one before it in the batch"; }
@@ -202,25 +201,17 @@ fn Result<string, NatsError> askFor(ref Client nc, Duration span, const ref stri
     _ = h.set(name: "Nats-Batch-Id", value: copy id);
     _ = h.set(name: "Nats-Batch-Sequence", value: "${sequence}");
     _ = h.set(name: "Nats-Expected-Stream", value: "-");
-    DynamicArray<uint8> nothing = DynamicArray.empty();
-    Deadline until = Deadline.after(span: span);
-    int32 left = TRIES;
-    while (true) {
-        Result<Message, NatsError> got = nc.requestWith(subject: subject, headers: h, data: nothing.view(), timeout: until.remaining());
-        left = left - 1;
-        bool nobody = match (got) { case Ok(value: x): false; case Err(error: e): match (e) { case NoResponders: true; case _: false; }; };
-        if (nobody && left > 0 && until.remaining().asNanos() > PAUSE_MS * 1000000i64) { sleep(d: Duration.fromMillis(ms: PAUSE_MS)); continue; }
-        Message m = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
-        return match (heard(m: give m)) {
-            case Refused(error: e, stream: s): {
-                int32 code = e.apiCode();
-                if (code == OTHER_STREAM) { return Result::Err(error: NatsError::Usage(detail: "messages are kept in batches from nats-server 2.12 on, and this one is older")); }
-                if (code != BATCH_INCOMPLETE && code != BATCH_UNNUMBERED) { return Result::Err(error: give e); }
-                := Result::Ok(value: give s);
-            }
-            case _: Result::Err(error: NatsError::Value(detail: "the answer to a batch is not a stream's"));
-        };
-    }
+    Result<Message, NatsError> got = askStreamOf(nc: nc, span: span, subject: subject, headers: h);
+    Message m = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+    return match (heard(m: give m)) {
+        case Refused(error: e, stream: s): {
+            int32 code = e.apiCode();
+            if (code == OTHER_STREAM) { return Result::Err(error: NatsError::Usage(detail: "messages are kept in batches from nats-server 2.12 on, and this one is older")); }
+            if (code != BATCH_INCOMPLETE && code != BATCH_UNNUMBERED) { return Result::Err(error: give e); }
+            := Result::Ok(value: give s);
+        }
+        case _: Result::Err(error: NatsError::Value(detail: "the answer to a batch is not a stream's"));
+    };
 }
 
 fn Result<BatchAck, NatsError> sendBatch(ref Client nc, Duration span, const ref PublishBatch batch) {

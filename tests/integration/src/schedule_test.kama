@@ -1,0 +1,394 @@
+import { std::collections::DynamicArray, std::collections::Map, std::collections::Set, std::time::Duration, std::time::Instant, std::time::monotonicNow, std::time::sleep, std::time::unixNow, std::time::Timestamp,
+         nats::Connection, nats::Client, nats::Config, nats::Headers, nats::NatsError, nats::Subscription,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::Storage, nats::jetstream::Retention, nats::jetstream::Purge, nats::jetstream::StoredMessage,
+         nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo, nats::jetstream::Consumer, nats::jetstream::Batch, nats::jetstream::Delivery,
+         nats::jetstream::PubAck, nats::jetstream::PendingAck, nats::jetstream::PublishOptions, nats::jetstream::PublishBatch, nats::jetstream::Schedule,
+         check, same, ms, secs, Server, configFor, connectWith, connectTo, subscribeTo, heard, freePorts, versionAtLeast, must, again, memberConfig, JS_CONFIG };
+export { scheduleTests, scheduleClusterTests };
+
+// Messages that a stream sends later: on one server, that is down when the time comes, and on three whose leader dies just before it.
+
+fn StreamConfig streamOf(string name, const ref string root) {
+    StreamConfig c = StreamConfig.make(name: give name);
+    c.addSubject(subject: root.concat(other: ".>"));
+    c.setAllowSchedules(on: true);
+    c.setAllowMessageTtl(on: true);
+    return give c;
+}
+fn void makeStream(ref JetStream js, const ref StreamConfig config) { StreamInfo i = must(r: js.createStream(config: config), what: "createStream"); }
+fn Schedule within(int64 inMs, const ref string target) { return Schedule.at(time: unixNow() + ms(n: inMs), target: copy target); }
+fn string outcome(Result<PubAck, NatsError> r) {
+    return match (give r) { case Ok(value: a): "ok"; case Err(error: e): { int32 c = e.apiCode(); if (c != 0) { return "${c}"; } := e.message(); } };
+}
+fn string plan(ref JetStream js, const ref string subject, const ref Schedule schedule) { return outcome(r: js.scheduleText(subject: subject, schedule: schedule, text: "from ".concat(other: subject))); }
+fn uint64 kept(ref JetStream js, const ref string stream) { return must(r: js.streamInfo(name: stream), what: "streamInfo").state().messages; }
+// The texts on a subject, in order.
+fn string texts(ref JetStream js, const ref string stream, const ref string subject) {
+    string all = "";
+    uint64 from = 1ui64;
+    while (true) {
+        StoredMessage m = match (js.getNextMessage(stream: stream, sequence: from, subject: subject)) { case Ok(value: x): give x; case Err(error: e): { return give all; } };
+        all = all.concat(other: must(r: m.text(), what: "text")).concat(other: ";");
+        from = m.sequence() + 1ui64;
+    }
+}
+fn isize countOn(ref JetStream js, const ref string stream, const ref string subject) { DynamicArray<int64> at = timesOn(js: js, stream: stream, subject: subject); return at.length(); }
+// When each message on a subject was stored, in milliseconds.
+fn DynamicArray<int64> timesOn(ref JetStream js, const ref string stream, const ref string subject) {
+    DynamicArray<int64> all = DynamicArray.empty();
+    uint64 from = 1ui64;
+    while (true) {
+        StoredMessage m = match (js.getNextMessage(stream: stream, sequence: from, subject: subject)) { case Ok(value: x): give x; case Err(error: e): { return give all; } };
+        Timestamp t = match (m.time()) { case Some(value: x): x; case None: Timestamp.epoch(); };
+        all.add(item: (t - Timestamp.epoch()).asMillis());
+        from = m.sequence() + 1ui64;
+    }
+}
+fn string header(const ref StoredMessage m, const ref string name) { return match (m.header(name: name)) { case Some(value: s): give s; case None: "-"; }; }
+fn uint64 purge(ref JetStream js, const ref string stream, const ref string subject) { Purge p = Purge.all(); p.setFilter(subject: copy subject); return must(r: js.purgeStream(name: stream, what: p), what: "purgeStream"); }
+
+fn int32 scheduleTests() {
+    Server server = Server.start(config: JS_CONFIG);
+    Config config = configFor(url: server.url());
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 100i64));
+    Connection conn = connectWith(config: config, what: "schedules");
+    JetStream js = JetStream.of(client: conn.client());
+    if (!versionAtLeast(minor: 12)) { return without(js: js); }
+    // The first part sets up what the second finds sent, some seconds later.
+    makeStream(js: js, config: streamOf(name: "S", root: "s"));
+    int32 failed = once(js: js);
+    failed = failed + partly(js: js);
+    failed = failed + changed(js: js);
+    failed = failed + losses(js: js);
+    if (versionAtLeast(minor: 14)) { failed = failed + repeated(js: js); }
+    failed = failed + down(js: js, server: server);
+    conn.close();
+    return failed;
+}
+
+// A server that knows no schedules would keep one as any other message.
+fn int32 without(ref JetStream js) {
+    makeStream(js: js, config: streamOf(name: "S", root: "s"));
+    int32 failed = same(got: plan(js: js, subject: "s.plan", schedule: within(inMs: 100i64, target: "s.out")), want: "messages are scheduled from nats-server 2.12 on, and this one is older", what: "a server before schedules");
+    failed = failed + check(ok: kept(js: js, stream: "S") == 0ui64, what: "is not given one");
+    return failed + check(ok: !must(r: js.streamInfo(name: "S"), what: "streamInfo").config().allowSchedules(), what: "and its stream does not allow them, though it was made so");
+}
+
+fn int32 once(ref JetStream js) {
+    int32 failed = check(ok: must(r: js.streamInfo(name: "S"), what: "streamInfo").config().allowSchedules(), what: "a stream that allows schedules says so");
+    StreamConfig off = StreamConfig.make(name: "OFF");
+    off.addSubject(subject: "off.>");
+    makeStream(js: js, config: off);
+    failed = failed + same(got: plan(js: js, subject: "off.plan", schedule: within(inMs: 100i64, target: "off.out")), want: "10188", what: "a stream that does not allow them");
+    failed = failed + same(got: plan(js: js, subject: "nobody.plan", schedule: within(inMs: 100i64, target: "s.out")), want: "no responders are available for the request", what: "no stream");
+    failed = failed + same(got: plan(js: js, subject: "s.plan.x", schedule: within(inMs: 100i64, target: "elsewhere")), want: "10190", what: "a target that is not the stream's");
+    failed = failed + check(ok: kept(js: js, stream: "S") == 0ui64 && kept(js: js, stream: "OFF") == 0ui64, what: "nothing is kept of a schedule that is refused, nor of the question");
+
+    Client nc = js.client();
+    Subscription core = subscribeTo(client: nc, subject: "s.out.once");
+    _ = nc.flush(timeout: secs(n: 5i64));
+    ConsumerInfo info = must(r: js.createConsumer(stream: "S", config: ConsumerConfig.durable(name: "all")), what: "createConsumer");
+    Headers own = Headers.empty();
+    _ = own.add(name: "X", value: "y");
+    PublishOptions options = PublishOptions.make();
+    _ = options.setId(id: "first");
+    options.setExpectedLastSubjectSequence(sequence: 0ui64);
+    Timestamp when = unixNow() + ms(n: 1200i64);
+    Schedule later = Schedule.at(time: when, target: "s.out.once");
+    later.setTtl(ttl: secs(n: 60i64));
+    PubAck ack = must(r: js.scheduleWith(subject: "s.plan.once", schedule: later, headers: own, options: options, data: "hello".bytes()), what: "scheduleWith");
+    Consumer all = js.consumer(stream: "S", name: "all");
+    Batch two = must(r: all.fetch(count: 2i64, wait: secs(n: 10i64)), what: "fetch");
+    Delivery first = match (must(r: two.next(), what: "next")) { case Some(value: d): give d; case None: { return failed + check(ok: false, what: "a consumer of the whole stream has the schedule"); } };
+    failed = failed + check(ok: first.sequence() == ack.sequence() && first.subject() == "s.plan.once" && first.headers().has(name: "Nats-Schedule"), what: "a consumer of the whole stream has the schedule too");
+    Delivery sent = match (must(r: two.next(), what: "next")) { case Some(value: d): give d; case None: { return failed + check(ok: false, what: "a schedule is sent"); } };
+    StoredMessage m = must(r: js.getMessage(stream: "S", sequence: sent.sequence()), what: "getMessage");
+    failed = failed + same(got: m.subject().concat(other: " ").concat(other: must(r: m.text(), what: "text")), want: "s.out.once hello", what: "what a schedule sends");
+    failed = failed + same(got: header(m: m, name: "X").concat(other: " ").concat(other: header(m: m, name: "Nats-Scheduler")).concat(other: " ").concat(other: header(m: m, name: "Nats-TTL")).concat(other: " ").concat(other: header(m: m, name: "Nats-Msg-Id")).concat(other: " ").concat(other: header(m: m, name: "Nats-Schedule")),
+        want: "y s.plan.once 60s - -", what: "has the caller's headers, the schedule's subject and its own life");
+    int64 late = match (m.time()) { case Some(value: t): (t - when).asMillis(); case None: -1i64; };
+    failed = failed + check(ok: late >= 0i64 && late < 5000i64, what: "not before its time: ${late} ms after");
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.plan.once"), want: "", what: "a schedule for one time is gone after it");
+    failed = failed + same(got: heard(sub: core, wait: ms(n: 100i64)), want: "-", what: "a subscription is not told of what a schedule sends");
+    // It cannot be ended any more.
+    PublishOptions ends = PublishOptions.make();
+    _ = ends.setEndsSchedule(subject: "s.plan.once", sequence: ack.sequence());
+    Headers none = Headers.empty();
+    failed = failed + check(ok: match (js.publishWith(subject: "s.ended", headers: none, options: ends, data: "x".bytes())) { case Ok(value: a): false; case Err(error: e): e.isConflict(); }, what: "ending one that was sent is a conflict");
+    failed = failed + same(got: plan(js: js, subject: "s.plan.past", schedule: within(inMs: -60000i64, target: "s.out.past")), want: "ok", what: "a time that has passed");
+    return failed;
+}
+
+// What the server has not got is refused, and not passed over; and what it has is taken.
+fn int32 partly(ref JetStream js) {
+    int32 failed = 0;
+    bool whole = versionAtLeast(minor: 14);
+    string want = "ok";
+    if (!whole) { want = "nats-server 2.12 has only schedules for one time, without a source and without a rollup; the rest is from 2.14 on"; }
+    Schedule sampled = within(inMs: 60000i64, target: "s.part.out");
+    sampled.setSource(subject: "s.part.in");
+    failed = failed + same(got: plan(js: js, subject: "s.part.1", schedule: sampled), want: copy want, what: "with a source");
+    Schedule rolled = within(inMs: 60000i64, target: "s.part.out");
+    rolled.setRollup(on: true);
+    failed = failed + same(got: plan(js: js, subject: "s.part.2", schedule: rolled), want: copy want, what: "with a rollup");
+    failed = failed + same(got: plan(js: js, subject: "s.part.3", schedule: Schedule.every(interval: secs(n: 3600i64), target: "s.part.out")), want: copy want, what: "every hour");
+    Schedule cron = Schedule.cron(expression: "0 30 9 * * mon-fri", target: "s.part.out");
+    cron.setTimeZone(name: "Europe/Amsterdam");
+    failed = failed + same(got: plan(js: js, subject: "s.part.4", schedule: cron), want: copy want, what: "on workdays, in Amsterdam");
+    failed = failed + same(got: plan(js: js, subject: "s.part.5", schedule: Schedule.cron(expression: "@monthly", target: "s.part.out")), want: copy want, what: "each month");
+    if (whole) {
+        cron.setTimeZone(name: "Europe/Nowhere");
+        string nowhere = plan(js: js, subject: "s.part.6", schedule: cron);
+        failed = failed + check(ok: nowhere == "10189" || nowhere == "10223", what: "a time zone that is none: ${nowhere}");
+        failed = failed + same(got: plan(js: js, subject: "s.part.6", schedule: Schedule.cron(expression: "0 61 * * * *", target: "s.part.out")), want: "10189", what: "a minute that is none");
+        failed = failed + check(ok: purge(js: js, stream: "S", subject: "s.part.*") == 5ui64, what: "five schedules ended at once");
+    } else { failed = failed + check(ok: purge(js: js, stream: "S", subject: "s.part.*") == 0ui64, what: "and nothing is kept of them"); }
+    return failed;
+}
+
+// Schedules that another replaces, and that are ended before their time.
+fn int32 changed(ref JetStream js) {
+    int32 failed = 0;
+    Headers none = Headers.empty();
+    PublishOptions known = PublishOptions.make();
+    _ = known.setId(id: "same");
+    // Another on the same subject takes its place, but not with the same id.
+    Schedule one = within(inMs: 1000i64, target: "s.out.one");
+    Schedule two = within(inMs: 1500i64, target: "s.out.two");
+    PubAck a = must(r: js.scheduleText(subject: "s.plan.a", schedule: one, text: "1"), what: "schedule");
+    a = must(r: js.scheduleText(subject: "s.plan.a", schedule: two, text: "2"), what: "schedule");
+    a = must(r: js.scheduleWith(subject: "s.plan.b", schedule: Schedule.at(time: unixNow() + ms(n: 1000i64), target: "s.out.three"), headers: none, options: known, data: "3".bytes()), what: "schedule");
+    a = must(r: js.scheduleWith(subject: "s.plan.b", schedule: Schedule.at(time: unixNow() + ms(n: 1000i64), target: "s.out.four"), headers: none, options: known, data: "4".bytes()), what: "schedule");
+    failed = failed + check(ok: a.isDuplicate(), what: "a change with the same id is a duplicate");
+    // Ended by a purge.
+    a = must(r: js.scheduleText(subject: "s.plan.c", schedule: within(inMs: 1500i64, target: "s.out.five"), text: "5"), what: "schedule");
+    failed = failed + check(ok: purge(js: js, stream: "S", subject: "s.plan.c") == 1ui64 && purge(js: js, stream: "S", subject: "s.plan.c") == 0ui64, what: "a purge ends one, and says that there was one");
+    // Ended by a message that goes to its target in its place; once only.
+    a = must(r: js.scheduleText(subject: "s.plan.d", schedule: within(inMs: 1500i64, target: "s.out.six"), text: "later"), what: "schedule");
+    PublishOptions ends = PublishOptions.make();
+    _ = ends.setEndsSchedule(subject: "s.plan.d", sequence: a.sequence());
+    failed = failed + same(got: outcome(r: js.publishWith(subject: "s.out.six", headers: none, options: ends, data: "now".bytes())), want: "ok", what: "a message that ends a schedule");
+    failed = failed + same(got: outcome(r: js.publishWith(subject: "s.out.six", headers: none, options: ends, data: "now".bytes())), want: "10071", what: "ends it once");
+    // One that was replaced is not the one that is meant.
+    PubAck old = must(r: js.scheduleText(subject: "s.plan.e", schedule: within(inMs: 1500i64, target: "s.out.seven"), text: "7"), what: "schedule");
+    a = must(r: js.scheduleText(subject: "s.plan.e", schedule: within(inMs: 1500i64, target: "s.out.seven"), text: "8"), what: "schedule");
+    ends = PublishOptions.make();
+    _ = ends.setEndsSchedule(subject: "s.plan.e", sequence: old.sequence());
+    failed = failed + same(got: outcome(r: js.publishWith(subject: "s.ended", headers: none, options: ends, data: "x".bytes())), want: "10071", what: "a schedule that was changed since");
+    // In a batch, with another message.
+    StreamConfig both = streamOf(name: "B", root: "b");
+    both.setAllowAtomicPublish(on: true);
+    makeStream(js: js, config: both);
+    a = must(r: js.scheduleText(subject: "b.plan", schedule: within(inMs: 1500i64, target: "b.out"), text: "x"), what: "schedule");
+    ends = PublishOptions.make();
+    _ = ends.setEndsSchedule(subject: "b.plan", sequence: a.sequence());
+    PublishBatch batch = PublishBatch.make();
+    batch.addText(subject: "b.one", text: "1");
+    batch.addWith(subject: "b.two", headers: none, options: ends, data: "2".bytes());
+    failed = failed + check(ok: match (js.publishBatch(batch: batch)) { case Ok(value: x): x.count() == 2ui64; case Err(error: e): false; }, what: "a batch that ends a schedule");
+    failed = failed + check(ok: match (js.publishBatch(batch: batch)) { case Ok(value: x): false; case Err(error: e): e.isConflict(); }, what: "and is refused whole when it is gone");
+    // Many at once, without waiting for each.
+    DynamicArray<PendingAck> acks = DynamicArray.empty();
+    int32 i = 0;
+    while (i < 50) { acks.add(item: must(r: js.startSchedule(subject: "s.many.${i}", schedule: within(inMs: 1000i64, target: "s.out.many"), headers: none, options: PublishOptions.make(), data: "m".bytes()), what: "startSchedule")); i = i + 1; }
+    foreach (ref PendingAck p in acks) { a = must(r: p.wait(timeout: secs(n: 5i64)), what: "wait"); }
+
+    sleep(d: ms(n: 3000i64));
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.out.past"), want: "from s.plan.past;", what: "one for a time that has passed is sent at once");
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.out.one").concat(other: texts(js: js, stream: "S", subject: "s.out.two")), want: "2;", what: "another schedule takes the first one's place");
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.out.three").concat(other: texts(js: js, stream: "S", subject: "s.out.four")), want: "3;", what: "and with the same id it does not");
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.out.five"), want: "", what: "one that was purged is not sent");
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.out.six"), want: "now;", what: "one that a message ended is not sent");
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.out.seven"), want: "8;", what: "one that nothing ended is");
+    failed = failed + same(got: texts(js: js, stream: "B", subject: "b.out"), want: "", what: "nor one that a batch ended");
+    failed = failed + check(ok: texts(js: js, stream: "S", subject: "s.out.many").length() == 100, what: "fifty started at once are sent, each once");
+    return failed;
+}
+
+// What a stream does to a schedule without a word: these are in the comments, and here to see when a server changes.
+fn int32 losses(ref JetStream js) {
+    int32 failed = 0;
+    StreamConfig wanted = streamOf(name: "I", root: "i");
+    wanted.setRetention(policy: Retention::Interest);
+    makeStream(js: js, config: wanted);
+    failed = failed + same(got: plan(js: js, subject: "i.plan.1", schedule: within(inMs: 1000i64, target: "i.out.1")), want: "ok", what: "a schedule nobody reads, with interest retention");
+    failed = failed + check(ok: kept(js: js, stream: "I") == 0ui64, what: "is acknowledged, and not kept");
+    ConsumerInfo info = must(r: js.createConsumer(stream: "I", config: ConsumerConfig.durable(name: "all")), what: "createConsumer");
+    failed = failed + same(got: plan(js: js, subject: "i.plan.2", schedule: within(inMs: 1000i64, target: "i.out.2")), want: "ok", what: "one that somebody reads");
+    StreamConfig aged = streamOf(name: "A", root: "a");
+    aged.setMaxAge(age: secs(n: 1i64));
+    makeStream(js: js, config: aged);
+    failed = failed + same(got: plan(js: js, subject: "a.plan.1", schedule: lasting(inMs: 3000i64, target: "a.out.1")), want: "ok", what: "a schedule that the stream's age removes first");
+    PublishOptions never = PublishOptions.make();
+    never.setNeverExpires();
+    Headers none = Headers.empty();
+    failed = failed + same(got: outcome(r: js.scheduleWith(subject: "a.plan.2", schedule: lasting(inMs: 3000i64, target: "a.out.2"), headers: none, options: never, data: "2".bytes())), want: "ok", what: "one that never expires");
+    StreamConfig work = streamOf(name: "W", root: "w");
+    work.setRetention(policy: Retention::WorkQueue);
+    makeStream(js: js, config: work);
+    info = must(r: js.createConsumer(stream: "W", config: ConsumerConfig.durable(name: "all")), what: "createConsumer");
+    failed = failed + same(got: plan(js: js, subject: "w.plan", schedule: within(inMs: 2500i64, target: "w.out")), want: "ok", what: "a schedule in a work queue");
+    Consumer worker = js.consumer(stream: "W", name: "all");
+    match (must(r: worker.next(timeout: secs(n: 5i64)), what: "next")) { case Some(value: d): { _ = d.ackSync(timeout: secs(n: 5i64)); } case None: { failed = failed + check(ok: false, what: "a worker is given the schedule"); } };
+
+    sleep(d: ms(n: 5000i64));
+    failed = failed + same(got: texts(js: js, stream: "I", subject: "i.out.*"), want: "from i.plan.2;", what: "with interest retention only the one somebody reads is sent");
+    failed = failed + same(got: texts(js: js, stream: "A", subject: "a.out.*"), want: "2;", what: "of a stream with an age only the one that never expires is sent");
+    failed = failed + same(got: texts(js: js, stream: "W", subject: "w.out"), want: "", what: "in a work queue an acknowledgement ends a schedule");
+    return failed;
+}
+// One whose message is kept for ever, to be looked at.
+fn Schedule lasting(int64 inMs, const ref string target) { Schedule s = within(inMs: inMs, target: target); s.setNeverExpires(); return give s; }
+
+// Again and again: at least so many, and no two for one time.
+fn int32 often(ref JetStream js, const ref string stream, const ref string subject, isize least, const ref string what) {
+    Set<string> times = Set.empty();
+    isize n = 0;
+    uint64 from = 1ui64;
+    while (true) {
+        StoredMessage m = match (js.getNextMessage(stream: stream, sequence: from, subject: subject)) { case Ok(value: x): give x; case Err(error: e): { break; } };
+        n = n + 1;
+        times.add(key: header(m: m, name: "Nats-Schedule-Next"));
+        from = m.sequence() + 1ui64;
+    }
+    isize d = times.length();
+    return check(ok: n >= least && d == n, what: what.concat(other: ": ${n} messages for ${d} times"));
+}
+fn int32 repeated(ref JetStream js) {
+    int32 failed = 0;
+    failed = failed + same(got: plan(js: js, subject: "s.plan.every", schedule: Schedule.every(interval: secs(n: 1i64), target: "s.again.every")), want: "ok", what: "every second");
+    failed = failed + same(got: plan(js: js, subject: "s.plan.cron", schedule: Schedule.cron(expression: "* * * * * *", target: "s.again.cron")), want: "ok", what: "by cron");
+    Schedule rolled = Schedule.every(interval: secs(n: 1i64), target: "s.again.rolled");
+    rolled.setRollup(on: true);
+    failed = failed + same(got: plan(js: js, subject: "s.plan.rolled", schedule: rolled), want: "ok", what: "with a rollup");
+    Schedule sampled = Schedule.every(interval: secs(n: 1i64), target: "s.again.sample");
+    sampled.setSource(subject: "s.raw");
+    failed = failed + same(got: plan(js: js, subject: "s.plan.sample", schedule: sampled), want: "ok", what: "with a source");
+    sleep(d: ms(n: 2300i64));
+    PubAck a = must(r: js.publishText(subject: "s.raw", text: "old"), what: "publish");
+    a = must(r: js.publishText(subject: "s.raw", text: "raw"), what: "publish");
+    sleep(d: ms(n: 2300i64));
+    failed = failed + check(ok: purge(js: js, stream: "S", subject: "s.plan.*") >= 4ui64, what: "four that go on are ended");
+    sleep(d: ms(n: 300i64));
+    uint64 before = kept(js: js, stream: "S");
+    failed = failed + often(js: js, stream: "S", subject: "s.again.every", least: 3, what: "every second");
+    failed = failed + often(js: js, stream: "S", subject: "s.again.cron", least: 3, what: "by cron");
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.again.rolled"), want: "from s.plan.rolled;", what: "with a rollup the last alone is kept");
+    string samples = texts(js: js, stream: "S", subject: "s.again.sample");
+    failed = failed + check(ok: samples.startsWith(prefix: "from s.plan.sample;") && samples.endsWith(suffix: ";raw;") && !samples.contains(substring: "old"), what: "the last of the source, or its own when there is none: ${samples}");
+    sleep(d: ms(n: 1500i64));
+    return failed + check(ok: kept(js: js, stream: "S") == before, what: "and nothing is sent after they are ended");
+}
+
+// A server that is down when the time comes sends it when it is back, once: also for one that repeats, which then keeps to its times.
+fn int32 down(ref JetStream js, ref Server server) {
+    int32 failed = 0;
+    bool repeats = versionAtLeast(minor: 14);
+    int64 gone = 2500i64;
+    Instant from = monotonicNow();
+    if (repeats) {
+        gone = 6000i64;
+        failed = failed + same(got: plan(js: js, subject: "s.down.every", schedule: Schedule.every(interval: secs(n: 5i64), target: "s.down.again")), want: "ok", what: "every five seconds");
+        while (countOn(js: js, stream: "S", subject: "s.down.again") < 1 && from.elapsed().asSecs() < 15i64) { sleep(d: ms(n: 50i64)); }
+        // This one has sent nothing when the server goes: after a crash it begins anew, and does not make up for anything.
+        failed = failed + same(got: plan(js: js, subject: "s.down.first", schedule: Schedule.every(interval: secs(n: 1i64), target: "s.down.new")), want: "ok", what: "every second");
+    }
+    failed = failed + same(got: plan(js: js, subject: "s.down.plan", schedule: within(inMs: 1000i64, target: "s.down.out")), want: "ok", what: "a schedule before the server goes down");
+    server.kill();
+    sleep(d: ms(n: gone));
+    server.launch();
+    from = monotonicNow();
+    while (from.elapsed().asSecs() < 15i64) {
+        if (countOn(js: js, stream: "S", subject: "s.down.out") >= 1 && (!repeats || countOn(js: js, stream: "S", subject: "s.down.again") >= 3 && countOn(js: js, stream: "S", subject: "s.down.new") >= 2)) { break; }
+        sleep(d: ms(n: 200i64));
+    }
+    sleep(d: ms(n: 500i64));
+    failed = failed + same(got: texts(js: js, stream: "S", subject: "s.down.out"), want: "from s.down.plan;", what: "one whose time came while the server was down");
+    if (!repeats) { return failed; }
+    failed = failed + often(js: js, stream: "S", subject: "s.down.new", least: 2, what: "one that had sent nothing goes on after the server was down");
+    failed = failed + often(js: js, stream: "S", subject: "s.down.again", least: 3, what: "and one that had");
+    // Its times are five seconds apart, and the second message is for the one that was missed: sent late, but before the third is due.
+    DynamicArray<int64> at = timesOn(js: js, stream: "S", subject: "s.down.again");
+    if (at.length() < 3) { return failed; }
+    int64 late = at[1] - at[0]; int64 then = at[2] - at[0];
+    return failed + check(ok: late > 5500i64 && late < 9900i64 && then > 9500i64 && then < 10500i64, what: "what was missed is sent once, and then it keeps to its times: after ${late} and ${then} ms");
+}
+
+// Three replicas, whose leader dies just before the time of many: each is sent once, by the next.
+fn int32 scheduleClusterTests() {
+    DynamicArray<uint16> ports = freePorts(count: 6);
+    DynamicArray<Server> servers = DynamicArray.empty();
+    isize i = 0;
+    while (i < 3) { Server s = Server.startAt(port: ports[i + 3], config: memberConfig(self: ports[i], a: ports[0], b: ports[1], c: ports[2])); servers.add(item: give s); i = i + 1; }
+    Config config = configFor(url: servers[0].address().concat(other: ",").concat(other: servers[1].address()).concat(other: ",").concat(other: servers[2].address()));
+    _ = config.setReconnectWait(from: ms(n: 20i64), to: ms(n: 200i64));
+    Connection conn = connectWith(config: config, what: "schedule cluster");
+    JetStream js = JetStream.of(client: conn.client());
+    _ = js.setTimeout(limit: secs(n: 2i64));
+    StreamConfig sc = streamOf(name: "S", root: "s");
+    sc.setReplicas(count: 3);
+    Instant from = monotonicNow();
+    Result<StreamInfo, NatsError> made = js.createStream(config: sc);
+    while (again(r: made, from: from)) { made = js.createStream(config: sc); }
+    StreamInfo info = must(r: give made, what: "a stream of three replicas");
+    if (!versionAtLeast(minor: 12)) {
+        return same(got: plan(js: js, subject: "s.plan", schedule: within(inMs: 100i64, target: "s.out")), want: "messages are scheduled from nats-server 2.12 on, and this one is older", what: "a cluster before schedules")
+            + check(ok: kept(js: js, stream: "S") == 0ui64, what: "is not given one");
+    }
+    int32 failed = 0;
+    if (versionAtLeast(minor: 14)) { failed = failed + same(got: plan(js: js, subject: "s.plan.every", schedule: Schedule.every(interval: secs(n: 1i64), target: "s.again")), want: "ok", what: "every second"); }
+    int32 round = 0;
+    while (round < 2) {
+        Timestamp when = unixNow() + ms(n: 2500i64);
+        int32 n = 0;
+        while (n < 100) {
+            from = monotonicNow();
+            Schedule later = Schedule.at(time: when, target: "s.out.${round}.${n}");
+            // With an id, as it may have been kept though no answer came.
+            PublishOptions known = PublishOptions.make();
+            _ = known.setId(id: "${round}.${n}");
+            Headers none = Headers.empty();
+            Result<PubAck, NatsError> r = js.scheduleWith(subject: "s.plan.${round}.${n}", schedule: later, headers: none, options: known, data: "x".bytes());
+            while (again(r: r, from: from)) { r = js.scheduleWith(subject: "s.plan.${round}.${n}", schedule: later, headers: none, options: known, data: "x".bytes()); }
+            PubAck a = must(r: give r, what: "schedule");
+            n = n + 1;
+        }
+        from = monotonicNow();
+        Result<StreamInfo, NatsError> known = js.streamInfo(name: "S");
+        while (again(r: known, from: from)) { known = js.streamInfo(name: "S"); }
+        string leader = must(r: give known, what: "streamInfo").leader();
+        isize k = 0;
+        while (k < 3) { uint16 p = servers[k].port(); if (leader == "s${p}") { break; } k = k + 1; }
+        failed = failed + check(ok: k < 3, what: "the stream has a leader: ${leader}");
+        if (k >= 3) { return failed; }
+        // Before the time, and as they are sent.
+        int64 left = (when - unixNow()).asMillis() - 300i64;
+        if (round == 1) { left = left + 305i64; }
+        if (left > 0i64) { sleep(d: ms(n: left)); }
+        servers[k].kill();
+        from = monotonicNow();
+        isize sent = 0;
+        while (sent < 100 && from.elapsed().asSecs() < 25i64) { sleep(d: ms(n: 200i64)); sent = counted(js: js, filter: "s.out.${round}.*").length(); }
+        servers[k].launch();
+        // The one that is back sends none of them again.
+        sleep(d: ms(n: 1500i64));
+        Map<string, uint64> all = counted(js: js, filter: "s.out.${round}.*");
+        int32 twice = 0;
+        foreach (string s in all) { if (all.getRef(key: s) != 1ui64) { twice = twice + 1; } }
+        sent = all.length();
+        failed = failed + check(ok: sent == 100 && twice == 0, what: "each of a hundred is sent once though the leader died: ${sent}, and ${twice} more than once, round ${round}");
+        isize waiting = counted(js: js, filter: "s.plan.${round}.*").length();
+        failed = failed + check(ok: waiting == 0, what: "and none of them is left: ${waiting}");
+        round = round + 1;
+    }
+    if (versionAtLeast(minor: 14)) { failed = failed + often(js: js, stream: "S", subject: "s.again", least: 4, what: "every second through two changes of leader"); }
+    conn.close();
+    return failed;
+}
+// How many messages each subject has; none when the stream does not answer in time.
+fn Map<string, uint64> counted(ref JetStream js, const ref string filter) {
+    Instant from = monotonicNow();
+    Result<StreamInfo, NatsError> r = js.streamInfoWith(name: "S", filter: filter);
+    while (again(r: r, from: from)) { r = js.streamInfoWith(name: "S", filter: filter); }
+    return must(r: give r, what: "streamInfoWith").subjects();
+}

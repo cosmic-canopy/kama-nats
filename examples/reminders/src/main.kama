@@ -1,0 +1,89 @@
+// A reminder for each order that is not paid in time. The stream sends it by itself, whether or not this program still runs then; an
+// order that is paid ends its own. The server needs JetStream (`nats-server -js`), and to be 2.12 or later.
+import { core::println, core::env::envOr, std::time::Duration, std::time::unixNow, nats::Connection, nats::NatsError, nats::Headers,
+         nats::jetstream::JetStream, nats::jetstream::StreamConfig, nats::jetstream::StreamInfo, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo,
+         nats::jetstream::Schedule, nats::jetstream::PublishOptions, nats::jetstream::PubAck, nats::jetstream::Delivery };
+
+// Have the stream send a reminder about this order after `wait`, and say where the schedule is: that is what ends it.
+fn Result<uint64, NatsError> remind(ref JetStream js, const ref string order, Duration wait) {
+    Schedule later = Schedule.at(time: unixNow() + wait, target: "example.reminders.due");
+    Headers none = Headers.empty();
+    PublishOptions options = PublishOptions.make();
+    // Given twice, as after a timeout, it is kept once.
+    Result<Unit, NatsError> named = options.setId(id: "reminder-".concat(other: order));
+    match (give named) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    // Each on a subject of its own: a second on the same one would take its place.
+    Result<PubAck, NatsError> kept = js.scheduleWith(subject: "example.reminders.plan.".concat(other: order), schedule: later, headers: none, options: options, data: order.bytes());
+    return match (give kept) { case Ok(value: a): Result::Ok(value: a.sequence()); case Err(error: e): Result::Err(error: give e); };
+}
+
+// The order is paid: that is kept, and the reminder ended, in one step. False when the reminder was sent already.
+fn Result<bool, NatsError> paid(ref JetStream js, const ref string order, uint64 reminder) {
+    PublishOptions ends = PublishOptions.make();
+    Result<Unit, NatsError> set = ends.setEndsSchedule(subject: "example.reminders.plan.".concat(other: order), sequence: reminder);
+    match (give set) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    Headers none = Headers.empty();
+    Result<PubAck, NatsError> kept = js.publishWith(subject: "example.reminders.paid", headers: none, options: ends, data: order.bytes());
+    bool late = match (kept) { case Ok(value: a): false; case Err(error: e): e.isConflict(); };
+    if (late) {
+        // … the money came all the same, so it is kept without ending anything …
+        Result<PubAck, NatsError> alone = js.publishText(subject: "example.reminders.paid", text: order);
+        return match (give alone) { case Ok(value: a): Result::Ok(value: false); case Err(error: e): Result::Err(error: give e); };
+    }
+    return match (give kept) { case Ok(value: a): Result::Ok(value: true); case Err(error: e): Result::Err(error: give e); };
+}
+
+fn Result<Unit, NatsError> run(const ref string url) {
+    Result<Connection, NatsError> made = Connection.open(url: url);
+    Connection conn = match (give made) { case Ok(value: c): give c; case Err(error: e): { return Result::Err(error: give e); } };
+    JetStream js = JetStream.of(client: conn.client());
+    // The schedules and what they send are in one stream.
+    StreamConfig stream = StreamConfig.make(name: "EXAMPLE_REMINDERS");
+    stream.addSubject(subject: "example.reminders.>");
+    stream.setAllowSchedules(on: true);
+    Result<StreamInfo, NatsError> kept = js.createOrUpdateStream(config: stream);
+    match (give kept) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+    // Only what is sent, and not the schedules.
+    ConsumerConfig config = ConsumerConfig.durable(name: "reminders");
+    config.setFilter(subject: "example.reminders.due");
+    Result<ConsumerInfo, NatsError> consumer = js.createOrUpdateConsumer(stream: "EXAMPLE_REMINDERS", config: config);
+    match (give consumer) { case Ok(value: i): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<uint64, NatsError> planned = remind(js: js, order: "1001", wait: Duration.fromSecs(s: 2i64));
+    uint64 first = 0ui64;
+    match (give planned) {
+        case Ok(value: s): { first = s; }
+        case Err(error: e): {
+            bool old = match (e) { case Usage(detail: d): true; case _: false; };
+            if (!old) { return Result::Err(error: give e); }
+            println(s: "no reminders here: ".concat(other: e.message()));
+            return js.deleteStream(name: "EXAMPLE_REMINDERS");
+        }
+    };
+    planned = remind(js: js, order: "1002", wait: Duration.fromSecs(s: 2i64));
+    match (give planned) { case Ok(value: s): { } case Err(error: e): { return Result::Err(error: give e); } };
+
+    Result<bool, NatsError> settled = paid(js: js, order: "1001", reminder: first);
+    bool inTime = match (give settled) { case Ok(value: x): x; case Err(error: e): { return Result::Err(error: give e); } };
+    println(s: "order 1001 is paid, and its reminder ended: ${inTime}");
+
+    string reminded = "";
+    while (true) {
+        Result<Optional<Delivery>, NatsError> got = js.consumer(stream: "EXAMPLE_REMINDERS", name: "reminders").next(timeout: Duration.fromSecs(s: 4i64));
+        Optional<Delivery> came = match (give got) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
+        Delivery reminder = match (give came) { case Some(value: d): give d; case None: { break; } };
+        string order = match (reminder.text()) { case Ok(value: t): give t; case Err(error: e): "(not text)"; };
+        println(s: "order ${order} is not paid yet");
+        reminded = reminded.concat(other: order).concat(other: " ");
+        // … whoever pays at the very moment may be reminded all the same: look whether it is paid before writing to them …
+        Result<Unit, NatsError> acked = reminder.ack();
+        match (give acked) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+    }
+    if (!inTime || reminded != "1002 ") { return Result::Err(error: NatsError::Value(detail: "reminded of ".concat(other: reminded).concat(other: "and not of 1002 alone"))); }
+    return js.deleteStream(name: "EXAMPLE_REMINDERS");
+}
+
+fn uint8 main() {
+    Result<Unit, NatsError> done = run(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222"));
+    return match (done) { case Ok(value: u): 0ui8; case Err(error: e): { println(s: e.message()); := 1ui8; } };
+}

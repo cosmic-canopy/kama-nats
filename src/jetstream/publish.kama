@@ -1,6 +1,10 @@
-import { std::time::Duration, nats::NatsError, nats::Headers, nats::Message,
-         nats::PendingReply, nats::wire::Fields, nats::wire::apiFailure };
-export { PubAck, PublishOptions, PendingAck, joined };
+import { std::collections::DynamicArray, std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Headers, nats::Message, nats::checkSubject,
+         nats::PendingReply, nats::wire::Deadline, nats::wire::Fields, nats::wire::apiFailure };
+export { PubAck, PublishOptions, PendingAck, joined, readAck, askStreamOf };
+
+// How often a stream is asked something when nobody answers, and how long after: as for a publish.
+comptime int32 TRIES = 3;
+comptime int64 PAUSE_MS = 250i64;
 
 // A stream's word that it has kept a message.
 type resource PubAck implements Sendable, Copyable<This>(bare: give) {
@@ -48,6 +52,23 @@ type resource PublishOptions implements Sendable, Copyable<This>(bare: give) {
     }
     // Keep it for ever, whatever the stream's own limit.
     public fn void setNeverExpires() { _ = this.head.set(name: "Nats-TTL", value: "never"); }
+    // End a schedule (`JetStream.schedule`) in the same step in which this message is kept: the one on `subject`, which has this sequence
+    // (`PubAck.sequence`). When it is no longer there, as it was ended or its one time has come, this message is refused, and the error's
+    // `isConflict` is true. The message is to another subject than the schedule's; to send early what would come later, to its target.
+    //
+    // Only in good time: in the milliseconds in which the schedule sends its message, both may happen.
+    public fn Result<Unit, NatsError> setEndsSchedule(string subject, uint64 sequence) {
+        Optional<NatsError> bad = checkSubject(s: subject);
+        match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        if (sequence == 0ui64) { return Result::Err(error: NatsError::Usage(detail: "a stream's first sequence is 1")); }
+        if (this.head.has(name: "Nats-Expected-Last-Subject-Sequence") && !this.head.has(name: "Nats-Scheduler")) {
+            return Result::Err(error: NatsError::Usage(detail: "a message can expect the last sequence of one subject, its own or the schedule's"));
+        }
+        _ = this.head.set(name: "Nats-Schedule-Next", value: "purge");
+        _ = this.head.set(name: "Nats-Expected-Last-Subject-Sequence", value: "${sequence}");
+        _ = this.head.set(name: "Nats-Expected-Last-Subject-Sequence-Subject", value: copy subject);
+        return this.head.set(name: "Nats-Scheduler", value: give subject);
+    }
     // Try this often when no stream answers, this long apart: a stream in a cluster has none to answer for it while it
     // chooses a leader. 3 times and 250 ms unless set.
     public fn Result<Unit, NatsError> setTries(int32 count, Duration wait) {
@@ -55,6 +76,10 @@ type resource PublishOptions implements Sendable, Copyable<This>(bare: give) {
         this.tries = count; this.between = wait;
         return Result::Ok(value: Unit::Unit);
     }
+
+    // Whether it is to end the schedule on this subject. A message there cannot: it would be gone with it, or on nats-server 2.12 alone.
+    const fn bool endsOwn(const ref string subject) { return match (this.head.get(name: "Nats-Scheduler")) { case Some(value: s): s == subject; case None: false; }; }
+    friend JetStream::startPublish[endsOwn];
 
     public const fn const ref Headers headers() { return this.head; }
     public const fn int32 tryCount() { return this.tries; }
@@ -71,6 +96,20 @@ fn Headers joined(const ref Headers headers, const ref PublishOptions options) {
         i = i + 1;
     }
     return give all;
+}
+
+// Ask the stream that `subject` is of something, by a message that it does not keep. When no stream answers it is asked again, as for a publish.
+fn Result<Message, NatsError> askStreamOf(ref Client nc, Duration span, const ref string subject, const ref Headers headers) {
+    DynamicArray<uint8> nothing = DynamicArray.empty();
+    Deadline until = Deadline.after(span: span);
+    int32 left = TRIES;
+    while (true) {
+        Result<Message, NatsError> got = nc.requestWith(subject: subject, headers: headers, data: nothing.view(), timeout: until.remaining());
+        left = left - 1;
+        bool nobody = match (got) { case Ok(value: x): false; case Err(error: e): match (e) { case NoResponders: true; case _: false; }; };
+        if (!nobody || left <= 0 || until.remaining().asNanos() <= PAUSE_MS * 1000000i64) { return give got; }
+        sleep(d: Duration.fromMillis(ms: PAUSE_MS));
+    }
 }
 
 fn Result<PubAck, NatsError> readAck(Result<Message, NatsError> answer) {

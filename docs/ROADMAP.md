@@ -3,12 +3,13 @@
 Where this is, 2026-12-30: 0.3.0 is finished: core NATS, JetStream, key-value buckets, object stores and services, requests with many
 answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. New since 0.2.0:
 readers of one consumer that take turns (priority groups), buckets that mirror others or take from them, and a `close` that loses nothing. Done
-since, and in no version yet: another connection when a client asks for it, to the same servers or to others. On kama v0.9.1331 (the floor and
-CI's pin). What each does is in [README.md](../README.md); this file has what comes next, and why things are as they are.
+since, and in no version yet: another connection when a client asks for it, to the same servers or to others; consumers that begin again; and
+messages that a stream sends later. On kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
+what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
 
-On macOS arm64 everything passed on 2026-12-30, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 144 live runs (eighteen groups, nats-server
+On macOS arm64 everything passed on 2026-12-30, on kama 0.9.1331 and on 0.9.1392: the unit tests, all 160 live runs (twenty groups, nats-server
 2.11, 2.12, 2.14 and 2.15, debug and release), the README's programs and the examples.
 
 **0.1.0 does not build on kama 0.9.1392**, which came out on the day it was published: what a copy constructor copies from is read-only there (its
@@ -23,74 +24,18 @@ not to be mixed with the next item.
 ## Next, in the order agreed on 2026-12-30
 
 This package was held against the sources of the seven official clients that day (Go, Rust, JavaScript, Java, .NET, Python, C), by reading
-and searching them, not by running them. All they have in common is here, but for what the first and third line say. What it lacks
+and searching them, not by running them. All they have in common is here, but for what the second line says. What it lacks
 beside that is a past: nobody has measured how fast it is, or run it for days.
 
 | | what | notes |
 |---|---|---|
-| 1 | Reset a consumer, scheduled messages | all seven have the first. Of the second .NET has the stream's setting alone. [Where it starts](#the-first-of-them-where-it-starts) |
-| 2 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
-| 3 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
-| 4 | Windows | nothing here is known to stand in the way, and nothing has been tried |
+| 1 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
+| 2 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
+| 3 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 **Known to be wrong, and small:** an object store whose stream mirrors another's without renaming opens and seems empty, as mirrored buckets
 did: tried on 2.15.4, with an object of 2 messages in the mirror and none in `list`. One that renames (`$O.near.>` to `$O.far.>`) is read. No
 ADR says what a mirrored store is; to refuse it with a word is the least.
-
-### The first of them: where it starts
-
-On 2026-12-30 the seven clients, ADR-51 (schedules) and ADR-60 (resets) were read, and all four servers were asked by a program that is not
-kept: 2.11.17, 2.12.15, 2.14.11 and 2.15.4. In this order; neither needs the other.
-
-#### 1. Reset a consumer
-
-`$JS.API.CONSUMER.RESET.<stream>.<consumer>`, from 2.14 on. 2.14 and 2.15 did the same in everything:
-
-- **Without a number** it begins after the last acknowledged: what was delivered and not acknowledged comes again, as if for the first time, also with
-  `max_deliver` 1. **With one** it goes there, forward or back, if the consumer delivers all or from a start; else 10204, as for one before that start.
-- **2.11 and 2.12 do not answer, and 2.14 and 2.15 do not when there is no such consumer or stream.** Each is a timeout.
-- **A number past the end is taken without a word**, and all that comes before it is skipped. A reset without a number does not bring it back.
-- **In a stream with interest retention, what is skipped is deleted**, once every consumer is past it. In a work queue it stays, and
-  nobody gets it until a reset back.
-- *A late `ack`* of what was delivered before settles the message if it was delivered again since. If not, it counts for nothing, `ackSync` is a timeout, and
-  the message comes again.
-- A `Messages` that is being read goes on from the new place, and an `OrderedMessages` whose consumer is reset by somebody else missed nothing
-  and had nothing twice.
-
-**To be decided:** `resetConsumer(stream:, name:)` and `resetConsumerTo(stream:, name:, sequence:)`, both with a `ConsumerInfo`, whose place is the answer's
-`reset_seq`. 0 is refused, as for the server it means no number. After a timeout two questions, so that the error says what it was: `CONSUMER.INFO`
-(not there), then the `api.level` of `$JS.API.INFO` (1, 3, 4 and 5 on the four; below 4 it is too old). If neither, it stays `Timeout`: it may have been done.
-The comment is to name the three silent ones: past the end, interest retention, and what a reader had asked for ahead, which it still hands out.
-
-#### 2. Scheduled messages
-
-A message with a `Nats-Schedule` header stays in the stream, and the server puts copies of it on another subject there: once (`@at`, 2.12), or again and
-again (`@every`, cron, 2.14). What goes wrong without a word:
-
-- **2.11 keeps it as any other message, and it never fires.** The stream's `allow_msg_schedules` is dropped as quietly.
-- **2.12 ignores `Nats-Schedule-Source` and `-Rollup`**: with a source it sent the schedule's own text. `@every` and cron it refuses as "pattern is invalid".
-- **What a schedule makes is not published, only stored**: a core subscription on its subject has nothing, a consumer does.
-- **A schedule that is changed under the same `Nats-Msg-Id` is not changed**: the second is a duplicate, and the first fires.
-- **A consumer of the whole stream is given the schedules too**, and in a work queue its `ack` ends one (ADR-51).
-- *Ending one that is not there*, or has fired, is no error, unless the publish that ends it expects the schedule's sequence (then 10071). 2.12 also takes one that
-  ends itself, which later ones refuse (10212).
-
-And what is as one would hope: `@at` is kept to the millisecond (Go cuts it to the second, and so fires early); the id and the expectations of the schedule are not
-in what it makes, its other headers are; a purge of its subject ends it. `@every` keeps to full seconds. The setting is refused beside `Discard.New`, and cannot be
-turned off again (10052 for both).
-
-**One question tells the four cases apart**, and nothing is kept: a publish with `Nats-Schedule: @every 1s`, no target, and `Nats-Expected-Last-Msg-Id: -`. 10070 is a server
-without schedules, 10188 a stream without the setting, 10189 one that has only `@at`, 10190 one that has all. The one for batches (`Nats-Expected-Stream`) does
-not work here: that is looked at first.
-
-**To be decided**, with what seems right now:
-
-- *A call of its own*, `JetStream.schedule(…)` with a `Schedule` (`at`, `every`, `cron`; a target, a life, a source, a time zone), and not more
-  `PublishOptions`: those also go with `startPublish`, where nobody would ask the question first. It costs a round trip, as for a batch.
-- *`StreamConfig.setAllowSchedules`.*
-- *To end one*: a purge of its subject, whose count says whether there was one; and an option for the publish that ends it in the same step, with the
-  sequence it expects. A schedule that is to end itself is refused here.
-- *To be tried first:* a stream in a cluster whose leader dies before the time comes, and a server that was down when it came.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
@@ -263,6 +208,56 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
     A consumer without groups takes no notice of a group.
   - A group's name has 16 characters at most (10162). Two groups are accepted, but have one pin between them, so only one can be set
     here. A push consumer can have none (10178). Group and policy can be changed later, though the ADR says not.
+- **A consumer is asked for before it is reset** (ADR-60). An older server does not answer a reset, nor does any when the consumer or the stream is
+  not there, so all three would be a timeout of 5 s; the seven clients leave it at that. The report has the API level of the server that leads this
+  consumer (`_nats.level` in its metadata: 1, 3, 4 and 5 on the four), where `$JS.API.INFO` would have the meta leader's. A timeout then means that
+  it may have been done.
+- **What 2.14 and 2.15 were seen to do with resets**, the same in everything:
+  - Without a number a consumer begins after the last acknowledged, and what comes again counts as delivered for the first time, also with
+    `max_deliver` 1. A number goes there, forward or back, if the consumer delivers all or from a start; else, and before that start, it is 10204.
+  - A number past the end is taken, and all that comes before it is skipped; a reset without one does not bring it back.
+  - With interest retention what is skipped is deleted, once every consumer is past it. In a work queue it stays, and nobody gets it until a reset
+    back.
+  - A late `ack` of what was delivered before settles the message if it was delivered again since. If not it counts for nothing, `ackSync` is a
+    timeout, and the message comes again.
+  - `Messages` goes on from the new place. `OrderedMessages` whose consumer somebody else resets misses nothing and has nothing twice.
+  - With three replicas it is still there when the consumer's leader dies right after.
+  - What is pending may be one short in a cluster, and stay so: a consumer whose server was a message behind when it was made counts from there. The
+    place is right all the same.
+- **A schedule is a call of its own, and the stream is asked first** (ADR-51). In six of the seven clients it is options of a publish, and orbit.net
+  and orbit.java have more; none asks. But 2.11 keeps a schedule as any other message and never sends anything, and drops the stream's setting as
+  quietly; 2.12 ignores a source and a rollup, and sends the schedule's own text.
+  - *The question* is a schedule that none takes: `@every 1s` without a target, which also expects the last message to have an id that none has.
+    10070 is a server without schedules, 10188 a stream without the setting, 10189 a server that has only `@at` (2.12), and 10190 one that has all.
+    The answers are the same with three replicas. The question for batches (`Nats-Expected-Stream`) does not work here: the schedule is looked at
+    first.
+  - *`startSchedule` does not ask*, as it is for many at once over a slow link, where twice the round trips would count.
+  - *What is wrong with one is said here*, as a server says little: five fields of a cron expression, which is how most write them, are "pattern is
+    invalid". An interval with a part of a second is refused, since the server rounds it; so is one that ends itself, which 2.12 takes and later
+    ones refuse (10212).
+  - *A time keeps its milliseconds*, as the server does. nats.go and orbit.net cut it to the second, and so send early.
+- **To end a schedule with a publish takes its sequence.** Without it a schedule that is gone is ended without an error. With it that is 10071, also
+  in a batch.
+- **What the servers were seen to do with schedules**, 2.12 to 2.15:
+  - **Ended as it is sent, a schedule may do both**, though the ADR says that the expected sequence rules that out: of 1,200 that were ended within
+    4 ms of their time, both happened to 105 on 2.12, 204 on 2.14 and 1 on 2.15; with three replicas, to 100, 230 and 328 of 800. Never neither, and
+    never sent twice. The server has made the message when the end arrives, and stores both. Nothing here can prevent it. (2026-12-30, by a program
+    that is not kept; worth a report to nats-server.)
+  - *A leader that dies or freezes before the time, or as they are sent, loses none and doubles none*: 600 on each version. The next leader sends
+    them once it is chosen, some seconds late.
+  - *A server that was down* sends what it missed within half a second of its return: for a schedule that repeats one message, however many there would
+    have been, and the next at its usual time. **But one that was killed before such a schedule had sent anything forgets that it was due**: `@every`
+    begins anew at the return, and cron waits for its next time, which may be next year. After a stop in good order it does not. (2026-12-30, 2.14.11
+    and 2.15.4, every 10 s, and once a minute by cron.)
+  - *With interest retention a schedule nobody reads is acknowledged and not kept*. `max_age` removes one before its time, unless it has a
+    `Nats-TTL` of `never`.
+  - *Another message on a schedule's subject* stops it from 2.14 on. On 2.12 it is not sent either, until the server is started again: then it is.
+  - *What a schedule sends is stored, not published*: a subscription has nothing, a consumer does. It has the schedule's own headers, but not its id
+    or what it expected.
+  - *A schedule and the end of one may be in a batch.* There is no call for the first: `PublishBatch.addWith` with the headers does it, and asks
+    nothing.
+  - A schedule on the same subject with the same `Nats-Msg-Id` is a duplicate, and the first is sent. The setting is refused beside `Discard.New`,
+    and cannot be turned off again (10052 for both).
 - **Configurations keep what they do not know.** A stream's configuration read from a newer server and written back loses
   nothing, and `setField` reaches a setting this client has no name for.
 
@@ -379,9 +374,10 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   nkey vectors are OpenSSL's. The driver runs against a server that is played on loopback, slow or odd as no real one is
   on demand, and JetStream's readers and the object store against one played in memory, which loses, repeats and refuses at the
   worst moment. The object digests are nats.go's own test data, and its regular expression says which versions a service may have.
-- `tools/test-integration.sh`: eighteen groups against four server versions, debug and release. They kill and restart
-  servers under load, close connections and ask for others while messages pour in, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster of three, kill and
-  freeze it under those who publish batches and then read back what was kept, and let credentials expire and be renewed.
+- `tools/test-integration.sh`: twenty groups against four server versions, debug and release. They kill and restart servers under load, close
+  connections and ask for others while messages pour in, freeze one so that only the connection is lost, stop a stream's leader twice in a cluster
+  of three, kill and freeze it under those who publish batches and then read back what was kept, kill it just before a hundred schedules are due,
+  and let credentials expire and be renewed.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
   metadata, and the streams' configurations compared. They are the same.
 - Once, by hand, on 2026-12-30, with the same CLI on 2.15.4: buckets that mirror and source one another, made by either client and used by the

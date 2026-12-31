@@ -10,8 +10,13 @@ All notable changes to this package are recorded here. The format follows
 - **Another connection when asked**: `Client.reconnect`, for a renewed login, or to go to another server. Nothing that was published is
   lost, nor a message of a queue group, and requests under way get their answers.
 - **Other servers while it runs**: `Client.setServers`, from the next connect on.
+- **Messages that a stream sends later**: `JetStream.schedule`, `scheduleText`, `scheduleWith` and `startSchedule`, with a `Schedule`: once at a
+  time (from nats-server 2.12), or every so often or by a cron expression (from 2.14); with a life of its own, from the last message of another
+  subject, in a time zone. For a stream with `StreamConfig.setAllowSchedules`. `PublishOptions.setEndsSchedule` ends one in the same step as a
+  publish. A server that would keep a schedule and never act on it is found out first.
 - **A consumer that begins again**, without being made anew: `JetStream.resetConsumer`, after what is acknowledged, and `resetConsumerTo`, from any
   message. From nats-server 2.14; an older one is an error at once.
+- An example, `reminders`.
 
 ### Changed
 - A server that is named with `nats://` and was reached over TLS, as it required that, is not reached without TLS when the connection is made

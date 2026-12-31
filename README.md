@@ -289,6 +289,23 @@ fn uint8 main() {
   one is wrong, none is kept, and `isConflict()` says so. After a `Timeout` the whole batch may be there, or nothing of it: with an id on
   every message it can be published again, and `isDuplicate()` then says that it was kept before. It takes nats-server 2.12, a stream with
   `setAllowAtomicPublish(on: true)`, and no more than 1,000 messages.
+- **Publishing later.** `schedule(subject:, schedule:, data:)` has the stream send a message by itself: once with `Schedule.at(time:, target:)`
+  (nats-server 2.12), or again and again with `Schedule.every(interval:, target:)` or `Schedule.cron(expression:, target:)` (2.14). The stream needs
+  `setAllowSchedules(on: true)`. [An example](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/reminders/src/main.kama) has reminders
+  that are ended in time.
+  - The schedule is a message on `subject`, one for each, and what it sends goes to `target`, another subject of the same stream. Read that with a
+    consumer: a `subscribe` does not get it. A consumer of the whole stream gets the schedules too; they have the header `Nats-Schedule`.
+  - **To end one**, purge its subject (`purgeStream` with `Purge.setFilter`), or end it in the same step as a publish, with
+    `PublishOptions.setEndsSchedule`: when it was sent already, that publish is refused, and `isConflict()` says so. In the milliseconds in which it
+    is sent both may happen, so that must be harmless.
+  - **Whatever removes the schedule ends it, without a word**: the stream's age, unless its options say `setNeverExpires()`, for which the stream
+    needs `setAllowMessageTtl(on: true)`; another of its limits; an `ack` in a work queue. A stream with `Retention::Interest` keeps none that no
+    consumer reads, though it acknowledges it.
+  - It goes by the server's clock, and a time that has passed is now. A server that was down sends what it missed when it is back, once. Only the
+    first message of a schedule that repeats is lost when the server crashed before its time: it then begins anew.
+  - To change one, schedule again on its subject. An id (`PublishOptions.setId`) must then be a new one, or the change is dropped as a duplicate.
+  - The stream is asked first whether it can do this, as an older server would keep the message and never send it. `startSchedule` does not ask, for
+    many at once.
 - **Reading.** `messages()` goes on for ever: it asks for more as you read, notices a silent server when two
   heartbeats are missed (30 s; `ConsumeOptions.setExpires` makes it less), and asks again after a reconnect. `fetch(count:, wait:)` gets one batch, and `next(timeout:)` one message.
 - **Taking turns.** Readers of one consumer can have a priority group (`ConsumerConfig.setPriorityGroup`, nats-server 2.11), and then each says
@@ -556,6 +573,7 @@ Each is a project of its own that reads `NATS_URL` and checks its own result. `t
 | [request_reply](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/request_reply/src/main.kama) | a service and its client; a hundred requests at once |
 | [queue_workers](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/queue_workers/src/main.kama) | four isolates share the work, and end without losing any |
 | [jetstream_worker](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/jetstream_worker/src/main.kama) | a work queue: publish with ids, handle, acknowledge |
+| [reminders](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/reminders/src/main.kama) | messages that the stream sends later, unless they are ended in time |
 | [standby_worker](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/standby_worker/src/main.kama) | one worker at work and one that stands by, and the change from one to the other |
 | [key_value](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/key_value/src/main.kama) | settings that are watched, read and changed together, and a counter many can change |
 | [object_store](https://github.com/cosmic-canopy/kama-nats/blob/main/examples/object_store/src/main.kama) | a file put, described, linked to, listed, and got back |

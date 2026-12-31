@@ -85,6 +85,10 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
     public fn void setAllowMessageTtl(bool on) { this.f.setFlag(name: "allow_msg_ttl", value: on); }
     // Take messages in batches that are kept together or not at all (`JetStream.publishBatch`). From nats-server 2.12.
     public fn void setAllowAtomicPublish(bool on) { this.f.setFlag(name: "allow_atomic", value: on); }
+    // Take schedules, by which the stream sends messages itself (`JetStream.schedule`). From nats-server 2.12. It cannot be turned off again, and does
+    // not go with Discard::New, nor with a mirror or sources. With Retention::Interest a schedule is only kept if a consumer reads its subject:
+    // else it is gone at once, though it was acknowledged. With Retention::WorkQueue a consumer that acknowledges it ends it.
+    public fn void setAllowSchedules(bool on) { this.f.setFlag(name: "allow_msg_schedules", value: on); }
     // Leave a marker, kept this long, where the last message of a subject went by age. From nats-server 2.11.
     public fn void setMarkerTtl(Duration ttl) { this.f.setDuration(name: "subject_delete_marker_ttl", value: ttl); }
     // Compress it on disk (S2).
@@ -152,6 +156,7 @@ type resource StreamConfig implements Sendable, Copyable<This>(bare: give) {
     public const fn bool allowDirect() { return this.f.flag(name: "allow_direct"); }
     public const fn bool allowMessageTtl() { return this.f.flag(name: "allow_msg_ttl"); }
     public const fn bool allowAtomicPublish() { return this.f.flag(name: "allow_atomic"); }
+    public const fn bool allowSchedules() { return this.f.flag(name: "allow_msg_schedules"); }
     public const fn bool isCompressed() { return this.f.text(name: "compression") == "s2"; }
     public const fn Map<string, string> metadata() { return this.f.pairs(name: "metadata"); }
     // The stream it mirrors, and those it takes messages from.

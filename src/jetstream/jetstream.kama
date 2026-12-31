@@ -2,7 +2,7 @@ import { std::collections::ConstView, std::collections::Deque, std::collections:
          std::time::Timestamp, std::time::TimeError, nats::NatsError, nats::ApiError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::PendingReply, nats::Nuid,
          nats::readHeaders, nats::checkPattern, nats::checkSubject,
          nats::wire::Api, nats::wire::Fields, nats::wire::JsonObject, nats::wire::Deadline, nats::wire::checkName, nats::wire::isStatus, nats::wire::statusFailure, nats::wire::NO_MESSAGE, nats::wire::STREAM_GONE, nats::wire::CONSUMER_GONE,
-         StreamConfig, StreamInfo, ConsumerConfig, ConsumerInfo, AckPolicy, Deliver, Consumer, OrderedMessages, PubAck, PublishOptions, PendingAck, joined, PublishBatch, BatchAck, sendBatch, StoredMessages, MessageRange, AsOf };
+         StreamConfig, StreamInfo, ConsumerConfig, ConsumerInfo, AckPolicy, Deliver, Consumer, OrderedMessages, PubAck, PublishOptions, PendingAck, joined, PublishBatch, BatchAck, sendBatch, Schedule, askSchedules, StoredMessages, MessageRange, AsOf };
 export { JetStream, StoredMessage, AccountInfo, Purge, wholeNumber };
 
 // How many requests for the last message of a subject are on their way at once (`lastOfEach`).
@@ -81,6 +81,7 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
     // Publish, and go on: `PendingAck.wait` has the stream's answer, later. This is how one isolate publishes fast: send some
     // hundreds, then wait for each. It is tried once.
     public fn Result<PendingAck, NatsError> startPublish(const ref string subject, const ref Headers headers, const ref PublishOptions options, ConstView<uint8> data) {
+        if (options.endsOwn(subject: subject)) { return Result::Err(error: NatsError::Usage(detail: "a message to ".concat(other: subject).concat(other: " cannot end the schedule there: only one to another subject can"))); }
         Headers all = joined(headers: headers, options: options);
         Result<PendingReply, NatsError> sent = this.nc.startRequest(subject: subject, headers: all, data: data);
         return match (give sent) { case Ok(value: r): Result::Ok(value: PendingAck.of(reply: give r)); case Err(error: e): Result::Err(error: give e); };
@@ -96,6 +97,38 @@ type resource JetStream implements Sendable, Copyable<This>(bare: give) {
     // The stream is asked first whether it takes batches, which costs a round trip: a server before 2.12 would keep the messages
     // one by one. Then they are sent, and nats-server 2.12 gives them 10 s for that.
     public fn Result<BatchAck, NatsError> publishBatch(const ref PublishBatch batch) { return sendBatch(nc: this.nc, span: this.span, batch: batch); }
+
+    // Have a stream send a message later, or again and again: `schedule` says when, and to which of its subjects. `subject` is where the schedule
+    // itself is kept, one for each, and nothing else is published there; another schedule on it takes its place.
+    //
+    // It is ended by a purge of that subject (`purgeStream` with `Purge.setFilter`), whose count says whether there was one; or in one step with
+    // a publish (`PublishOptions.setEndsSchedule`), for which the acknowledgement has the sequence. A consumer that reads `subject` is given the
+    // schedule as well: it has the header Nats-Schedule, and what a schedule sent has Nats-Scheduler, with the schedule's subject.
+    //
+    // The stream is asked first whether it can do all of it, which costs a round trip: an older server keeps a schedule it does not know, and
+    // sends nothing.
+    public fn Result<PubAck, NatsError> schedule(const ref string subject, const ref Schedule schedule, ConstView<uint8> data) {
+        Headers none = Headers.empty();
+        PublishOptions plain = PublishOptions.make();
+        return this.scheduleWith(subject: subject, schedule: schedule, headers: none, options: plain, data: data);
+    }
+    public fn Result<PubAck, NatsError> scheduleText(const ref string subject, const ref Schedule schedule, const ref string text) { return this.schedule(subject: subject, schedule: schedule, data: text.bytes()); }
+    // With headers, which what it sends has too, and with options, which are about the schedule alone. After a `Timeout` it may be there: with an id
+    // it can be given again safely. But one that is to change needs another id each time, or the stream drops the change as a duplicate
+    // (`PubAck.isDuplicate`). `PublishOptions.setNeverExpires` keeps it from being removed by the stream's age before its time.
+    public fn Result<PubAck, NatsError> scheduleWith(const ref string subject, const ref Schedule schedule, const ref Headers headers, const ref PublishOptions options, ConstView<uint8> data) {
+        Result<Headers, NatsError> made = schedule.headersFor(subject: subject, headers: headers, options: options);
+        Headers all = match (give made) { case Ok(value: h): give h; case Err(error: e): { return Result::Err(error: give e); } };
+        Result<Unit, NatsError> able = askSchedules(nc: this.nc, span: this.span, subject: subject, schedule: schedule);
+        match (give able) { case Ok(value: u): { } case Err(error: e): { return Result::Err(error: give e); } };
+        return this.publishWith(subject: subject, headers: all, options: options, data: data);
+    }
+    // Send a schedule, and go on, as `startPublish` does. The stream is asked nothing first, so give it the first of its kind with `schedule`.
+    public fn Result<PendingAck, NatsError> startSchedule(const ref string subject, const ref Schedule schedule, const ref Headers headers, const ref PublishOptions options, ConstView<uint8> data) {
+        Result<Headers, NatsError> made = schedule.headersFor(subject: subject, headers: headers, options: options);
+        Headers all = match (give made) { case Ok(value: h): give h; case Err(error: e): { return Result::Err(error: give e); } };
+        return this.startPublish(subject: subject, headers: all, options: options, data: data);
+    }
 
     // ---- Streams ----
 
