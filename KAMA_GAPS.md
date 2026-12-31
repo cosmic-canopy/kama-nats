@@ -3,9 +3,8 @@
 Written **for the kama project**. Each entry is the smallest program that shows it, **run** on the version named. This file is
 not part of the published package.
 
-**Compiler:** `kama 0.9.1331`, which CI pins and the manifests' floor names. Each was run again on 0.9.1392 on 2026-12-29: KNA-5 is
-fixed there, KNA-3 has a better way round, and the others are as they were. We are not attached to any workaround: if a fix
-changes the right design here, say so.
+**Compiler:** `kama 0.9.1392`, which CI pins and the manifests' floor names. What a floor has fixed goes out of here with the raise. We are not
+attached to any workaround: if a fix changes the right design here, say so.
 
 **Priorities:** HIGH, wrong or dangerous today; MED, a missing capability whose workaround costs something; LOW, ergonomics.
 
@@ -41,35 +40,6 @@ in pieces cannot go to another isolate half way.
 
 **Workaround:** `ObjectReader` (`src/object/reader.kama`) is not `Sendable`. An `ObjectStore` is, so the isolate that reads
 an object gets it itself.
-
-### KNA-5 · LOW · A lock window may not drop an `Owned<Error>` once the program has a list of isolates
-
-```kama
-import { std::collections::DynamicArray, std::concurrent::Isolate, std::concurrent::Locked, std::memory::Owned };
-type value Oops implements Error { int32 n; public ctor make(int32 n) { this.n = n; } public const fn string message() { return "oops"; } }
-fn void work() { }
-fn void change(ref int32 n) { Owned<Error> e = new Oops.make(n: n); n = 1; }
-fn uint8 main() {
-    DynamicArray<Isolate> running = DynamicArray.empty();
-    Isolate i = spawn work();
-    running.add(item: give i);
-    Locked<int32> count = Locked.make(value: 0);
-    borrow count.lock().value() as n { change(n: n); }
-    return 0ui8;
-}
-```
-
-> 10:0: error: a lock window may not wait or take another lock, and this one (`borrow count.lock().value()`) reaches `change` ->
-> `Owned<Error>::kama_dtor` -> `std::collections::CapacityFull<std::concurrent::Isolate>::kama_dtor` ->
-> `std::concurrent::Isolate::kama_dtor`, which waits
-
-Without `running` it compiles. `CapacityFull<Isolate>` is an `Error` that waits when it is dropped, so from then on every
-`Owned<Error>` may be one, though none here is. Code that takes a lock is refused for a list somewhere else in the program, and
-nothing in the message points at the list.
-
-**Workaround:** whatever parses, and so may drop an `Owned<Error>`, runs before the lock is taken.
-
-**Fixed in 0.9.1392**: this program builds there. The workaround stays while the floor is 0.9.1331.
 
 ### KNA-6 · LOW · Called by its name from the PATH, kama does not find its std
 
@@ -131,5 +101,5 @@ manifest, would do away with it.
 
 **On 0.9.1392** the project above is still refused, as one of `"kind": "tests"` too. But `kama test` runs the `@test` functions of the
 package itself, and a file that begins with `file @compileFor(KAMA_TEST);` is in no other build, so a module of such files (`src/unit`)
-reaches every internal one: tried with a small package, debug. An older kama refuses the whole package for that flag, so it needs a floor
-of 0.9.1392.
+reaches every internal one: tried with a small package, debug. An older kama refuses the whole package for that flag; the floor
+is high enough for it since 2026-12-31.

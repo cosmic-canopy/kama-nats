@@ -36,7 +36,7 @@ CERTS=$ROOT/out/test-certs perl -e '
 one() {
     name=$(basename "$1")
     cat > "$1/kama.json" <<EOF
-{ "name": "readme_$name", "version": "0.1.0", "kind": "executable", "kama": ">=0.9.1331",
+{ "name": "readme_$name", "version": "0.1.0", "kind": "executable", "kama": ">=0.9.1392",
   "entry": "src/main.kama", "dependencies": { "@kama/nats": { "path": "../../.." } },
   "modules": { ".": { "visibility": "internal" } } }
 EOF

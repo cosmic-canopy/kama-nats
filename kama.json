@@ -12,7 +12,7 @@
     "object-store"
   ],
   "kind": "library",
-  "kama": ">=0.9.1331",
+  "kama": ">=0.9.1392",
   "dependencies": {
     "@kama/sodium": { "version": "^0.7.0" },
     "@kama/tls": { "version": "^0.2.0" }

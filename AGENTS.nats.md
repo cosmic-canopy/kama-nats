@@ -8,7 +8,7 @@ edit them. This file is the one to edit.
 kind of package; read how they did it, and do not depend on them.
 
 - **A gap goes in KAMA_GAPS.md when it is hit**, reduced to a repro and run on the named compiler, with its workaround.
-- **The floor is kama 0.9.1331**, in every manifest here, in `tools/check-readme.sh`, and as CI's pin. Raise them together.
+- **The floor is kama 0.9.1392**, in every manifest here, in `tools/check-readme.sh`, and as CI's pin. Raise them together.
 - **`VERSION` in `src/wire/opener.kama` is the version in `kama.json`**; `tools/test.sh` fails when they differ.
 
 ## Where things are

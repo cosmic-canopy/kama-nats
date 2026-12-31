@@ -19,6 +19,9 @@ All notable changes to this package are recorded here. The format follows
 - An example, `reminders`.
 
 ### Changed
+- **Needs kama ≥ 0.9.1392.** Built with an older one, a connection takes more memory with every request it makes, publishes to a stream included, and
+  never gives it back: kama's `Map` did so when entries come and go. That is so for all versions up to 0.3.0 as well; they build with 0.9.1392 from
+  0.2.0 on, and have none of it then.
 - A server that is named with `nats://` and was reached over TLS, as it required that, is not reached without TLS when the connection is made
   again. It was, if the server no longer offered it, and the login went out in the clear.
 

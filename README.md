@@ -8,7 +8,7 @@ and nkey signatures from [`@kama/sodium`](https://github.com/cosmic-canopy/kama-
 > **Status: 0.3.0.** Tested live on nats-server 2.11, 2.12, 2.14 and 2.15, alone and as a cluster of three, on macOS and
 > Linux. WebSocket connections are not written yet: see the
 > [roadmap](https://github.com/cosmic-canopy/kama-nats/blob/main/docs/ROADMAP.md). In 0.x, a minor version may break the
-> API. Needs **kama ≥ 0.9.1331**.
+> API. Needs **kama ≥ 0.9.1392**.
 
 ```json
 "dependencies": { "@kama/nats": { "version": "^0.3.0" } }

@@ -24,7 +24,7 @@ concurrency:
 env:
   # Pinned rather than `latest`, so a compiler release cannot turn this repository red without a commit. Raise it in the
   # same commit as the manifests' "kama" floor.
-  KAMA_VERSION: v0.9.1331
+  KAMA_VERSION: v0.9.1392
 
 jobs:
   unit:

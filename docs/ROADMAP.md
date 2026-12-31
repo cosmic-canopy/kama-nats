@@ -4,7 +4,7 @@ Where this is, 2026-12-30: 0.3.0 is finished: core NATS, JetStream, key-value bu
 answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. New since 0.2.0:
 readers of one consumer that take turns (priority groups), buckets that mirror others or take from them, and a `close` that loses nothing. Done
 since, and in no version yet: another connection when a client asks for it, to the same servers or to others; consumers that begin again; and
-messages that a stream sends later. On kama v0.9.1331 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
+messages that a stream sends later. On kama v0.9.1392 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
 what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
@@ -17,25 +17,70 @@ KR-677), and `Config`'s calls `fork` on the credentials and on the dialer, which
 only the floor, so it was the tests on a newer kama by hand that showed it. Since 2026-12-30 a workflow of its own, `newest`, asks at
 each push ([How it is tested](#how-it-is-tested)).
 
-**The floor stays at 0.9.1331 until something needs more.** What 0.9.1392 has to offer: `kama test`, which can do without the copy of the
-sources that `tools/test.sh` compiles, and KNA-5 fixed ([KAMA_GAPS.md](../KAMA_GAPS.md)). To move the unit tests is a change of its own, and
-not to be mixed with the next item.
+**The floor is 0.9.1392** since 2026-12-31. Built with an older one, a connection grows with every request it makes, as their `Map` does when entries
+come and go: 500 publishes at a time to a stream took 135 MB after 8 s and 983 after 40, and 5 MB, steadily, with this one. So it is with all
+versions up to 0.3.0, unless they are built with it, which 0.2.0 and 0.3.0 can be. It also has `kama test`, which can do without the copy of the
+sources that `tools/test.sh` compiles; to move the unit tests is a change of its own.
 
 ## Next, in the order agreed on 2026-12-30
 
 This package was held against the sources of the seven official clients that day (Go, Rust, JavaScript, Java, .NET, Python, C), by reading
 and searching them, not by running them. All they have in common is here, but for what the second line says. What it lacks
-beside that is a past: nobody has measured how fast it is, or run it for days.
+beside that is a past: how fast it is has had a first look only, and nobody has run it for days.
 
 | | what | notes |
 |---|---|---|
-| 1 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade |
+| 1 | How fast it is beside an official client, and a long run under load | once and by hand, not by a clock. Before that nobody should call it production grade. [Where it starts](#where-it-starts) |
 | 2 | WebSocket connections | `ws://` and `wss://` are refused by name until then; the C client refuses them too |
 | 3 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 **Known to be wrong, and small:** an object store whose stream mirrors another's without renaming opens and seems empty, as mirrored buckets
 did: tried on 2.15.4, with an object of 2 messages in the mirror and none in `list`. One that renames (`$O.near.>` to `$O.far.>`) is read. No
 ADR says what a mirrored store is; to refuse it with a word is the least.
+
+### Where it starts
+
+On 2026-12-31 a first look was taken, on macOS arm64 (12 cores) with nats-server 2.15.4 on the same machine, by programs that are not kept.
+
+#### 1. How fast it is
+
+The official `nats` CLI 0.5.2 has a `bench`, made with nats.go 1.56.0, so no Go is needed. Beside it, a program of ours that does the same: 128
+bytes, one connection, and for a stream 500 under way and each acknowledged; kama 0.9.1331 (to be taken again on the new floor), `--release`. In turn, twice, in messages a second:
+
+| | nats.go | @kama/nats | processor time, nats.go | @kama/nats |
+|---|---|---|---|---|
+| publish | 7.5 and 9.0 million | 15.0 and 18.1 million | 0.48 s for 3 million | 0.12 s |
+| receive | 4.0 and 4.3 million | 4.4 and 4.4 million | 1.23 s for 3 million | 0.66 s |
+| request, one at a time | 18,300 and 18,400 | 19,200 and 19,100 | | |
+| publish to a stream, one at a time | 35,000 and 34,600 | 32,300 and 31,800 | | |
+| publish to a stream, 500 under way | 439,000 and 367,000 | 383,000 and 340,000 | 0.39 s for 300,000 | 0.51 s |
+| read from a stream, and acknowledge | 480,000 and 479,000 | 483,000 and 482,000 | 0.80 s for 300,000 | 0.59 s |
+
+- **Not to be taken at its word:** `bench` takes the time of each publish, which costs it most in the first line. In the second, the publisher and
+  the server may be the limit, and not the one who receives.
+- *Publishing to a stream is about a tenth slower*, and takes a third more processor time with 500 under way. That is where to look first: each
+  has a channel, a token, an entry in a map and a subject of its own for the answer.
+- **Not measured:** large and very small messages, how long the slowest in a hundred takes under load, TLS, many isolates on one connection, keys,
+  objects, Linux.
+
+**To be decided:** where the program lives. Recommended: `bench/`, a project of its own as the tests are, which is not published; run by hand,
+with the numbers here, the day and the machine. No limits in CI: its machines are too uneven, and a red build that means nothing is soon ignored.
+The README gets one sentence, and no table.
+
+#### 2. A long run
+
+Nothing has been tried yet. What seems right: three servers and one program, for 8 hours, at a steady rate that leaves the machine usable, with
+all kinds of use at once: publishing and reading, requests, a stream whose consumer acknowledges, keys that are watched, objects. Every few
+minutes a server is killed, frozen or told to leave, and is back soon after.
+
+- *What it proves:* every message that was acknowledged is read, and those read twice are counted; every watcher ends with the same keys as the
+  bucket; nobody waits for ever.
+- *What it watches*, each minute: memory, open files, threads, messages that wait, and the slowest requests. Whatever still rises after the first
+  hour is a fault until it is explained.
+- *A short form of it*, a minute or two, belongs in the live tests: it would have found the memory that grew.
+
+**To be decided:** where it runs. Recommended: here, at night, begun by hand with `caffeinate -i`, and with a limit on the servers' memory, as
+this machine has 16 GB and other work.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
@@ -240,9 +285,10 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
   in a batch.
 - **What the servers were seen to do with schedules**, 2.12 to 2.15:
   - **Ended as it is sent, a schedule may do both**, though the ADR says that the expected sequence rules that out: of 1,200 that were ended within
-    4 ms of their time, both happened to 105 on 2.12, 204 on 2.14 and 1 on 2.15; with three replicas, to 100, 230 and 328 of 800. Never neither, and
-    never sent twice. The server has made the message when the end arrives, and stores both. Nothing here can prevent it. (2026-12-30, by a program
-    that is not kept; worth a report to nats-server.)
+    4 ms of their time, both happened to 105 on 2.12, 204 on 2.14 and 1 on 2.15; with three replicas, to 100, 230 and 328 of 800. A script without
+    any client saw the same: 379, 93 and 259 of 2,400, and 1,284 of 2,000 with three replicas on 2.15.4. Never neither, and never sent twice. The
+    server has made the message when the end arrives, and stores both. Nothing here can prevent it. (2026-12-30 and 31. Nobody had reported it to
+    nats-server; a report is written, and the owner decides whether it is sent.)
   - *A leader that dies or freezes before the time, or as they are sent, loses none and doubles none*: 600 on each version. The next leader sends
     them once it is chosen, some seconds late.
   - *A server that was down* sends what it missed within half a second of its return: for a schedule that repeats one message, however many there would
