@@ -1,0 +1,19 @@
+# What bench/src/main.kama measures, with async-nats, the official client for Rust. tools/bench.sh --rust builds and runs it.
+[package]
+name = "bench-async-nats"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+async-nats = "=0.53.0"
+bytes = "1"
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+# The most that the compiler does, so that nothing is lost by our choice.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

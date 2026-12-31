@@ -45,6 +45,7 @@ tools/test-integration.sh [group…]       # live; --server V and --mode debug|r
 tools/check-readme.sh; tools/check-examples.sh
 tools/soak.sh --hours 8                  # by hand, at night: everything at once, on a cluster that loses its servers
 tools/bench.sh                           # by hand, about 35 s: how fast it is, beside nats.go; with nothing else running
+tools/bench.sh --rust                    # and beside async-nats, about 70 s; CARGO=…/cargo when it is not on the PATH
 ```
 
 - `newest` in GitHub's Actions is `tools/test.sh` on kama's newest release with the newest dependencies, on a push and by hand, for `main` and for the
@@ -70,6 +71,9 @@ tools/bench.sh                           # by hand, about 35 s: how fast it is, 
   asks again, as an application must (`again` in `stream_cluster_test.kama`).
 - CI's logs need a login. A live group that fails there says why in an annotation, which the public API gives to anyone:
   `api.github.com/repos/cosmic-canopy/kama-nats/check-runs/<job id>/annotations`.
+- **A server of a cluster that is just back answers for a stream with what it held when it went**, for a second or more, and names no leader (2.12 and
+  2.14). A test that counts what a stream has asks again while `StreamInfo.leader()` is "" (`counted` in `schedule_test.kama`).
+- A listener that is played closes as soon as its client is in. On Linux one that connects just as it closes may hear nothing, not even a reset.
 - After deleting a consumer, wait a moment before relying on it: a pull request that crosses the deletion may never be answered.
 - A Mac that nobody is using falls asleep in the middle of a run, again and again, and each time a wait is a second late or more: run the checks as
   `caffeinate -i tools/…`. `pmset -g log | grep "Entering Sleep"` says whether it did.

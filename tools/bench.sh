@@ -2,12 +2,15 @@
 # bench.sh — how fast this client is beside nats.go, on one machine: bench/ and `nats bench` of the official CLI, in turn against
 # the same server. By hand only; it takes about a minute, and the machine should have nothing else to do.
 #
-#   tools/bench.sh [--rounds N] [--server VERSION] [--tls] [--also PROGRAM] [measurement…]
+#   tools/bench.sh [--rounds N] [--server VERSION] [--tls] [--rust] [--also PROGRAM] [measurement…]
 #
 # 3 rounds, on 2.15.4, of core-pub, core-sub, request, js-one, js-batch, js-window and js-read. There are kv-put, kv-get, object-put and
 # object-get too (bench/src/main.kama says what each does), and nats.go has no part in the objects and in js-window. BENCH_SIZE (128 bytes),
 # BENCH_BATCH (500), BENCH_CLIENTS (1; a connection for each in nats.go's) and BENCH_MSGS change what is measured. --also has another build of
 # bench/ take its turn, such as one from before a change.
+#
+# --rust has async-nats take its turn, the official client for Rust, by bench/rust: once on tokio's usual runtime, with a thread for each core,
+# and once on one thread (`async-nats1`). It has no part in the keys, the objects and TLS. `cargo` is $CARGO or the PATH's.
 #
 # It prints the median of the rounds: messages a second, the microseconds that one call takes in the middle and that one in a hundred
 # exceeds (of 500 messages in js-batch), processor time, and the most memory.
@@ -43,13 +46,14 @@ cli() {
 }
 
 if [ -z "${BENCH_INSIDE:-}" ]; then
-    rounds=3; version=2.15.4; also=""; tls=""
+    rounds=3; version=2.15.4; also=""; tls=""; rust=""
     while [ $# -gt 0 ]; do
         case "$1" in
         --rounds) rounds=${2:?}; shift 2 ;;
         --server) version=${2:?}; shift 2 ;;
         --also) also=${2:?}; shift 2 ;;
         --tls) tls=--tls; shift ;;
+        --rust) rust=1; shift ;;
         -*) echo "bench.sh: unknown option $1" >&2; exit 2 ;;
         *) break ;;
         esac
@@ -58,7 +62,13 @@ if [ -z "${BENCH_INSIDE:-}" ]; then
     out=$ROOT/out/bench; mkdir -p "$out"
     "$KAMA" pkg install "$ROOT/bench/kama.json" >/dev/null
     "$KAMA" build "$ROOT/bench/kama.json" --release -o "$out/bench" >"$out/build.log" 2>&1 || { cat "$out/build.log" >&2; exit 1; }
+    if [ -n "$rust" ]; then
+        [ -z "$tls" ] || { echo "bench.sh: bench/rust has no TLS" >&2; exit 2; }
+        "${CARGO:-cargo}" build --release --locked --manifest-path "$ROOT/bench/rust/Cargo.toml" --target-dir "$out/rust" >"$out/build.log" 2>&1 || { cat "$out/build.log" >&2; exit 1; }
+        rust=$out/rust/release/bench-async-nats
+    fi
     BENCH_INSIDE=$(cli); export BENCH_INSIDE
+    BENCH_RUST=$rust; export BENCH_RUST
     BENCH_ROUNDS=$rounds BENCH_ALSO=$also exec "$ROOT/tools/with-server.sh" --server "$version" $tls "$0" "$@"
 fi
 
@@ -149,6 +159,7 @@ for what in "$@"; do
         [ -z "$command" ] || one nats.go "$what" "$nats" bench $command
         one ours "$what" "$out/bench"
         [ -z "$BENCH_ALSO" ] || one also "$what" "$BENCH_ALSO"
+        case "$BENCH_RUST $what" in " "* | *" kv-"* | *" object-"*) ;; *) one async-nats "$what" "$BENCH_RUST"; (BENCH_THREADS=1; export BENCH_THREADS; one async-nats1 "$what" "$BENCH_RUST") ;; esac
         round=$((round + 1))
     done
     if [ -n "$responder" ]; then kill "$responder" 2>/dev/null || true; wait "$responder" 2>/dev/null || true; responder=""; fi
@@ -160,6 +171,6 @@ awk '
         for (i = 2; i <= n[k]; i++) { t = v[i]; for (j = i - 1; j > 0 && v[j] > t; j--) v[j + 1] = v[j]; v[j + 1] = t }
         return v[int((n[k] + 1) / 2)]
     }
-    BEGIN { printf "%-11s %-8s %12s %10s %10s %8s %7s\n", "", "", "messages/s", "middle us", "slow us", "cpu s", "MB" }
+    BEGIN { printf "%-11s %-11s %12s %10s %10s %8s %7s\n", "", "", "messages/s", "middle us", "slow us", "cpu s", "MB" }
     { k = $1 " " $2; if (!(k in n)) order[++keys] = k; n[k]++; for (c = 3; c <= 7; c++) cell[k, n[k], c] = $c }
-    END { for (i = 1; i <= keys; i++) { k = order[i]; split(k, w, " "); printf "%-11s %-8s %12d %10.1f %10.1f %8.2f %7d\n", w[1], w[2], median(k, 3), median(k, 4), median(k, 5), median(k, 6), median(k, 7) } }' "$out/results"
+    END { for (i = 1; i <= keys; i++) { k = order[i]; split(k, w, " "); printf "%-11s %-11s %12d %10.1f %10.1f %8.2f %7d\n", w[1], w[2], median(k, 3), median(k, 4), median(k, 5), median(k, 6), median(k, 7) } }' "$out/results"

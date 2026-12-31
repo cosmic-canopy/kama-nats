@@ -40,25 +40,57 @@ made faster, which changed how each request is made; that code has had half an h
 did: tried on 2.15.4, with an object of 2 messages in the mirror and none in `list`. One that renames (`$O.near.>` to `$O.far.>`) is read. No
 ADR says what a mirrored store is; to refuse it with a word is the least.
 
+**What kama's work on `const` brings** (its KR-532: `const` as a type argument, under way on the owner's Linux machine): the owner expects this package
+to gain by it. It is also to replace the second, read-only types, `ConstView` and `UnsafeConstPtr` among them, which are all over this code. So, once
+a release has it: the floor is raised, the sources follow, and `tools/bench.sh --rust` runs with the build from before as `--also`, in a quiet hour.
+
+**One request at a time** is where async-nats is ahead ([the Rust client](#the-rust-client)). To follow it, whoever waits for an answer would have to do
+the driver's work meanwhile. That goes against the first decision below, so it is the owner's to decide, and not before WebSocket.
+
 ### Where it starts
 
-Nothing of WebSocket has been written or tried. What reading `ws.go` of nats.go and the code here showed:
+WebSocket. On 2026-12-31 the four servers were asked over raw sockets, without any library (`websocket { listen: …, no_tls: true }`, and one with TLS
+and compression), and the six official clients that have it were read. Nothing is written yet.
 
-- **It is one more `Transport` over a `Transport`**, as `src/secure/transport.kama` is: TCP, TLS for `wss://`, the HTTP upgrade, then frames. What is
-  above it takes bytes, wherever they are cut, and need not change. But `Link.isDry` takes a short read for the last one, unless there is TLS: here it
-  is only the end of a frame, so it has to be told.
-- **TLS comes before the server's first word**, not after INFO, which comes in the first frames.
-- **std has what the handshake needs**: SHA-1, base64, and random bytes for the key and for the mask that each frame of a client has. It has
-  deflate too.
-- **What refuses it today**: `src/url.kama`, with a line in `tests/unit/url_test.kama` and one in the live group `reconnect`.
-- **What nats.go does**: WebSocket servers and others are not mixed in one list. Servers that INFO tells of are reached as the first was, by
-  `wss://` if it was. A path in the URL counts, or `ProxyPath` for all servers. An application may add HTTP headers, fixed or asked for at each
-  connect. Compression is off unless asked for. PING, PONG and CLOSE are answered between the frames that carry data, and a `close` sends CLOSE.
-- **To be tested** with a `websocket` block in the servers of the live tests, and on loopback with a server that is played: frames cut anywhere, a
-  message in several frames, sizes that lie, an answer that is no upgrade.
+**What the servers do**, 2.11.17, 2.12.15, 2.14.11 and 2.15.4 alike but where it says so:
 
-**To be decided**, with what is recommended: compression not in the first version, as it is off in nats.go too; a path and HTTP headers from the
-start, since whoever needs WebSocket often has a proxy between.
+- *The upgrade* is answered with 101 and the right `Sec-WebSocket-Accept`, whatever the path. INFO comes after it, in a frame of its own.
+- *What they send* is binary frames without a mask, never in fragments. A message of 1 MB came as one frame of 1,000,019 bytes, and 20,000 small ones in
+  about 200 frames of up to 13 KB. None was cut by the end of a frame, but nothing promises that.
+- *What they take*: a message in two frames, a frame in fragments, text frames, empty ones. A frame without a mask ends the connection, now and
+  then with a CLOSE that says so.
+- *PING* is answered with the same bytes, and CLOSE with CLOSE. A server that is killed sends none.
+- *An error* comes as `-ERR`, as over TCP, and then in a CLOSE: 1008 for a refused login, 1009 for a message that is too large.
+- *INFO* names the cluster's WebSocket addresses in `connect_urls`, without a scheme. A server in lame duck mode says so in INFO, as over TCP.
+- *Compression* has to be on in the server and asked for by the client. Then INFO is compressed already.
+- *The wrong port* is easy to know: a WebSocket client on the NATS port gets `INFO {`, and a NATS client on the WebSocket port, or `ws://` where TLS is
+  on, an HTTP answer with 400. `wss://` where there is no TLS fails in the handshake. The error should say which it was.
+
+**What the official clients do:** port 80 for `ws://` and 443 for `wss://` when there is none. Go, Rust and Python refuse a list that mixes WebSocket with
+others. Go, Java, .NET and Python take HTTP headers from the application, Go also from a function that is called at each connect. Compression is off unless
+asked for, in Go and Python; Rust has none. Rust refuses `ws://` when TLS is asked for. Go refuses a frame of more than 8 times `max_payload`, or 64 MiB.
+
+**How it fits in here:**
+
+- *One more `Transport` over a `Transport`*, as `src/secure/transport.kama` is: TCP, TLS for `wss://`, the upgrade, frames. What is above it takes bytes,
+  wherever they are cut. TLS then always comes before INFO, so `Opener.greet` has to do for `wss://` what it does for a handshake that comes first.
+- *Bytes that came with the 101* belong to the first frame and must not be lost; `hasBufferedInput` has to tell of them.
+- *A mask needs a copy*, since what is to be written may not be changed: in pieces of 64 KiB, say, as Python has them. Each has random bytes of its own,
+  which nobody may foresee (RFC 6455). `write` answers with how much of the message it took, and `flush` sends the rest, as over TLS, so that nothing
+  is sent twice after a loss.
+- *`Link.isDry`* takes a short read for the last one unless there is TLS. Here it is only the end of a frame, so it has to be told.
+- *Sizes are checked before anything is reserved for them*, as everywhere, and a path or a header may carry a login: neither goes into an error.
+- *std has* SHA-1, base64 and random bytes. What refuses `ws://` today is `src/url.kama`, with a line in `tests/unit/url_test.kama` and one in the live
+  group `reconnect`.
+- *To be tested*: a live group with every kind of use over `ws://` and `wss://`, with a reconnect, a cluster and a lame duck; and on loopback a server
+  that is played: frames cut anywhere, fragments, a PING within them, sizes that lie, a CLOSE, an answer that is no upgrade.
+
+**To be decided**, with what is recommended:
+
+1. *Compression*: not in the first version. It is off by default everywhere, and costs both sides processor time.
+2. *A path in the URL, and HTTP headers* (`Config.setWebSocketHeader`): yes, from the start, for whoever needs WebSocket often has a proxy between. The
+   path counts for servers that INFO tells of too, or a cluster behind a proxy is lost at the first reconnect; Go needs `ProxyPath` for that.
+3. *A list that mixes WebSocket with others*: refused, in `Config` and in `setServers`.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
@@ -111,6 +143,22 @@ Measured once, not in the table's rounds. nats.go first, in messages a second:
   eight connections. The same eight make 77,445 and 97,435 requests, and 96,659 and 120,500 publishes to a stream, one at a time each.
 - *Keys*: 33,524 and 32,294 puts, 36,842 and 35,878 gets. *Objects* of 10 MB, ours only: 37 puts and 41 gets a second, with 16 and 32 MB of memory.
 - *Not measured:* Linux, and a server that is not on the same machine.
+
+### The Rust client
+
+`tools/bench.sh --rust` has async-nats 0.53.0 take its turn, by `bench/rust`, with all that the compiler can do (Rust 1.101, `lto = "fat"`). It was run three
+times on 2026-12-31, **while the machine had other work**: nats.go came out up to a fifth below the table above. So these are no numbers to be passed
+on, only what was the same each time, all in turn:
+
+- *A request, and a publish to a stream, one at a time: async-nats is ahead*, of this package and of nats.go, by 9 to 20%, and for less processor time
+  (0.17 to 0.23 s for 20,000 requests, and 0.23 to 0.28 here). Its connection and its caller take turns on one thread, where here each call
+  goes to another thread and back. That is the time which a driver that never sleeps saves too.
+- *A plain publish: this package is ahead*, with 14 to 17 million a second, and 8 to 12.
+- *Publishing to a stream 500 at a time, and receiving: no difference* that three rounds could show.
+- *Reading from a stream: about the same rate, for little more than half the processor time* (0.34 to 0.45 s, and 0.60 to 0.79 here). This is worth a look.
+- Both take 5 to 13 MB of memory, but for a plain publish, where this package's buffer grows to 25.
+
+On one thread (`async-nats1`) it is as fast as with a thread for each core, but for the plain publish.
 
 ## A long run
 
@@ -338,9 +386,7 @@ nats.go v1.56.0 is the model; the ADRs of nats-io/nats-architecture-and-design, 
     server has made the message when the end arrives, and stores both. Nothing here can prevent it. (2026-12-30 and 31. Nobody had reported it to
     nats-server; a report is written, and the owner decides whether it is sent.)
   - *A leader that dies or freezes before the time, or as they are sent, loses none and doubles none*: 600 on each version. The next leader sends
-    them once it is chosen, some seconds late. It may also be late in removing them: after one of 52 deaths of a leader on 2.12.15
-    (2026-12-31) all hundred were still there more than a second after they had been sent. In the files that the servers left they were gone, and
-    none had been sent twice.
+    them once it is chosen, some seconds late.
   - *A server that was down* sends what it missed within half a second of its return: for a schedule that repeats one message, however many there would
     have been, and the next at its usual time. **But one that was killed before such a schedule had sent anything forgets that it was due**: `@every`
     begins anew at the return, and cron waits for its next time, which may be next year. After a stop in good order it does not. (2026-12-30, 2.14.11
@@ -481,7 +527,7 @@ ADR-32, with nats.go's `micro` as the model, and nats.js's for finding services,
   and let credentials expire and be renewed. One of them, `soak`, is a short form of the next.
 - `tools/soak.sh --hours 8`, begun by hand and at night: [A long run](#a-long-run). It stops by itself when something is wrong, when nothing moves, or when
   memory or the disk runs short.
-- `tools/bench.sh`, by hand: [How fast it is](#how-fast-it-is). Its program is `bench/`, a project of its own that is not published. CI has no limits
+- `tools/bench.sh`, by hand: [How fast it is](#how-fast-it-is). Its programs are `bench/` and `bench/rust`, projects of their own that are not published. CI has no limits
   for it: its machines are too uneven, and a red build that means nothing is soon ignored.
 - Once, by hand, on 2026-12-28: objects exchanged with the official `nats` CLI 0.5.2 in both directions, with links and
   metadata, and the streams' configurations compared. They are the same.
