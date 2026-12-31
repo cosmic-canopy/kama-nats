@@ -1,16 +1,16 @@
 import { std::collections::DynamicArray, std::time::Duration, nats::NatsError, nats::Message, nats::Headers, nats::StatusLine,
-         nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::PriorityPolicy, nats::jetstream::Deliver, nats::jetstream::Retention, nats::jetstream::Purge, nats::jetstream::PublishOptions,
-         nats::wire::Fields, nats::wire::Word, nats::wire::wordOf, nats::wire::unspent, nats::wire::checkName, check, same, why };
+         nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::PriorityPolicy, nats::jetstream::Deliver, nats::jetstream::Retention, nats::jetstream::Purge, nats::jetstream::PublishOptions, nats::jetstream::PubAck, nats::jetstream::plainAck, nats::jetstream::anyAck, nats::jetstream::readAck,
+         nats::wire::Fields, nats::wire::Word, nats::wire::wordOf, nats::wire::unspent, nats::wire::checkName, check, same, why, words };
 export { streamTests };
 
-fn Message statusOf(int32 code, string words, string reply) {
+fn Message statusOf(int32 code, string said, string reply) {
     Headers h = Headers.empty();
     _ = h.add(name: "Nats-Pending-Messages", value: "12");
     _ = h.add(name: "Nats-Pending-Bytes", value: "x");
-    return Message.make(subject: "_INBOX.1", reply: give reply, headers: give h, status: StatusLine.make(code: code, text: give words), data: DynamicArray.empty(), wireSize: 0);
+    return Message.make(subject: "_INBOX.1", reply: give reply, headers: give h, status: StatusLine.make(code: code, text: give said), data: DynamicArray.empty(), wireSize: 0);
 }
-fn string wordIs(int32 code, string words, string reply) {
-    Message m = statusOf(code: code, words: give words, reply: give reply);
+fn string wordIs(int32 code, string said, string reply) {
+    Message m = statusOf(code: code, said: give said, reply: give reply);
     return match (wordOf(m: m)) {
         case None: "message";
         case Some(value: w): match (give w) { case Beat: "beat"; case Spent: "spent"; case TooLarge: "large"; case Later: "later"; case Absent: "absent"; case Unpinned: "unpinned"; case Fatal(error: e): e.message(); };
@@ -24,25 +24,82 @@ fn bool taken(Result<Unit, NatsError> r) { return match (r) { case Ok(value: u):
 
 fn int64 left(const ref Message m, const ref string name) { return match (unspent(m: m, name: name)) { case Some(value: n): n; case None: -1i64; }; }
 
-fn int32 streamTests() {
+fn string ackIs(const ref PubAck a) {
+    uint64 seq = a.sequence();
+    bool again = a.isDuplicate();
+    string stream = copy a.stream();
+    string domain = copy a.domain();
+    return "${stream}|${domain}|${seq}|${again}";
+}
+fn string ackOf(Result<PubAck, NatsError> r) { return match (give r) { case Ok(value: a): ackIs(a: a); case Err(error: e): "! ".concat(other: e.message()); }; }
+// An acknowledgement is read in one go when it is as a stream writes it, and as any answer when it is not. Whatever it is, both must say the
+// same of it.
+fn int32 acknowledged(string json, bool plain, string want) {
+    Optional<PubAck> quick = plainAck(b: json.bytes());
+    string first = match (quick) { case Some(value: a): ackIs(a: a); case None: "-"; };
+    string any = ackOf(r: anyAck(bytes: json.bytes()));
+    int32 failed = check(ok: any.startsWith(prefix: want) && want.length() > 0, what: "${json} says ${any}");
+    if (plain) { failed = failed + same(got: copy first, want: copy any, what: "${json} in one go"); } else { failed = failed + same(got: copy first, want: "-", what: "${json} is not read in one go"); }
+    DynamicArray<uint8> data = DynamicArray.empty();
+    data.addAll(items: json.bytes());
+    Message m = Message.make(subject: "_INBOX.1", reply: "", headers: Headers.empty(), status: StatusLine.none(), data: give data, wireSize: 0);
+    return failed + same(got: ackOf(r: readAck(answer: Result::Ok(value: give m))), want: give any, what: "${json} as an answer");
+}
+fn int32 acknowledgements() {
     int32 failed = 0;
+    // As nats-server writes them (server/stream.go, JSPubAckResponse).
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":1}", plain: true, want: "ORDERS||1|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":123456789012345678}", plain: true, want: "ORDERS||123456789012345678|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"domain\":\"hub\",\"seq\":10,\"duplicate\":true}", plain: true, want: "ORDERS|hub|10|true");
+    failed = failed + acknowledged(json: "{\"duplicate\":false,\"seq\":10,\"stream\":\"a b\"}", plain: true, want: "a b||10|false");
+    // Right, but not as they are written nearly always.
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":18446744073709551615}", plain: false, want: "ORDERS||18446744073709551615|false");
+    failed = failed + acknowledged(json: "{\"stream\": \"ORDERS\", \"seq\": 7}", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: " {\"stream\":\"ORDERS\",\"seq\":7}", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":7}\n", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"\\u00e9t\\u00e9\",\"seq\":7}", plain: false, want: "été||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"été\",\"seq\":7}", plain: false, want: "été||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":7,\"val\":\"3\"}", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: "{\"type\":\"x\",\"stream\":\"ORDERS\",\"seq\":7}", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: "{\"error\":null,\"stream\":\"ORDERS\",\"seq\":7}", plain: false, want: "! ");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"domain\":\"\",\"seq\":7}", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"domain\":null,\"seq\":7,\"duplicate\":null}", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":7,\"duplicate\":\"true\"}", plain: false, want: "ORDERS||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ONE\",\"seq\":7,\"stream\":\"TWO\"}", plain: false, want: "TWO||7|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":1,\"seq\":2}", plain: false, want: "ORDERS||2|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":1,\"duplicate\":true,\"duplicate\":false}", plain: false, want: "ORDERS||1|false");
+    // Numbers that are no sequence. They have been taken as 0, and still are.
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":0}", plain: false, want: "ORDERS||0|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":-7}", plain: false, want: "ORDERS||0|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":7.5}", plain: false, want: "ORDERS||0|false");
+    failed = failed + acknowledged(json: "{\"stream\":\"ORDERS\",\"seq\":\"7\"}", plain: false, want: "ORDERS||0|false");
+    // No acknowledgement.
+    failed = failed + acknowledged(json: "{\"error\":{\"code\":503,\"err_code\":10077,\"description\":\"maximum messages exceeded\"},\"stream\":\"ORDERS\",\"seq\":0}", plain: false, want: "! ");
+    foreach (string s in words(text: "{\"stream\":\"ORDERS\"};{\"seq\":7};{\"stream\":\"\",\"seq\":7};{};[];7;;{;{\"stream\":\"ORDERS\",\"seq\":7;{\"stream\":\"ORDERS\",\"seq\":7,};{\"stream\":\"ORDERS\",\"seq\":};{\"stream\":\"ORDERS\",\"seq\":07};{\"stream\":\"ORDERS;{,\"stream\":\"ORDERS\",\"seq\":7};{\"stream\":\"ORDERS\"\"seq\":7};+OK", separator: ";")) {
+        failed = failed + acknowledged(json: copy s, plain: false, want: "! ");
+    }
+    return failed;
+}
+
+fn int32 streamTests() {
+    int32 failed = acknowledgements();
     // The words are nats-server's (consumer.go).
-    failed = failed + same(got: wordIs(code: 0, words: "", reply: ""), want: "message", what: "no status");
-    failed = failed + same(got: wordIs(code: 404, words: "stored with a status", reply: "$JS.ACK.S.c.1.1.1.1.0"), want: "message", what: "a stored message that has a status of its own");
-    failed = failed + same(got: wordIs(code: 100, words: "Idle Heartbeat", reply: ""), want: "beat", what: "100");
-    failed = failed + same(got: wordIs(code: 404, words: "No Messages", reply: ""), want: "spent", what: "404");
-    failed = failed + same(got: wordIs(code: 408, words: "Request Timeout", reply: ""), want: "spent", what: "408");
-    failed = failed + same(got: wordIs(code: 409, words: "Batch Completed", reply: ""), want: "spent", what: "409 Batch Completed");
-    failed = failed + same(got: wordIs(code: 409, words: "Message Size Exceeds MaxBytes", reply: ""), want: "large", what: "409 Message Size Exceeds MaxBytes");
-    failed = failed + same(got: wordIs(code: 409, words: "Exceeded MaxWaiting", reply: ""), want: "later", what: "409 Exceeded MaxWaiting");
-    failed = failed + same(got: wordIs(code: 409, words: "Leadership Change", reply: ""), want: "later", what: "409 Leadership Change");
-    failed = failed + same(got: wordIs(code: 409, words: "Server Shutdown", reply: ""), want: "later", what: "409 Server Shutdown");
-    failed = failed + same(got: wordIs(code: 409, words: "Consumer Deleted", reply: ""), want: "JetStream refused: Consumer Deleted (409)", what: "409 Consumer Deleted");
-    failed = failed + same(got: wordIs(code: 409, words: "Exceeded MaxRequestBatch of 10", reply: ""), want: "JetStream refused: Exceeded MaxRequestBatch of 10 (409)", what: "409 Exceeded MaxRequestBatch");
-    failed = failed + same(got: wordIs(code: 400, words: "Bad Request", reply: ""), want: "JetStream refused: Bad Request (400)", what: "400");
-    failed = failed + same(got: wordIs(code: 503, words: "", reply: ""), want: "absent", what: "503");
-    failed = failed + same(got: wordIs(code: 423, words: "Nats-Pin-Id mismatch", reply: ""), want: "unpinned", what: "423");
-    Message m = statusOf(code: 408, words: "Request Timeout", reply: "");
+    failed = failed + same(got: wordIs(code: 0, said: "", reply: ""), want: "message", what: "no status");
+    failed = failed + same(got: wordIs(code: 404, said: "stored with a status", reply: "$JS.ACK.S.c.1.1.1.1.0"), want: "message", what: "a stored message that has a status of its own");
+    failed = failed + same(got: wordIs(code: 100, said: "Idle Heartbeat", reply: ""), want: "beat", what: "100");
+    failed = failed + same(got: wordIs(code: 404, said: "No Messages", reply: ""), want: "spent", what: "404");
+    failed = failed + same(got: wordIs(code: 408, said: "Request Timeout", reply: ""), want: "spent", what: "408");
+    failed = failed + same(got: wordIs(code: 409, said: "Batch Completed", reply: ""), want: "spent", what: "409 Batch Completed");
+    failed = failed + same(got: wordIs(code: 409, said: "Message Size Exceeds MaxBytes", reply: ""), want: "large", what: "409 Message Size Exceeds MaxBytes");
+    failed = failed + same(got: wordIs(code: 409, said: "Exceeded MaxWaiting", reply: ""), want: "later", what: "409 Exceeded MaxWaiting");
+    failed = failed + same(got: wordIs(code: 409, said: "Leadership Change", reply: ""), want: "later", what: "409 Leadership Change");
+    failed = failed + same(got: wordIs(code: 409, said: "Server Shutdown", reply: ""), want: "later", what: "409 Server Shutdown");
+    failed = failed + same(got: wordIs(code: 409, said: "Consumer Deleted", reply: ""), want: "JetStream refused: Consumer Deleted (409)", what: "409 Consumer Deleted");
+    failed = failed + same(got: wordIs(code: 409, said: "Exceeded MaxRequestBatch of 10", reply: ""), want: "JetStream refused: Exceeded MaxRequestBatch of 10 (409)", what: "409 Exceeded MaxRequestBatch");
+    failed = failed + same(got: wordIs(code: 400, said: "Bad Request", reply: ""), want: "JetStream refused: Bad Request (400)", what: "400");
+    failed = failed + same(got: wordIs(code: 503, said: "", reply: ""), want: "absent", what: "503");
+    failed = failed + same(got: wordIs(code: 423, said: "Nats-Pin-Id mismatch", reply: ""), want: "unpinned", what: "423");
+    Message m = statusOf(code: 408, said: "Request Timeout", reply: "");
     failed = failed + check(ok: left(m: m, name: "Nats-Pending-Messages") == 12i64 && left(m: m, name: "Nats-Pending-Bytes") == -1i64 && left(m: m, name: "Gone") == -1i64, what: "what a request has left");
 
     DynamicArray<string> bad = DynamicArray.empty();

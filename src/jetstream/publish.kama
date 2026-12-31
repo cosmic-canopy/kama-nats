@@ -1,6 +1,6 @@
-import { std::collections::DynamicArray, std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Headers, nats::Message, nats::checkSubject,
+import { std::collections::ConstView, std::collections::DynamicArray, std::encoding::utf8::decodeLossy, std::time::Duration, std::time::sleep, nats::NatsError, nats::Client, nats::Headers, nats::Message, nats::checkSubject,
          nats::PendingReply, nats::wire::Deadline, nats::wire::Fields, nats::wire::apiFailure };
-export { PubAck, PublishOptions, PendingAck, joined, readAck, askStreamOf };
+export { PubAck, PublishOptions, PendingAck, joined, readAck, plainAck, anyAck, askStreamOf };
 
 // How often a stream is asked something when nobody answers, and how long after: as for a publish.
 comptime int32 TRIES = 3;
@@ -16,6 +16,8 @@ type resource PubAck implements Sendable, Copyable<This>(bare: give) {
         this.inStream = f.text(name: "stream"); this.inDomain = f.text(name: "domain");
         this.seq = f.count(name: "seq"); this.again = f.flag(name: "duplicate");
     }
+    ctor of(string stream, string domain, uint64 seq, bool again) { this.inStream = give stream; this.inDomain = give domain; this.seq = seq; this.again = again; }
+    friend plainAck[of];
     public ctor copy(ref PubAck source) { this.inStream = copy source.inStream; this.inDomain = copy source.inDomain; this.seq = source.seq; this.again = source.again; }
     public const fn const ref string stream() { return this.inStream; }
     public const fn const ref string domain() { return this.inDomain; }
@@ -114,7 +116,58 @@ fn Result<Message, NatsError> askStreamOf(ref Client nc, Duration span, const re
 
 fn Result<PubAck, NatsError> readAck(Result<Message, NatsError> answer) {
     Message m = match (give answer) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
-    Result<Fields, NatsError> parsed = Fields.parse(bytes: m.data());
+    Optional<PubAck> plain = plainAck(b: m.data());
+    return match (give plain) { case Some(value: a): Result::Ok(value: give a); case None: anyAck(bytes: m.data()); };
+}
+// What a stream answers nearly always, read in one go, as a fast publisher spends much of its time here: an object of these four fields,
+// each once at most, without spaces, and with texts of plain ASCII and no escape. None for anything else, right or wrong.
+fn Optional<PubAck> plainAck(ConstView<uint8> b) {
+    string stream = "";
+    string domain = "";
+    int64 seq = -1i64;
+    bool again = false;
+    bool told = false;
+    isize at = 0;
+    if (!passes(b: b, at: at, word: "{")) { return Optional::None; }
+    while (true) {
+        if (stream.length() == 0 && passes(b: b, at: at, word: "\"stream\":\"")) { stream = plainText(b: b, at: at); if (stream.length() == 0) { return Optional::None; } }
+        else if (seq < 0i64 && passes(b: b, at: at, word: "\"seq\":")) {
+            isize from = at;
+            seq = 0i64;
+            // Up to 18 digits, which fit; a number that begins with 0 is none in JSON, or is 0, which no message has.
+            while (at < b.length() && at - from < 18 && b[at] >= 48ui8 && b[at] <= 57ui8) { seq = seq * 10i64 + cast<int64>(b[at] - 48ui8); at = at + 1; }
+            if (at == from || b[from] == 48ui8) { return Optional::None; }
+        }
+        else if (domain.length() == 0 && passes(b: b, at: at, word: "\"domain\":\"")) { domain = plainText(b: b, at: at); if (domain.length() == 0) { return Optional::None; } }
+        else if (!told && passes(b: b, at: at, word: "\"duplicate\":")) {
+            told = true;
+            again = passes(b: b, at: at, word: "true");
+            if (!again && !passes(b: b, at: at, word: "false")) { return Optional::None; }
+        }
+        else { return Optional::None; }
+        if (passes(b: b, at: at, word: ",")) { continue; }
+        if (!passes(b: b, at: at, word: "}") || at != b.length() || stream.length() == 0 || seq < 0i64) { return Optional::None; }
+        return Optional::Some(value: PubAck.of(stream: give stream, domain: give domain, seq: cast<uint64>(seq), again: again));
+    }
+}
+// Whether `word` is what comes at `at`, which then is after it.
+fn bool passes(ConstView<uint8> b, ref isize at, const ref string word) {
+    if (at + word.length() > b.length()) { return false; }
+    isize i = 0;
+    while (i < word.length()) { if (b[at + i] != word[i]) { return false; } i = i + 1; }
+    at = at + word.length();
+    return true;
+}
+// Up to the quotation mark, which `at` is then after; "" when there is none, or anything that is not to be taken as it stands.
+fn string plainText(ConstView<uint8> b, ref isize at) {
+    isize from = at;
+    while (at < b.length() && b[at] != 34ui8) { if (b[at] < 32ui8 || b[at] > 126ui8 || b[at] == 92ui8) { return ""; } at = at + 1; }
+    if (at == b.length()) { return ""; }
+    at = at + 1;
+    return decodeLossy(bytes: b.slice(from: from, count: at - 1 - from));
+}
+fn Result<PubAck, NatsError> anyAck(ConstView<uint8> bytes) {
+    Result<Fields, NatsError> parsed = Fields.parse(bytes: bytes);
     Fields f = match (give parsed) { case Ok(value: x): give x; case Err(error: e): { return Result::Err(error: give e); } };
     Optional<NatsError> wrong = apiFailure(answer: f);
     match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
