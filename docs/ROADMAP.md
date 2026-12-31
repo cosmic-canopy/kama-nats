@@ -45,21 +45,27 @@ On 2026-12-31 a first look was taken, on macOS arm64 (12 cores) with nats-server
 #### 1. How fast it is
 
 The official `nats` CLI 0.5.2 has a `bench`, made with nats.go 1.56.0, so no Go is needed. Beside it, a program of ours that does the same: 128
-bytes, one connection, and for a stream 500 under way and each acknowledged; kama 0.9.1331 (to be taken again on the new floor), `--release`. In turn, twice, in messages a second:
+bytes, one connection, and for a stream 500 under way and each acknowledged; kama 0.9.1392, `--release`. In turn, twice, and three times for the two
+lines about publishing to a stream, both to the same one, emptied before each. In messages a second:
 
-| | nats.go | @kama/nats | processor time, nats.go | @kama/nats |
+| | nats.go | @kama/nats | processor time and memory, nats.go | @kama/nats |
 |---|---|---|---|---|
-| publish | 7.5 and 9.0 million | 15.0 and 18.1 million | 0.48 s for 3 million | 0.12 s |
-| receive | 4.0 and 4.3 million | 4.4 and 4.4 million | 1.23 s for 3 million | 0.66 s |
-| request, one at a time | 18,300 and 18,400 | 19,200 and 19,100 | | |
-| publish to a stream, one at a time | 35,000 and 34,600 | 32,300 and 31,800 | | |
-| publish to a stream, 500 under way | 439,000 and 367,000 | 383,000 and 340,000 | 0.39 s for 300,000 | 0.51 s |
-| read from a stream, and acknowledge | 480,000 and 479,000 | 483,000 and 482,000 | 0.80 s for 300,000 | 0.59 s |
+| publish | 8.8 and 9.2 million | 17.5 and 17.2 million | 0.48 s for 3 million, 73 MB | 0.11 s, 25 MB |
+| receive | 4.3 and 4.5 million | 4.6 and 4.8 million | 1.21 s for 3 million, 34 MB | 0.66 s, 6 MB |
+| request, one at a time | 18,800 and 18,600 | 19,800 and 19,800 | 0.77 s for 30,000, 31 MB | 0.36 s, 4 MB |
+| publish to a stream, one at a time | 35,800, 35,400 and 35,500 | 33,900, 33,600 and 34,300 | 0.55 s for 30,000, 34 MB | 0.36 s, 4 MB |
+| publish to a stream, 500 under way | 439,000, 438,000 and 439,000 | 364,000, 366,000 and 366,000 | 0.81 s for 600,000, 35 MB | 1.04 s, 6 MB |
+| read from a stream, and acknowledge | 471,000 and 466,000 | 478,000 and 484,000 | 1.62 s for 600,000, 35 MB | 1.19 s, 5 MB |
 
 - **Not to be taken at its word:** `bench` takes the time of each publish, which costs it most in the first line. In the second, the publisher and
   the server may be the limit, and not the one who receives.
-- *Publishing to a stream is about a tenth slower*, and takes a third more processor time with 500 under way. That is where to look first: each
-  has a channel, a token, an entry in a map and a subject of its own for the answer.
+- **Publishing to a stream with 500 under way is 17% slower**, and takes a quarter more processor time: the one line where it does. That is where to
+  look first. Each publish has a channel, a token, an entry in a map and a subject of its own for the answer, and each answer is JSON that is
+  parsed. One at a time it is 5% slower, though it takes less processor time, so there it is something that waits.
+- **To be done, as the owner asked on 2026-12-31: both lines about publishing to a stream are to be as fast as nats.go, or it is said here why they
+  cannot be.** First a profile of each, then one change at a time, each measured in turn with nats.go as above. A plain request, which goes the same
+  way, is faster than nats.go's, so what a publish to a stream does beyond one is the first thing to compare. No check of what the server says is
+  given up for it, and nothing that keeps a message from being lost.
 - **Not measured:** large and very small messages, how long the slowest in a hundred takes under load, TLS, many isolates on one connection, keys,
   objects, Linux.
 
