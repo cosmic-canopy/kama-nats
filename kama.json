@@ -31,6 +31,7 @@
     "exclude": [
       ".github/",
       "tools/",
+      "bench/",
       "docs/",
       "AGENTS.md",
       "AGENTS.package.md",

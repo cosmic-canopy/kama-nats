@@ -1,0 +1,262 @@
+// How fast this client is: one measurement, whose result is one line. tools/bench.sh runs it, in turn with the official CLI's
+// `nats bench`, which each of these does as that does it.
+//
+//   BENCH_WHAT      core-pub, core-sub, request, js-one, js-batch, js-window, js-read, kv-put, kv-get, object-put, object-get
+//   BENCH_MSGS      how many messages in all
+//   BENCH_SIZE      the bytes of each
+//   BENCH_BATCH     js-batch: publish so many, wait for all of them, and only then go on, as `nats bench js pub async` does.
+//                   js-window: always so many under way, the next one as soon as the oldest is acknowledged
+//   BENCH_CLIENTS   so many isolates share the messages, all on one connection
+//   BENCH_CERTS     a directory with ca.crt, client.crt and client.key, for a server that wants them
+//
+// The subject is `bench.x`, in the stream `BENCH`, and `plain.x`, in none, for the first three; the bucket is `bench`, and so is the
+// object store: whoever runs this makes them.
+// The line has the messages a second, and in microseconds the middle time of one call and that which one in a hundred exceeds: of one
+// message, but of a whole batch in js-batch. Where no call is timed they are 0: a clock read for each would cost more than a publish.
+import { core::println, core::env::envOr, std::collections::Deque, std::collections::DynamicArray, std::collections::sortUnstable, std::concurrent::Channel, std::concurrent::Isolate,
+         std::concurrent::Receiver, std::concurrent::Sender, std::time::Duration, std::time::Instant, std::time::monotonicNow,
+         nats::Connection, nats::Client, nats::Config, nats::Headers, nats::Message, nats::NatsError, nats::Subscription, nats::TlsSettings,
+         nats::jetstream::JetStream, nats::jetstream::Consumer, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumerInfo, nats::jetstream::Delivery, nats::jetstream::Messages,
+         nats::jetstream::PendingAck, nats::jetstream::PubAck, nats::jetstream::PublishOptions, nats::kv::Bucket, nats::kv::Entry, nats::object::ObjectInfo, nats::object::ObjectStore };
+
+comptime int64 WAIT_SECS = 10i64;
+
+type value Plan implements Sendable {
+    public int64 messages = 0i64;
+    public int64 size = 0i64;
+    public int64 batch = 0i64;
+    public ctor of(int64 messages, int64 size, int64 batch) { this.messages = messages; this.size = size; this.batch = batch; }
+}
+
+fn uint8 main() {
+    string what = envOr(name: "BENCH_WHAT", dflt: "js-batch");
+    int64 messages = setting(name: "BENCH_MSGS", without: 100000i64);
+    int64 clients = setting(name: "BENCH_CLIENTS", without: 1i64);
+    Plan plan = Plan.of(messages: messages / clients, size: setting(name: "BENCH_SIZE", without: 128i64), batch: setting(name: "BENCH_BATCH", without: 500i64));
+    Connection conn = connect();
+    Channel<DynamicArray<int64>> done = Channel.bounded(capacity: cast<usize>(clients));
+    Receiver<DynamicArray<int64>> all = done.receiver();
+    DynamicArray<Isolate> workers = DynamicArray.empty();
+    DynamicArray<int64> times = DynamicArray.empty();
+    Instant from = monotonicNow();
+    int64 i = 0i64;
+    while (i < clients) {
+        Isolate worker = spawn work(nc: conn.client(), what: copy what, place: i, plan: plan, done: done.sender());
+        workers.add(item: give worker);
+        i = i + 1i64;
+    }
+    int64 span = 0i64;
+    i = 0i64;
+    while (i < clients) {
+        DynamicArray<int64> some = match (all.recv()) { case Some(value: t): give t; case None: { panic(msg: "an isolate ended early"); } };
+        // The first is how long the whole took, when it did not begin with this program, or 0.
+        span = some[0];
+        isize k = 1;
+        while (k < some.length()) { times.add(item: some[k]); k = k + 1; }
+        i = i + 1i64;
+    }
+    if (span == 0i64) { span = from.elapsed().asNanos(); }
+    workers.clear();
+    conn.close();
+    sortUnstable(items: times.viewMut());
+    int64 rate = plan.messages * clients * 1000000i64 / (span / 1000i64);
+    string middle = at(times: times, share: 50);
+    string slow = at(times: times, share: 99);
+    println(s: "${rate} ${middle} ${slow}");
+    return 0;
+}
+
+fn int64 setting(string name, int64 without) {
+    string text = envOr(name: give name, dflt: "");
+    if (text.length() == 0) { return without; }
+    int64 n = 0i64;
+    foreach (uint8 c in text) {
+        if (c < 48ui8 || c > 57ui8) { panic(msg: "not a number: ".concat(other: text)); }
+        n = n * 10i64 + cast<int64>(c - 48ui8);
+    }
+    if (n == 0i64) { panic(msg: "0 is nothing to measure"); }
+    return n;
+}
+
+// In microseconds, with one decimal.
+fn string at(const ref DynamicArray<int64> times, isize share) {
+    if (times.length() == 0) { return "0"; }
+    int64 tenths = times[(times.length() - 1) * share / 100] / 100i64;
+    int64 whole = tenths / 10i64;
+    int64 rest = tenths % 10i64;
+    return "${whole}.${rest}";
+}
+
+fn Connection connect() {
+    Config config = must(r: Config.parse(url: envOr(name: "NATS_URL", dflt: "nats://127.0.0.1:4222")));
+    string certs = envOr(name: "BENCH_CERTS", dflt: "");
+    if (certs.length() > 0) {
+        TlsSettings tls = TlsSettings.required();
+        tls.setTrustFile(path: "${certs}/ca.crt");
+        tls.setIdentityFiles(certificate: "${certs}/client.crt", key: "${certs}/client.key", password: "");
+        config.setTls(settings: give tls);
+    }
+    return must(r: Connection.connect(config: config));
+}
+
+fn T must<T>(Result<T, NatsError> r) { return match (give r) { case Ok(value: x): give x; case Err(error: e): { panic(msg: e.message()); } }; }
+
+fn void work(Client nc, string what, int64 place, Plan plan, Sender<DynamicArray<int64>> done) {
+    DynamicArray<int64> times = DynamicArray.empty();
+    times.add(item: 0i64);
+    DynamicArray<uint8> data = DynamicArray.empty();
+    while (cast<int64>(data.length()) < plan.size) { data.add(item: 120ui8); }
+    if (what == "core-pub") { publish(nc: nc, plan: plan, data: data); }
+    else if (what == "core-sub") { times[0] = receive(nc: nc, plan: plan); }
+    else if (what == "request") { request(nc: nc, plan: plan, data: data, times: times); }
+    else if (what == "js-one") { one(nc: nc, plan: plan, data: data, times: times); }
+    else if (what == "js-batch") { batches(nc: nc, plan: plan, data: data, times: times); }
+    else if (what == "js-window") { window(nc: nc, plan: plan, data: data, times: times); }
+    else if (what == "js-read") { consume(nc: nc, plan: plan); }
+    else if (what == "kv-put" || what == "kv-get") { keys(nc: nc, put: what == "kv-put", place: place, plan: plan, data: data, times: times); }
+    else if (what == "object-put" || what == "object-get") { objects(nc: nc, put: what == "object-put", place: place, plan: plan, data: data, times: times); }
+    else { panic(msg: "there is no measurement ".concat(other: what)); }
+    _ = done.send(item: give times);
+}
+
+// ---- Core ----
+
+fn void publish(ref Client nc, Plan plan, const ref DynamicArray<uint8> data) {
+    int64 i = 0i64;
+    while (i < plan.messages) { _ = must(r: nc.publish(subject: "plain.x", data: data.view())); i = i + 1i64; }
+    _ = must(r: nc.flush(timeout: Duration.fromSecs(s: WAIT_SECS)));
+}
+
+// From the first message to the last.
+fn int64 receive(ref Client nc, Plan plan) {
+    Subscription sub = must(r: nc.subscribe(subject: "plain.x"));
+    _ = sub.setLimits(messages: plan.messages + 1i64, bytes: plan.messages * (plan.size + 256i64) + 65536i64);
+    Instant from = monotonicNow();
+    int64 i = 0i64;
+    while (i < plan.messages) {
+        Optional<Message> got = must(r: sub.next(timeout: Optional::Some(value: Duration.fromSecs(s: WAIT_SECS))));
+        bool some = match (got) { case Some(value: m): true; case None: false; };
+        if (!some) { panic(msg: "only ${i} messages came"); }
+        if (i == 0i64) { from = monotonicNow(); }
+        i = i + 1i64;
+    }
+    return from.elapsed().asNanos();
+}
+
+fn void request(ref Client nc, Plan plan, const ref DynamicArray<uint8> data, ref DynamicArray<int64> times) {
+    int64 i = 0i64;
+    while (i < plan.messages) {
+        Instant from = monotonicNow();
+        Message answer = must(r: nc.request(subject: "plain.x", data: data.view(), timeout: Duration.fromSecs(s: WAIT_SECS)));
+        times.add(item: from.elapsed().asNanos());
+        i = i + 1i64;
+    }
+}
+
+// ---- Streams ----
+
+fn void one(ref Client nc, Plan plan, const ref DynamicArray<uint8> data, ref DynamicArray<int64> times) {
+    JetStream js = JetStream.of(client: copy nc);
+    int64 i = 0i64;
+    while (i < plan.messages) {
+        Instant from = monotonicNow();
+        PubAck ack = must(r: js.publish(subject: "bench.x", data: data.view()));
+        times.add(item: from.elapsed().asNanos());
+        i = i + 1i64;
+    }
+}
+
+fn void batches(ref Client nc, Plan plan, const ref DynamicArray<uint8> data, ref DynamicArray<int64> times) {
+    JetStream js = JetStream.of(client: copy nc);
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    DynamicArray<PendingAck> waiting = DynamicArray.empty();
+    int64 left = plan.messages;
+    while (left > 0i64) {
+        int64 n = plan.batch;
+        if (n > left) { n = left; }
+        left = left - n;
+        Instant from = monotonicNow();
+        while (n > 0i64) { waiting.add(item: must(r: js.startPublish(subject: "bench.x", headers: none, options: plain, data: data.view()))); n = n - 1i64; }
+        foreach (ref PendingAck p in waiting) { PubAck ack = must(r: p.wait(timeout: Duration.fromSecs(s: WAIT_SECS))); }
+        times.add(item: from.elapsed().asNanos());
+        waiting.clear();
+    }
+}
+
+fn void window(ref Client nc, Plan plan, const ref DynamicArray<uint8> data, ref DynamicArray<int64> times) {
+    JetStream js = JetStream.of(client: copy nc);
+    Headers none = Headers.empty();
+    PublishOptions plain = PublishOptions.make();
+    Deque<PendingAck> waiting = Deque.empty();
+    Deque<Instant> since = Deque.empty();
+    int64 sent = 0i64;
+    while (sent < plan.messages || waiting.length() > 0) {
+        if (sent < plan.messages && cast<int64>(waiting.length()) < plan.batch) {
+            since.pushBack(item: monotonicNow());
+            waiting.pushBack(item: must(r: js.startPublish(subject: "bench.x", headers: none, options: plain, data: data.view())));
+            sent = sent + 1i64;
+            continue;
+        }
+        Optional<PendingAck> first = waiting.popFront();
+        match (give first) {
+            case Some(value: p): { PendingAck oldest = give p; PubAck ack = must(r: oldest.wait(timeout: Duration.fromSecs(s: WAIT_SECS))); }
+            case None: { }
+        };
+        Optional<Instant> from = since.popFront();
+        match (from) { case Some(value: t): { times.add(item: t.elapsed().asNanos()); } case None: { } };
+    }
+}
+
+fn void consume(ref Client nc, Plan plan) {
+    JetStream js = JetStream.of(client: copy nc);
+    ConsumerConfig config = ConsumerConfig.durable(name: "bench");
+    ConsumerInfo made = must(r: js.createOrUpdateConsumer(stream: "BENCH", config: config));
+    Consumer consumer = js.consumer(stream: "BENCH", name: "bench");
+    Messages all = must(r: consumer.messages());
+    int64 i = 0i64;
+    while (i < plan.messages) {
+        Optional<Delivery> got = must(r: all.next(timeout: Optional::Some(value: Duration.fromSecs(s: WAIT_SECS))));
+        Delivery d = match (give got) { case Some(value: x): give x; case None: { panic(msg: "only ${i} messages came"); } };
+        _ = must(r: d.ack());
+        i = i + 1i64;
+    }
+}
+
+// ---- Keys and objects ----
+
+fn void keys(ref Client nc, bool put, int64 place, Plan plan, const ref DynamicArray<uint8> data, ref DynamicArray<int64> times) {
+    Bucket bucket = must(r: Bucket.open(js: JetStream.of(client: copy nc), bucket: "bench"));
+    int64 i = 0i64;
+    while (i < plan.messages) {
+        int64 n = place * plan.messages + i;
+        string key = "${n}";
+        Instant from = monotonicNow();
+        if (put) { uint64 revision = must(r: bucket.put(key: key, value: data.view())); }
+        else {
+            Optional<Entry> entry = must(r: bucket.get(key: key));
+            bool there = match (entry) { case Some(value: e): true; case None: false; };
+            if (!there) { panic(msg: "there is no key ".concat(other: key)); }
+        }
+        times.add(item: from.elapsed().asNanos());
+        i = i + 1i64;
+    }
+}
+
+fn void objects(ref Client nc, bool put, int64 place, Plan plan, const ref DynamicArray<uint8> data, ref DynamicArray<int64> times) {
+    ObjectStore store = must(r: ObjectStore.open(js: JetStream.of(client: copy nc), bucket: "bench"));
+    int64 i = 0i64;
+    while (i < plan.messages) {
+        int64 n = place * plan.messages + i;
+        string name = "${n}";
+        Instant from = monotonicNow();
+        if (put) { ObjectInfo info = must(r: store.putBytes(name: name, data: data.view())); }
+        else {
+            Optional<DynamicArray<uint8>> back = must(r: store.getBytes(name: name));
+            bool there = match (back) { case Some(value: b): cast<int64>(b.length()) == plan.size; case None: false; };
+            if (!there) { panic(msg: "there is no such object: ".concat(other: name)); }
+        }
+        times.add(item: from.elapsed().asNanos());
+        i = i + 1i64;
+    }
+}
