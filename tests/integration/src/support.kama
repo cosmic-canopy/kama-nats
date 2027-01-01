@@ -5,6 +5,10 @@ import { core::println, core::env::env, std::collections::DynamicArray, std::fs:
          nats::TlsSettings };
 export { check, same, setting, certDir, ms, secs, Server, freePort, freePorts, urlAt, configFor, connectWith, connectTo, subscribeTo, said, heard, failureOf, awaitEvent, nextEvent, eventually, versionAtLeast };
 
+extern "sys/wait.h";
+extern fn int32 waitpid(int32 pid, UnsafePtr<int32> status, int32 options);
+comptime int32 WUNTRACED_FLAG = 2;  // WUNTRACED, the same on Linux and macOS
+
 // What every live test uses: servers this program starts, stops and restarts itself, and short ways to say what a call
 // answered.
 
@@ -207,7 +211,14 @@ type resource Server {
     // Have it read its configuration again; leave in lame duck mode; stop dead, and go on.
     public unsafe fn void reload() { this.signal(number: 1); }
     public unsafe fn void lameDuck() { this.signal(number: sigUsr2()); }
-    public unsafe fn void freeze() { this.signal(number: sigStop()); }
+    // It stands still when this returns. The signal alone is no more than a request: on a busy Linux a server went on for
+    // milliseconds, and answered a whole connect meanwhile.
+    public unsafe fn void freeze() {
+        if (this.running.length() == 0) { return; }
+        this.signal(number: sigStop());
+        int32 pid = this.pid();
+        if (waitpid(pid: pid, status: null, options: WUNTRACED_FLAG) != pid) { panic(msg: "the server does not stop"); }
+    }
     public unsafe fn void thaw() { this.signal(number: sigCont()); }
     // Begin a new log at the next `launch`, which reads all of it: for one that is started often. It must not run.
     public unsafe fn void setLogAside(int64 number) { _ = rename(from: this.dir.concat(other: "/log"), to: this.dir.concat(other: "/log.${number}")); }
