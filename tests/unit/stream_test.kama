@@ -1,6 +1,6 @@
-import { std::collections::DynamicArray, std::time::Duration, nats::NatsError, nats::Message, nats::Headers, nats::StatusLine,
+import { std::collections::DynamicArray, std::concurrent::Locked, std::time::Duration, nats::NatsError, nats::Client, nats::Message, nats::Headers, nats::StatusLine, nats::ServerInfo, nats::checkSubject, nats::jetstream::Delivery,
          nats::jetstream::StreamConfig, nats::jetstream::ConsumerConfig, nats::jetstream::ConsumeOptions, nats::jetstream::PriorityPolicy, nats::jetstream::Deliver, nats::jetstream::Retention, nats::jetstream::Purge, nats::jetstream::PublishOptions, nats::jetstream::PubAck, nats::jetstream::plainAck, nats::jetstream::anyAck, nats::jetstream::readAck,
-         nats::wire::Fields, nats::wire::Word, nats::wire::wordOf, nats::wire::unspent, nats::wire::checkName, check, same, why, words };
+         nats::wire::Fields, nats::wire::Word, nats::wire::wordOf, nats::wire::unspent, nats::wire::checkName, nats::wire::Core, check, same, why, words, textOf, fakeClient };
 export { streamTests };
 
 fn Message statusOf(int32 code, string said, string reply) {
@@ -81,8 +81,72 @@ fn int32 acknowledgements() {
     return failed;
 }
 
+
+// A message from a stream, by its acknowledgement subject.
+fn Result<Delivery, NatsError> delivered(ref Client client, string reply) {
+    return Delivery.read(message: Message.make(subject: "s", reply: give reply, headers: Headers.empty(), status: StatusLine.none(), data: DynamicArray.empty(), wireSize: 0), client: copy client);
+}
+fn string placeIs(ref Client client, string reply) {
+    Result<Delivery, NatsError> read = delivered(client: client, reply: give reply);
+    return match (give read) {
+        case Ok(value: d): {
+            string stream = d.stream(); string consumer = d.consumer();
+            int64 times = d.deliveries(); uint64 seq = d.sequence(); uint64 mine = d.consumerSequence(); int64 at = d.time().asUnixNanos(); int64 more = d.pending();
+            := "${stream} ${consumer} ${times} ${seq} ${mine} ${at} ${more}";
+        }
+        case Err(error: e): "! ".concat(other: e.message());
+    };
+}
+// What an acknowledgement puts on the wire, or why it is not sent.
+fn string settled(ref Client client, ref Locked<Core> core, const ref string reply) {
+    Result<Delivery, NatsError> read = delivered(client: client, reply: copy reply);
+    Delivery d = match (give read) { case Ok(value: x): give x; case Err(error: e): { return "not read: ".concat(other: e.message()); } };
+    Result<Unit, NatsError> sent = d.ack();
+    DynamicArray<uint8> out = DynamicArray.empty();
+    borrow core.lock().value() as c { c.takeOut(into: out); _ = c.wrote(); }
+    string wire = textOf(bytes: out.view());
+    return match (give sent) { case Ok(value: u): copy wire; case Err(error: e): { if (wire != "") { return "refused, and written all the same"; } := e.message(); } };
+}
+unsafe fn int32 deliveries() {
+    Locked<Core> core = Locked.make(value: Core.make(limit: 1000000i64, inbox: "_INBOX"));
+    borrow core.lock().value() as c { c.openFirst(info: ServerInfo.none(), place: "one:1"); }
+    Client client = fakeClient(core: copy core);
+    string none = "! the server broke the protocol: a stream's message has no acknowledgement subject";
+    int32 failed = 0;
+    // As nats-server writes them (server/consumer.go, ackReplyTo), before and since there are domains in it.
+    failed = failed + same(got: placeIs(client: client, reply: "$JS.ACK.ORDERS.work.1.22.333.1700000000123456789.4444"), want: "ORDERS work 1 22 333 1700000000123456789 4444", what: "an acknowledgement subject");
+    failed = failed + same(got: placeIs(client: client, reply: "$JS.ACK.hub.ACC.ORDERS.work.1.22.333.1700000000123456789.4444"), want: "ORDERS work 1 22 333 1700000000123456789 4444", what: "one with a domain");
+    failed = failed + same(got: placeIs(client: client, reply: "$JS.ACK._.ACC.ORDERS.work.1.22.333.1700000000123456789.4444.Xy12"), want: "ORDERS work 1 22 333 1700000000123456789 4444", what: "one with a domain and a token");
+    failed = failed + same(got: placeIs(client: client, reply: "$JS.ACK.S.c.x.2x.9999999999999999999.12345678901234567890.0"), want: "S c 0 2 9999999999999999999 1234567890123456789 0", what: "numbers that are none, or too long");
+    foreach (string s in words(text: ";$JS.ACK.;$JS.ACK.S.c.1.2.3.4;$JS.ACK.S.c.1.2.3.4.5.6;$JS.API.S.c.1.2.3.4.5;_INBOX.a.b.c.d.e.f.g.h;JS.ACK.S.c.1.2.3.4.5;$JS.ACK", separator: ";")) {
+        failed = failed + same(got: placeIs(client: client, reply: copy s), want: copy none, what: "no acknowledgement subject: ${s}");
+    }
+    // It is sent without another look only where `checkSubject` has nothing against it: each token in turn is one that may be wrong.
+    DynamicArray<string> odd = words(text: ";*;>;**;*a;a>;a b;\t;a\rb;\n;\u{7F};\u{1};é;x;-", separator: ";");
+    foreach (string whole in words(text: "$JS.ACK.S.c.1.2.3.4.5;$JS.ACK._.A.S.c.1.2.3.4.5;$JS.ACK._.A.S.c.1.2.3.4.5.t", separator: ";")) {
+        DynamicArray<string> tokens = words(text: whole, separator: ".");
+        isize i = 2;
+        while (i < tokens.length()) {
+            foreach (const ref string o in odd) {
+                string reply = "";
+                isize k = 0;
+                while (k < tokens.length()) {
+                    if (k > 0) { reply = reply.concat(other: "."); }
+                    if (k == i) { reply = reply.concat(other: o); } else { reply = reply.concat(other: tokens[k]); }
+                    k = k + 1;
+                }
+                string want = why(e: checkSubject(s: reply));
+                if (want == "ok") { want = "PUB ".concat(other: reply).concat(other: " 4\r\n+ACK\r\n"); }
+                failed = failed + same(got: settled(client: client, core: core, reply: reply), want: give want, what: "acknowledged at ${reply}");
+            }
+            i = i + 1;
+        }
+    }
+    return failed;
+}
+
 fn int32 streamTests() {
-    int32 failed = acknowledgements();
+    int32 failed = acknowledgements() + deliveries();
     // The words are nats-server's (consumer.go).
     failed = failed + same(got: wordIs(code: 0, said: "", reply: ""), want: "message", what: "no status");
     failed = failed + same(got: wordIs(code: 404, said: "stored with a status", reply: "$JS.ACK.S.c.1.1.1.1.0"), want: "message", what: "a stored message that has a status of its own");

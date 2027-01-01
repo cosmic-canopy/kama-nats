@@ -61,10 +61,20 @@ type resource Client implements Sendable, Copyable<This>(bare: give) {
         return this.publishWith(subject: subject, headers: headers, reply: Optional::None, data: data);
     }
 
+    // To a subject that has been checked.
+    fn Result<Unit, NatsError> publishSound(const ref string subject, ConstView<uint8> data) {
+        DynamicArray<uint8> none = DynamicArray.empty();
+        return this.put(subject: subject, reply: "", headers: none.view(), data: data, most: this.sendLimit);
+    }
+    friend nats::jetstream::Delivery::say[publishSound];
+
     // The checks, and the wait for room.
-    unsafe fn Result<Unit, NatsError> send(const ref string subject, const ref string reply, ConstView<uint8> headers, ConstView<uint8> data, Duration most) {
+    fn Result<Unit, NatsError> send(const ref string subject, const ref string reply, ConstView<uint8> headers, ConstView<uint8> data, Duration most) {
         Optional<NatsError> wrong = checkSubject(s: subject);
         match (give wrong) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+        return this.put(subject: subject, reply: reply, headers: headers, data: data, most: most);
+    }
+    unsafe fn Result<Unit, NatsError> put(const ref string subject, const ref string reply, ConstView<uint8> headers, ConstView<uint8> data, Duration most) {
         Deadline until = Deadline.none();
         while (true) {
             Result<Put, NatsError> put = Result::Ok(value: Put::Quiet);

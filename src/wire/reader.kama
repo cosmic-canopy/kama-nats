@@ -1,7 +1,10 @@
 import { std::collections::ConstView, std::collections::View, std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::memory::swap,
-         std::encoding::utf8::decodeLossy, std::serialization::text::json::deserializeJsonBuffer,
+         std::encoding::utf8::decodeLossy, std::encoding::utf8::adoptUnchecked, std::serialization::text::json::deserializeJsonBuffer,
          nats::NatsError, nats::ServerError, nats::Message, nats::Headers, nats::StatusLine, nats::readHeaders, nats::ServerInfo };
 export { Reader, Frame };
+
+extern "string.h";
+extern fn UnsafePtr memchr(UnsafeConstPtr bytes, int32 c, usize n);
 
 // nats::wire — what a server sends, read as it arrives. Internal.
 //
@@ -97,7 +100,7 @@ type resource Reader implements Sendable {
         if (this.waiting) { return this.body(); }
         isize i = this.scanned;
         if (i < this.start) { i = this.start; }
-        while (i < this.end && this.buf[i] != 10ui8) { i = i + 1; }
+        i = this.lineEnd(from: i);
         this.scanned = i;
         if (i == this.end) {
             if (this.end - this.start > LINE_BYTES) { return this.fail(why: "a line is longer than 1 MiB"); }
@@ -109,6 +112,15 @@ type resource Reader implements Sendable {
         this.start = i + 1;
         this.scanned = this.start;
         return this.line(from: lineFrom, to: lineTo);
+    }
+
+    // Where the next line feed is, from here on; `end` when none has come.
+    unsafe fn isize lineEnd(isize from) {
+        if (from >= this.end) { return this.end; }
+        UnsafeConstPtr<uint8> all = this.buf.dataPtr();
+        UnsafePtr found = memchr(bytes: addr(of: all[from]), c: 10, n: cast<usize>(this.end - from));
+        if (found == null) { return this.end; }
+        return cast<isize>(cast<usize>(found) - cast<usize>(all));
     }
 
     unsafe fn Frame line(isize from, isize to) {
@@ -160,10 +172,18 @@ type resource Reader implements Sendable {
     unsafe fn Frame message(isize from, isize to, bool headers) {
         this.fields = 0;
         isize at = from;
+        // `to` is within the buffer, so its length is not looked at for each byte.
+        UnsafeConstPtr<uint8> all = this.buf.dataPtr();
+        uint8 seen = 0ui8;
         while (at < to) {
             if (this.fields == 6) { return this.fail(why: "a message's line has too many fields"); }
             this.from[this.fields] = at;
-            while (at < to && !this.gap(at: at)) { at = at + 1; }
+            while (at < to) {
+                uint8 c = all[at];
+                if (c == 32ui8 || c == 9ui8) { break; }
+                seen = seen | c;
+                at = at + 1;
+            }
             this.to[this.fields] = at;
             this.fields = this.fields + 1;
             while (at < to && this.gap(at: at)) { at = at + 1; }
@@ -183,11 +203,23 @@ type resource Reader implements Sendable {
         this.sid = id;
         this.totalBytes = cast<isize>(total);
         this.headerBytes = cast<isize>(head);
-        this.subject = decodeLossy(bytes: this.buf.slice(from: this.from[0], count: this.to[0] - this.from[0]));
+        bool plain = seen < 128ui8;
+        this.subject = this.text(field: 0, plain: plain);
         this.reply = "";
-        if (this.fields == least + 1) { this.reply = decodeLossy(bytes: this.buf.slice(from: this.from[2], count: this.to[2] - this.from[2])); }
+        if (this.fields == least + 1) { this.reply = this.text(field: 2, plain: plain); }
         this.waiting = true;
         return this.body();
+    }
+
+    // A field as text; `plain` when it is known to be ASCII, and so to be UTF-8.
+    unsafe fn string text(isize field, bool plain) {
+        isize at = this.from[field];
+        isize count = this.to[field] - at;
+        if (!plain) { return decodeLossy(bytes: this.buf.slice(from: at, count: count)); }
+        // One more byte than it has, for the NUL that a string keeps.
+        DynamicArray<uint8> own = DynamicArray.withCapacity(capacity: count + 1);
+        own.addAll(items: this.buf.slice(from: at, count: count));
+        return adoptUnchecked(bytes: give own);
     }
 
     // A field as a number; -1 when it is not one, or is past what any size or id can be.

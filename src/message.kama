@@ -54,4 +54,7 @@ type resource Message implements Sendable, Copyable<This>(bare: give) {
     // The headers and the payload alone, as the server counts them.
     const fn isize wireSize() { return this.wire; }
     friend nats::wire::Core::deliver[wireSize];
+    // `reply` without a copy; "" when there is none.
+    const fn const ref string replySubject() { return this.replyText; }
+    friend nats::jetstream::Delivery[replySubject];
 }

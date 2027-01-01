@@ -17,6 +17,7 @@ comptime int64 QUIET_MS = 1000i64;
 comptime int64 SOONEST_MS = 1000i64;
 
 fn Duration shorter(Duration a, Duration b) { if (a.asNanos() < b.asNanos()) { return a; } return b; }
+fn Deadline within(const ref Optional<Duration> timeout) { return match (timeout) { case Some(value: d): Deadline.after(span: d); case None: Deadline.none(); }; }
 fn Duration twiceOf(Duration d) { return Duration.fromNanos(n: d.asNanos() * 2i64); }
 
 // Some messages, asked for at once and handed out as they come (`Consumer.fetch`). `next` has None once there are no
@@ -34,6 +35,8 @@ type resource Batch implements Sendable {
     Deadline silence;
     Duration beat;
     bool noWait;
+    // Whether something came since `silence` was set. The clock is read only once there is something to wait for.
+    bool heard = false;
     int32 absences = 0;
     int32 silences = 0;
     bool any = false;
@@ -52,9 +55,13 @@ type resource Batch implements Sendable {
         while (true) {
             // The server says nothing of a request that ended with its last message, or its last byte.
             if (this.left <= 0i64 || (this.sized && this.room <= 0i64)) { return this.finish(); }
-            Duration wait = this.until.remaining() + Duration.fromMillis(ms: GRACE_MS);
-            if (this.silence.isBounded()) { wait = shorter(a: wait, b: this.silence.remaining()); }
-            if (this.noWait) { wait = shorter(a: wait, b: Duration.fromMillis(ms: QUIET_MS)); }
+            Duration wait = Duration.zero();
+            if (!this.pull.hasOne()) {
+                if (this.heard) { this.listen(); }
+                wait = this.until.remaining() + Duration.fromMillis(ms: GRACE_MS);
+                if (this.silence.isBounded()) { wait = shorter(a: wait, b: this.silence.remaining()); }
+                if (this.noWait) { wait = shorter(a: wait, b: Duration.fromMillis(ms: QUIET_MS)); }
+            }
             Result<Optional<Message>, NatsError> got = this.pull.take(timeout: wait);
             Optional<Message> came = match (give got) { case Ok(value: x): give x; case Err(error: e): { return this.fail(why: give e); } };
             bool nothing = match (came) { case Some(value: x): false; case None: true; };
@@ -93,7 +100,7 @@ type resource Batch implements Sendable {
                 continue;
             }
             Message m = match (give came) { case Some(value: x): give x; case None: { continue; } };
-            this.listen();
+            this.heard = true;
             this.silences = 0;
             this.settled = false;
             Optional<Word> word = wordOf(m: m);
@@ -163,7 +170,7 @@ type resource Batch implements Sendable {
         }
         return this.ask();
     }
-    fn void listen() { if (this.beat.asNanos() > 0i64) { this.silence = Deadline.after(span: twiceOf(d: this.beat)); } }
+    fn void listen() { this.heard = false; if (this.beat.asNanos() > 0i64) { this.silence = Deadline.after(span: twiceOf(d: this.beat)); } }
 
     fn Result<Optional<Delivery>, NatsError> finish() { this.over = true; this.pull.stop(); return Result::Ok(value: Optional::None); }
     fn Result<Optional<Delivery>, NatsError> fail(NatsError why) { this.over = true; this.pull.stop(); return Result::Err(error: give why); }
@@ -273,6 +280,8 @@ type resource Messages implements Sendable {
     int64 dueBytes = 0i64;
     bool whole = false;
     Deadline silence;
+    // Whether something came since `silence` was set. The clock is read only once there is something to wait for.
+    bool heard = false;
     Deadline pause;
     int32 absences = 0;
     bool stopped = false;
@@ -313,8 +322,12 @@ type resource Messages implements Sendable {
     // refuses what is asked.
     public fn Result<Optional<Delivery>, NatsError> next(Optional<Duration> timeout) {
         if (this.over) { return Result::Err(error: NatsError::Ended); }
-        Deadline until = match (timeout) { case Some(value: d): Deadline.after(span: d); case None: Deadline.none(); };
+        Deadline until = Deadline.none();
+        bool timed = false;
         while (true) {
+            // One that is at hand is had without a look at the clock.
+            bool ready = this.pull.hasOne();
+            if (!timed && (!ready || this.strayed)) { timed = true; until = within(timeout: timeout); }
             // What the consumer gave to a connection that was lost, it will not give again.
             if (this.orphaned() && this.pull.isUp() && this.pull.held() == 0i64) { return Result::Err(error: NatsError::Disconnected); }
             Result<Unit, NatsError> asked = this.top();
@@ -325,9 +338,13 @@ type resource Messages implements Sendable {
                 if (until.isBounded()) { limit = shorter(a: limit, b: until.remaining()); }
                 match (this.pull.pinLife(limit: limit)) { case Some(value: d): { this.pace(pin: d); } case None: { } };
             }
-            Duration wait = this.silence.remaining();
-            if (this.pause.isBounded()) { wait = this.pause.remaining(); }
-            if (until.isBounded()) { wait = shorter(a: wait, b: until.remaining()); }
+            Duration wait = Duration.zero();
+            if (!ready) {
+                if (this.heard) { this.listen(); }
+                wait = this.silence.remaining();
+                if (this.pause.isBounded()) { wait = this.pause.remaining(); }
+                if (until.isBounded()) { wait = shorter(a: wait, b: until.remaining()); }
+            }
             Result<Optional<Message>, NatsError> got = this.pull.take(timeout: wait);
             Optional<Message> came = match (give got) { case Ok(value: x): give x; case Err(error: e): { return this.fail(why: give e); } };
             bool nothing = match (came) { case Some(value: x): false; case None: true; };
@@ -347,7 +364,7 @@ type resource Messages implements Sendable {
                 continue;
             }
             Message m = match (give came) { case Some(value: x): give x; case None: { continue; } };
-            this.listen();
+            this.heard = true;
             bool recent = this.older <= 0i64;
             if (!recent) { this.older = this.older - 1i64; }
             Optional<Word> word = wordOf(m: m);
@@ -363,6 +380,7 @@ type resource Messages implements Sendable {
                 this.seen = d.consumerSequence();
                 return Result::Ok(value: Optional::Some(value: give d));
             }
+            if (!timed) { timed = true; until = within(timeout: timeout); }
             Word w = match (give word) { case Some(value: x): give x; case None: Word::Beat; };
             match (give w) {
                 case Beat: {
@@ -441,7 +459,7 @@ type resource Messages implements Sendable {
         return Result::Ok(value: Unit::Unit);
     }
     fn bool orphaned() { return this.brittle && this.pull.wasAsked() && this.pull.lost(); }
-    fn void listen() { this.silence = Deadline.after(span: twiceOf(d: this.beat)); }
+    fn void listen() { this.silence = Deadline.after(span: twiceOf(d: this.beat)); this.heard = false; }
     // Whether no request has gone out for this long.
     fn bool quietFor(Duration span) { return this.askedAt.elapsed().asNanos() >= span.asNanos(); }
     // Ask often enough for a pin that lasts this long.

@@ -4,7 +4,7 @@ Where this is, 2026-12-31: 0.3.0 is finished: core NATS, JetStream, key-value bu
 answers, stored messages and keys read many at a time, and messages and changes to keys that are kept together or not at all. New since 0.2.0:
 readers of one consumer that take turns (priority groups), buckets that mirror others or take from them, and a `close` that loses nothing. Done
 since, and in no version yet: another connection when a client asks for it, to the same servers or to others; consumers that begin again;
-messages that a stream sends later; publishing to a stream that takes less time; and connections over WebSocket. On kama v0.9.1392 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
+messages that a stream sends later; publishing to a stream that takes less time, and reading from one that takes less work; and connections over WebSocket. On kama v0.9.1392 (the floor and CI's pin). What each does is in [README.md](../README.md); this file has
 what comes next, and why things are as they are.
 
 What the registry has: <https://registry.kama-lang.org/@kama/nats/index.json>. Each version is made from its tag, `v0.1.0` and so on.
@@ -33,7 +33,7 @@ and searching them, not by running them. All they have in common is here, WebSoc
 | 1 | Windows | nothing here is known to stand in the way, and nothing has been tried |
 
 **Before the next release, another long night**: `tools/soak.sh --hours 8`. The one there was ran the code from before publishing to a stream was
-made faster, which changed how each request is made; that code has had half an hour of it. Best once kama's work on `const` is in (below), as that
+made faster, which changed how each request is made; that code has had half an hour of it, and what reads a stream has changed since. Best once kama's work on `const` is in (below), as that
 changes the sources again.
 
 **Known to be wrong, and small:** an object store whose stream mirrors another's without renaming opens and seems empty, as mirrored buckets
@@ -48,8 +48,9 @@ It is also to replace the second, read-only types, `ConstView` and `UnsafeConstP
 2. In a quiet hour, `tools/bench.sh --rust --also <the build from before>`. The hour is quiet when nats.go comes out as in [the table](#how-fast-it-is).
 3. New tables here, and the README's sentence on speed after them.
 
-**One request at a time** is where async-nats is ahead ([the Rust client](#the-rust-client)). To follow it, whoever waits for an answer would have to do
-the driver's work meanwhile. That goes against the first decision below, so it is the owner's to decide.
+**One request at a time** is where async-nats is ahead ([the Rust client](#the-rust-client)), and it reads from a stream for half of the kernel's time
+([where it goes](#where-the-time-goes-when-a-stream-is-read)). To follow it in either, whoever waits for an answer or a message would have to do the driver's
+work meanwhile. That goes against the first decision below, so it is the owner's to decide.
 
 Not planned: push consumers. nats.go still has them, but a pull consumer does what they do and is never sent more than it asked
 for. One that exists is listed and reported (`ConsumerInfo.isPush`); it cannot be read. Nor fast ingest, the other half of ADR-50
@@ -114,10 +115,31 @@ on, only what was the same each time, all in turn:
   goes to another thread and back. That is the time which a driver that never sleeps saves too.
 - *A plain publish: this package is ahead*, with 14 to 17 million a second, and 8 to 12.
 - *Publishing to a stream 500 at a time, and receiving: no difference* that three rounds could show.
-- *Reading from a stream: about the same rate, for little more than half the processor time* (0.34 to 0.45 s, and 0.60 to 0.79 here). This is worth a look.
+- *Reading from a stream: about the same rate, for little more than half the processor time* (0.34 to 0.45 s, and 0.60 to 0.79 here). It was looked
+  into the day after ([Where the time goes](#where-the-time-goes-when-a-stream-is-read)).
 - Both take 5 to 13 MB of memory, but for a plain publish, where this package's buffer grows to 25.
 
 On one thread (`async-nats1`) it is as fast as with a thread for each core, but for the plain publish.
+
+### Where the time goes when a stream is read
+
+Looked into on 2027-01-01, by samples of both programs while they read 2 million messages of 128 bytes and acknowledged each. In nanoseconds of
+processor time a message, for comparison among themselves only, as the machine had other work:
+
+| | async-nats | @kama/nats before | now |
+|---|---|---|---|
+| its own code | 630 | 930 | 700 |
+| the kernel | 670 | 1,300 | 1,300 |
+
+- **Its own code did things twice.** The acknowledgement subject was copied twice, walked six times for its numbers and once more when it was published to;
+  the subjects were checked to be UTF-8 though they are ASCII; the line feed was looked for byte by byte; and the clock was read twice for every
+  message, also for one that was there already. Each is done once now, or only when it is needed. A whole run takes a tenth less processor time,
+  at the same rate; publishing and requests are as they were.
+- **What is left is the kernel's, and it is the two threads.** Reading and writing the socket costs what it costs async-nats. The rest is the driver waking
+  the reader and the reader the driver, 444,000 switches in all, and 213,000 there.
+- *Tried, and no better*: acknowledgements that wait for the reader to run out of messages before they wake the driver (no fewer switches; or, when they wait
+  for as long as 1 ms, 6% less of the kernel's time and acknowledgements that are late by as much); a reader that is woken once, at the end of what one read of
+  the socket brought; and a channel of kama's that wakes after it has let go of its lock.
 
 ## A long run
 

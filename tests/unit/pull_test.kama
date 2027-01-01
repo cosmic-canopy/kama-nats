@@ -49,7 +49,11 @@ type enum Scene implements Sendable {
     // Two come, and the third only when it asks again.
     Lapsed,
     // The pin's time is made shorter while it reads.
-    Shortened
+    Shortened,
+    // Three come, each before two heartbeats have passed and all of them after; then nothing, and not a heartbeat either.
+    Steady,
+    // The same for a fetch, whose heartbeat is 5 s.
+    Slow
 }
 
 type resource Fake implements Sendable {
@@ -101,6 +105,14 @@ type resource Fake implements Sendable {
         if (this.scene == Scene::Shortened && this.reports > 1) { secs = 1; }
         if (secs == 0) { return "{\"name\":\"c\"}"; }
         return "{\"name\":\"c\",\"config\":{\"name\":\"c\",\"priority_groups\":[\"g\"],\"priority_policy\":\"pinned_client\",\"priority_timeout\":${secs}000000000}}";
+    }
+    fn void paced(uint64 count, int64 apart) {
+        uint64 s = 1ui64;
+        while (s <= count) {
+            sleep(d: Duration.fromMillis(ms: apart));
+            this.stored(sid: this.pullSid, subject: "s", seq: s, dseq: s, pending: 0i64, size: 5);
+            s = s + 1ui64;
+        }
     }
     fn void status(int32 code, string words, string header, string value) {
         this.hand(sid: this.pullSid, subject: copy this.inbox, reply: "", code: code, words: give words, header: give header, value: give value, size: 0);
@@ -241,6 +253,8 @@ type resource Fake implements Sendable {
                 if (n == 1) { this.pinned(seq: 1ui64, pin: "A"); this.status(code: 423, words: "Nats-Wrong-Pin-Id", header: "", value: ""); }
                 if (n == 2) { sleep(d: Duration.fromMillis(ms: 100i64)); this.pinned(seq: 2ui64, pin: "B"); }
             }
+            case Steady: { if (n == 1) { this.paced(count: 3ui64, apart: 400i64); } }
+            case Slow: { if (n == 1) { this.paced(count: 2ui64, apart: 6000i64); } }
             case _: { }
         };
     }
@@ -281,15 +295,53 @@ fn string shown(Result<Optional<Delivery>, NatsError> r) {
 }
 fn Optional<Duration> within(int64 ms) { return Optional::Some(value: Duration.fromMillis(ms: ms)); }
 
+// Two messages that take 12 s to come, read while the other tests run.
+fn void patient(Client client, Sender<string> told) {
+    Batch a = must::<Batch>(r: JetStream.of(client: copy client).consumer(stream: "S", name: "c").fetch(count: 2i64, wait: Duration.fromSecs(s: 20i64)));
+    string got = shown(r: a.next());
+    got = got.concat(other: ",").concat(other: shown(r: a.next()));
+    _ = client.publishText(subject: "stop", text: "");
+    _ = told.trySend(item: give got);
+}
+
 fn int32 pullTests() {
     int32 failed = 0;
     DynamicArray<Isolate> running = DynamicArray.empty();
+    Channel<string> chSlow = Channel.bounded(capacity: 4096);
+    Receiver<string> notesSlow = chSlow.receiver();
+    Channel<string> chTold = Channel.bounded(capacity: 4);
+    Receiver<string> told = chTold.receiver();
+    Isolate reader = spawn patient(client: stage(scene: Scene::Slow, notes: chSlow.sender(), running: running), told: chTold.sender());
+    running.add(item: give reader);
     failed = failed + orderedOnes(running: running);
     failed = failed + batches(running: running);
     failed = failed + watches(running: running);
     failed = failed + answers(running: running);
     failed = failed + turns(running: running);
+    failed = failed + silences(running: running);
+    DynamicArray<string> slow = noted(notes: told, least: 1);
+    isize times = beginning(all: noted(notes: notesSlow, least: 1), prefix: "NEXT ");
+    failed = failed + check(ok: slow[0] == "1,2" && times == 1, what: "a fetch whose messages come slowly is asked for once: ${slow[0]}, ${times} times");
     return failed;
+}
+
+// What came counts as a sign of life, and after the last of it two heartbeats are waited for.
+fn int32 silences(ref DynamicArray<Isolate> running) {
+    Channel<string> ch = Channel.bounded(capacity: 4096);
+    Receiver<string> notes = ch.receiver();
+    Client steady = stage(scene: Scene::Steady, notes: ch.sender(), running: running);
+    ConsumeOptions o = ConsumeOptions.make();
+    _ = o.setExpires(life: Duration.fromSecs(s: 1i64), heartbeat: Duration.fromMillis(ms: 500i64));
+    Messages a = must::<Messages>(r: JetStream.of(client: copy steady).consumer(stream: "S", name: "c").messagesWith(options: o));
+    string got = "";
+    int32 i = 0;
+    while (i < 3) { got = got.concat(other: shown(r: a.next(timeout: within(ms: 2000i64)))).concat(other: ","); i = i + 1; }
+    isize before = beginning(all: noted(notes: notes, least: 1), prefix: "NEXT ");
+    // Waited for in pieces, each shorter than the silence: none of them may start it again.
+    while (i < 8) { got = got.concat(other: shown(r: a.next(timeout: within(ms: 300i64)))); i = i + 1; }
+    _ = steady.publishText(subject: "stop", text: "");
+    isize after = beginning(all: noted(notes: notes, least: 0), prefix: "NEXT ");
+    return check(ok: got == "1,2,3,-----" && before == 1 && after == 1, what: "messages that come slowly are asked for once, and again after two heartbeats of nothing: ${got}, ${before} and ${after} times");
 }
 
 fn int32 orderedOnes(ref DynamicArray<Isolate> running) {

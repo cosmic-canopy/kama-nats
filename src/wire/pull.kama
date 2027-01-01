@@ -144,6 +144,9 @@ type resource Pull implements Sendable {
     // The next message of any kind; None when there is none in time, or when the connection was made again meanwhile.
     public fn Result<Optional<Message>, NatsError> take(Duration timeout) { return this.sub.step(timeout: timeout); }
 
+    // Whether `take` has one at hand, so that no time need be looked up for it.
+    public const fn bool hasOne() { return this.sub.hasOne(); }
+
     // A pinned reader is told its id with each message, and has it no more once a request with it was refused.
     public fn void learnPin(const ref Message m) {
         if (!this.place.pins()) { return; }

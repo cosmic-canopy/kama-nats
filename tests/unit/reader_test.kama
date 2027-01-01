@@ -82,8 +82,23 @@ fn int32 readerTests() {
         if (readIn(bytes: s.bytes(), first: i, step: i, largest: 1000i64) != want) { failed = failed + check(ok: false, what: "a stream in pieces of ${i}"); }
         i = i + 1;
     }
+    failed = failed + letters();
     failed = failed + malformed();
     failed = failed + sizes();
+    return failed;
+}
+// Subjects that are not ASCII, and one that is not even text: a byte that is none is shown as U+FFFD.
+fn int32 letters() {
+    string s = "MSG é.b 1 1\r\na\r\nMSG a.b 2 répondre.à 1\r\nb\r\nMSG a 3 _INBOX.?é 1\r\nc\r\nMSG a?b 4 r 1\r\nd\r\nMSG a.b 5 r.b 1\r\ne\r\n";
+    DynamicArray<uint8> bytes = DynamicArray.empty();
+    foreach (uint8 b in s) { if (b == 63ui8) { bytes.add(item: 255ui8); } else { bytes.add(item: b); } }
+    string want = "1 é.b - [a]\n2 a.b répondre.à [b]\n3 a _INBOX.\u{FFFD}é [c]\n4 a\u{FFFD}b r [d]\n5 a.b r.b [e]\n";
+    int32 failed = same(got: readIn(bytes: bytes.view(), first: bytes.length(), step: 1, largest: 1000i64), want: copy want, what: "subjects that are not ASCII");
+    isize i = 1;
+    while (i < bytes.length()) {
+        if (readIn(bytes: bytes.view(), first: i, step: bytes.length(), largest: 1000i64) != want) { failed = failed + check(ok: false, what: "subjects that are not ASCII, cut at ${i}"); }
+        i = i + 1;
+    }
     return failed;
 }
 

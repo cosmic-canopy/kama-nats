@@ -42,6 +42,10 @@ type resource Subscription implements Sendable {
         }
     }
 
+    // Whether `step` has a message at hand, whatever its timeout.
+    const fn bool hasOne() { return this.batch.length() > 0; }
+    friend nats::wire::Pull::hasOne[hasOne];
+
     // The next message, or None when `timeout` passes or when there may be something else to look at: the connection was
     // made again. For JetStream's pulls and direct reads.
     unsafe fn Result<Optional<Message>, NatsError> step(Duration timeout) {
